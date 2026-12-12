@@ -62,18 +62,45 @@ pub(super) fn solve_local_search(
     problem: &OneDProblem,
     options: &OneDOptions,
 ) -> Result<OneDSolution> {
+    let mut best = solve_portfolio(problem, options)?;
+    best.algorithm = "local_search".into();
+    Ok(best)
+}
+
+pub(super) fn solve_portfolio(
+    problem: &OneDProblem,
+    options: &OneDOptions,
+) -> Result<OneDSolution> {
     let mut baseline_pieces = problem.expanded_pieces();
     sort_pieces_descending(&mut baseline_pieces);
 
-    let (initial_ffd, initial_ffd_unplaced) =
+    let (mut initial_ffd, mut initial_ffd_unplaced) =
         pack_ordered(problem, baseline_pieces.clone(), PlacementStrategy::FirstFit)?;
-    let (initial_bfd, initial_bfd_unplaced) =
-        pack_ordered(problem, baseline_pieces.clone(), PlacementStrategy::BestFit)?;
 
+    // For one stock, a complete packing fixes both cost and waste at any
+    // given bar count. Try redistributing cuts before paying for restarts.
+    let mut exchanged = false;
+    let mut tight = false;
+    if let [stock] = problem.stock.as_slice() {
+        let load: u64 = problem
+            .demands
+            .iter()
+            .map(|cut| u64::from(cut.length.saturating_add(stock.kerf)) * cut.quantity as u64)
+            .sum();
+        let lower = load.div_ceil(u64::from(stock.pattern_capacity(&problem.demands))) as usize;
+        exchanged = super::exchange::repair(
+            stock,
+            &mut initial_ffd,
+            &mut initial_ffd_unplaced,
+            lower,
+            options.improvement_rounds,
+        );
+        tight = initial_ffd_unplaced.is_empty() && lower == initial_ffd.len();
+    }
     let mut best_solution = OneDSolution::from_bins(
-        "local_search",
-        false,
-        None,
+        if exchanged { "local_search" } else { "first_fit_decreasing" },
+        tight,
+        tight.then_some(initial_ffd.len() as f64),
         &problem.stock,
         &initial_ffd,
         &initial_ffd_unplaced,
@@ -85,13 +112,24 @@ pub(super) fn solve_local_search(
             notes: Vec::new(),
         },
     );
-    // Track the origin of the current best separately from the per-solution
-    // notes so that later `best_solution = candidate` assignments cannot clobber
-    // the "started from ..." trail.
+    if exchanged {
+        best_solution.metrics.notes.push("repacked cuts across two destination bars".into());
+    }
     let mut best_start_note = "started from first_fit_decreasing".to_string();
+    if tight {
+        best_solution.metrics.notes.push(best_start_note);
+        best_solution.metrics.notes.push(if exchanged {
+            "bar exchange meets the material bound".into()
+        } else {
+            "first fit meets the material bound".into()
+        });
+        return Ok(best_solution);
+    }
 
+    let (initial_bfd, initial_bfd_unplaced) =
+        pack_ordered(problem, baseline_pieces.clone(), PlacementStrategy::BestFit)?;
     let candidate = OneDSolution::from_bins(
-        "local_search",
+        "best_fit_decreasing",
         false,
         None,
         &problem.stock,
@@ -119,7 +157,7 @@ pub(super) fn solve_local_search(
     ];
 
     let runs = options.multistart_runs.max(1);
-    let run_results = crate::parallel::par_map_indexed(runs, |run| {
+    let run_results = crate::parallel::ordered_runs(runs, |run| {
         let mut rng = SmallRng::seed_from_u64(crate::parallel::iteration_seed(base_seed, run));
         let mut pieces = baseline_pieces.clone();
         perturb_piece_order(&mut pieces, &mut rng);
@@ -160,7 +198,7 @@ pub(super) fn solve_local_search(
         }
     });
 
-    for (run, result) in run_results.into_iter().enumerate() {
+    for (run, result) in run_results.enumerate() {
         if let Ok(solution) = result
             && solution.is_better_than(&best_solution)
         {
@@ -430,67 +468,64 @@ fn compare_immediate_new_stock(
 
 fn eliminate_bins(problem: &OneDProblem, bins: &mut Vec<PackedBin>, rounds: usize) {
     for _ in 0..rounds {
-        let mut removed_any = false;
-        let mut indices = (0..bins.len()).collect::<Vec<_>>();
-        indices.sort_by(|left, right| {
-            let left_fill = bins[*left].pieces.len();
-            let right_fill = bins[*right].pieces.len();
-            left_fill.cmp(&right_fill)
-        });
-
-        for index in indices {
-            // We break out of this loop on the first successful elimination, so
-            // `index` always refers to the correct bin within a single round.
-            let candidate_pieces = bins[index].pieces.clone();
-            let mut rebuilt = bins
-                .iter()
-                .enumerate()
-                .filter_map(|(current, bin)| (current != index).then_some(bin.clone()))
-                .collect::<Vec<_>>();
-
-            if try_insert_without_opening(problem, &mut rebuilt, &candidate_pieces) {
-                *bins = rebuilt;
-                removed_any = true;
-                break;
-            }
-        }
-
-        if !removed_any {
+        // All recipients are nonempty. A cut must fit *after* the next
+        // kerf. Reject impossible donors before sorting or copying any cuts.
+        let room: Vec<_> = bins
+            .iter()
+            .map(|bin| {
+                let stock = &problem.stock[bin.stock_index];
+                bin.remaining_length(stock).saturating_sub(stock.kerf)
+            })
+            .collect();
+        let largest = room.iter().copied().max().unwrap_or(0);
+        let mut donors: Vec<_> = bins
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.pieces.iter().all(|p| p.length <= largest))
+            .map(|(i, b)| (b.pieces.len(), i))
+            .collect();
+        donors.sort_unstable();
+        let Some((donor, targets)) = donors.into_iter().find_map(|(_, i)| {
+            plan_reinsertion(problem, bins, &room, i, &bins[i].pieces).map(|plan| (i, plan))
+        }) else {
             break;
+        };
+        let mut cuts = std::mem::take(&mut bins[donor].pieces);
+        sort_pieces_descending(&mut cuts);
+        for (cut, target) in cuts.into_iter().zip(targets) {
+            let stock = &problem.stock[bins[target].stock_index];
+            let inserted = bins[target].add_piece(cut, stock);
+            debug_assert!(inserted, "planned reinsertion failed");
         }
+        bins.retain(|b| !b.pieces.is_empty());
     }
 }
 
-fn try_insert_without_opening(
+// O(b * k + k log k) for b bars and k donor cuts. Try only residual
+// lengths and indices. Ties keep the first recipient in the original order.
+fn plan_reinsertion(
     problem: &OneDProblem,
-    bins: &mut [PackedBin],
+    bins: &[PackedBin],
+    room: &[u32],
+    donor: usize,
     pieces: &[PieceInstance],
-) -> bool {
-    let mut pieces = pieces.to_vec();
-    sort_pieces_descending(&mut pieces);
-
-    for piece in pieces {
-        let candidate = bins
+) -> Option<Vec<usize>> {
+    let mut room = room.to_vec();
+    room[donor] = 0;
+    let mut ordered: Vec<_> = pieces.iter().collect();
+    ordered.sort_unstable_by_key(|p| (std::cmp::Reverse(p.length), p.demand_index));
+    let mut targets = Vec::with_capacity(pieces.len());
+    for piece in ordered {
+        let (index, &free) = room
             .iter()
             .enumerate()
-            .filter_map(|(index, bin)| {
-                let stock = &problem.stock[bin.stock_index];
-                let delta = bin.delta_for_piece(&piece, stock)?;
-                Some((index, bin.remaining_length(stock).saturating_sub(delta)))
-            })
-            .min_by_key(|(_, remaining_after)| *remaining_after)
-            .map(|(index, _)| index);
-
-        let Some(index) = candidate else {
-            return false;
-        };
-
-        let stock_index = bins[index].stock_index;
-        let inserted = bins[index].add_piece(piece, &problem.stock[stock_index]);
-        debug_assert!(inserted, "best-fit reinsertion became infeasible");
+            .filter(|(_, free)| **free >= piece.length)
+            .min_by_key(|(_, free)| **free)?;
+        room[index] =
+            (free - piece.length).saturating_sub(problem.stock[bins[index].stock_index].kerf);
+        targets.push(index);
     }
-
-    true
+    Some(targets)
 }
 
 fn perturb_piece_order(pieces: &mut [PieceInstance], rng: &mut SmallRng) {
@@ -722,13 +757,11 @@ mod tests {
         eliminate_bins(&problem, &mut full_bins, 1);
         assert_eq!(full_bins.len(), 2);
 
-        let mut reinsertion = PackedBin::new(0);
-        assert!(reinsertion.add_piece(anchor_piece, stock));
-        let mut reinsertion_target = [reinsertion];
-        assert!(try_insert_without_opening(&problem, &mut reinsertion_target, &[removable_piece]));
-        assert_eq!(reinsertion_target[0].pieces.len(), 2);
-
-        let oversized = PieceInstance { demand_index: 2, name: "too_big".to_string(), length: 8 };
-        assert!(!try_insert_without_opening(&problem, &mut reinsertion_target, &[oversized]));
+        // The best-fit pass must charge a new kerf after each acceptance.
+        let mut saw = problem.clone();
+        saw.stock[0].kerf = 1;
+        let donor = [removable_piece.clone(), removable_piece];
+        assert_eq!(plan_reinsertion(&saw, &full_bins, &[9, 0], 1, &donor), Some(vec![0, 0]));
+        assert!(plan_reinsertion(&saw, &full_bins, &[8, 0], 1, &donor).is_none());
     }
 }

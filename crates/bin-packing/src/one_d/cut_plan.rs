@@ -4,9 +4,10 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::axis::end_with_gap_at_most;
 use crate::cut_plan::{CutPlanError, Result};
 
-use super::model::{OneDProblem, OneDSolution, StockLayout1D};
+use super::model::{OneDProblem, OneDSolution, Stock1D, StockLayout1D};
 
 /// Preset cost model for a 1D cutting operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -100,37 +101,80 @@ pub struct CutPlanSolution1D {
 ///
 /// # Errors
 ///
-/// Returns [`CutPlanError::InvalidOptions`] if any cost override is
-/// negative, NaN, or infinite.
+/// Returns [`CutPlanError::InvalidOptions`] if the supplied layouts disagree
+/// with the problem's stock, kerf, trim, inventory, or demands, or if costs
+/// are negative or nonfinite.
 pub fn plan_cuts(
     problem: &OneDProblem,
     solution: &OneDSolution,
     options: &CutPlanOptions1D,
 ) -> Result<CutPlanSolution1D> {
     let effective_costs = resolve_costs(options)?;
-
-    // Lookup kerf per stock name. Use the problem's authoritative
-    // definitions rather than trying to recover kerf from the
-    // solution's derived metrics.
-    let kerf_by_stock: HashMap<&str, u32> =
-        problem.stock.iter().map(|s| (s.name.as_str(), s.kerf)).collect();
+    problem.validate().map_err(|error| CutPlanError::InvalidOptions(error.to_string()))?;
+    if solution.stock_count != solution.layouts.len() {
+        return Err(CutPlanError::InvalidOptions("stock count disagrees with layouts".into()));
+    }
+    validate_assignments(problem, solution)?;
+    let mut stocks: HashMap<_, _> =
+        problem.stock.iter().map(|stock| (stock.name.as_str(), (stock, 0usize))).collect();
 
     let mut bar_plans = Vec::with_capacity(solution.layouts.len());
     let mut total_cost = 0.0_f64;
 
     for (bar_index, layout) in solution.layouts.iter().enumerate() {
-        let kerf = kerf_by_stock.get(layout.stock_name.as_str()).copied().ok_or_else(|| {
+        let (stock, used) = stocks.get_mut(layout.stock_name.as_str()).ok_or_else(|| {
             CutPlanError::InvalidOptions(format!(
                 "solution layout references stock `{}` which is not defined in the problem",
                 layout.stock_name
             ))
         })?;
-        let plan = plan_bar(bar_index, layout, kerf, &effective_costs);
+        if stock.available.is_some_and(|limit| *used >= limit) {
+            return Err(CutPlanError::InvalidOptions(format!(
+                "bar {bar_index} exceeds available stock `{}`",
+                stock.name
+            )));
+        }
+        *used += 1;
+        let plan = plan_bar(bar_index, layout, stock, &effective_costs)?;
         total_cost += plan.total_cost;
+        if !total_cost.is_finite() {
+            return Err(CutPlanError::InvalidOptions("cut-plan cost exceeds finite range".into()));
+        }
         bar_plans.push(plan);
     }
 
     Ok(CutPlanSolution1D { preset: options.preset, effective_costs, bar_plans, total_cost })
+}
+
+// Match the cut multiset in O(rows + copies) without expanding source demand.
+// Repeated labels with different lengths remain distinct.
+fn validate_assignments(problem: &OneDProblem, solution: &OneDSolution) -> Result<()> {
+    // An empty plan is also used to obtain the resolved preset costs.
+    if solution.layouts.is_empty() && solution.unplaced.is_empty() {
+        return Ok(());
+    }
+    let mut remaining = HashMap::new();
+    for demand in &problem.demands {
+        // Problem validation bounds the total quantity across all rows.
+        *remaining.entry((demand.name.as_str(), demand.length)).or_insert(0usize) +=
+            demand.quantity;
+    }
+    for cut in solution.layouts.iter().flat_map(|layout| &layout.cuts).chain(&solution.unplaced) {
+        let count = remaining
+            .get_mut(&(cut.name.as_str(), cut.length))
+            .filter(|count| **count > 0)
+            .ok_or_else(|| {
+                CutPlanError::InvalidOptions(format!(
+                    "unexpected or excess cut `{}` of length {}",
+                    cut.name, cut.length
+                ))
+            })?;
+        *count -= 1;
+    }
+    if remaining.values().any(|&count| count != 0) {
+        return Err(CutPlanError::InvalidOptions("solution omits required cuts".into()));
+    }
+    Ok(())
 }
 
 fn resolve_costs(options: &CutPlanOptions1D) -> Result<EffectiveCosts1D> {
@@ -157,52 +201,61 @@ fn validate_cost(name: &str, value: f64) -> Result<f64> {
 fn plan_bar(
     bar_index: usize,
     layout: &StockLayout1D,
-    kerf: u32,
+    stock: &Stock1D,
     costs: &EffectiveCosts1D,
-) -> BarCutPlan1D {
-    let mut steps = Vec::with_capacity(layout.cuts.len() * 2);
+) -> Result<BarCutPlan1D> {
+    let invalid = || {
+        CutPlanError::InvalidOptions(format!(
+            "bar {bar_index} disagrees with stock `{}` length, trim, or kerf",
+            stock.name
+        ))
+    };
+    if layout.stock_length != stock.length || layout.cuts.is_empty() {
+        return Err(invalid());
+    }
+    let capacity = stock.usable_length();
+    let mut steps = Vec::with_capacity(layout.cuts.len().saturating_add(1));
     let mut num_cuts = 0_usize;
     let mut num_fence_resets = 0_usize;
     let mut last_reset: Option<u32> = None;
-    let mut cursor: u64 = 0;
+    let mut cursor = 0_u32;
 
     for (index, cut) in layout.cuts.iter().enumerate() {
-        let is_last_piece = index + 1 == layout.cuts.len();
-        let needs_separating_cut = !is_last_piece || layout.remaining_length > 0;
+        let gap = if index == 0 { 0 } else { stock.kerf };
+        if !end_with_gap_at_most(cursor, cut.length, gap, capacity) {
+            return Err(invalid());
+        }
+        cursor = cursor.saturating_add(gap).saturating_add(cut.length);
+        if index + 1 == layout.cuts.len() && cursor == capacity {
+            break;
+        }
 
         if last_reset != Some(cut.length) {
-            if needs_separating_cut {
-                steps.push(CutStep1D::FenceReset { new_position: cut.length });
-                num_fence_resets += 1;
-            }
+            steps.push(CutStep1D::FenceReset { new_position: cut.length });
+            num_fence_resets += 1;
             last_reset = Some(cut.length);
         }
-        cursor = cursor.saturating_add(u64::from(cut.length));
-        #[allow(clippy::cast_possible_truncation)]
-        let position = cursor.min(u64::from(u32::MAX)) as u32;
-        if needs_separating_cut {
-            steps.push(CutStep1D::Cut { position, piece_name: cut.name.clone() });
-            num_cuts += 1;
-        }
-        // Kerf consumes material after every cut except the final one on
-        // this bar (the final cut produces the last piece; nothing is cut
-        // afterward). The cursor advance happens before the next cut's
-        // position is computed, so adding kerf here is always correct —
-        // the cursor won't be read again after the last iteration.
-        cursor = cursor.saturating_add(u64::from(kerf));
+        steps.push(CutStep1D::Cut { position: cursor, piece_name: cut.name.clone() });
+        num_cuts += 1;
+    }
+    if layout.used_length != cursor
+        || layout.remaining_length != capacity.saturating_sub(cursor)
+        || layout.waste != layout.remaining_length
+    {
+        return Err(invalid());
     }
 
     let total_cost =
         (num_cuts as f64) * costs.cut_cost + (num_fence_resets as f64) * costs.fence_reset_cost;
 
-    BarCutPlan1D {
+    Ok(BarCutPlan1D {
         stock_name: layout.stock_name.clone(),
         bar_index_in_solution: bar_index,
         total_cost,
         num_cuts,
         num_fence_resets,
         steps,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -336,6 +389,75 @@ mod tests {
             })
             .collect();
         assert_eq!(positions, vec![50]);
+    }
+
+    #[test]
+    fn stale_stock_or_layout_cannot_change_or_hide_a_cut() {
+        let mut problem = empty_problem();
+        problem.demands[0].quantity = 2;
+        let solution = crate::one_d::solve_1d(problem.clone(), OneDOptions::default())
+            .expect("two cuts on one bar");
+        let reject = |problem: &OneDProblem, solution: &OneDSolution| {
+            assert!(matches!(
+                plan_cuts(problem, solution, &CutPlanOptions1D::default()),
+                Err(CutPlanError::InvalidOptions(_))
+            ));
+        };
+        let mut changed = problem.clone();
+        changed.stock[0].kerf = 3;
+        reject(&changed, &solution);
+        changed.stock[0].kerf = 90;
+        reject(&changed, &solution);
+        changed.stock[0] = problem.stock[0].clone();
+        changed.stock[0].trim = 1;
+        reject(&changed, &solution);
+        changed.stock[0].trim = 0;
+        changed.stock[0].available = Some(0);
+        reject(&changed, &solution);
+        let mut forged = solution.clone();
+        forged.layouts[0].remaining_length = 0;
+        forged.layouts[0].waste = 0;
+        reject(&problem, &forged);
+        let mut forged = solution.clone();
+        forged.layouts[0].cuts[0].length = u32::MAX;
+        reject(&problem, &forged);
+        let mut forged = solution.clone();
+        forged.layouts[0].stock_length = 99;
+        reject(&problem, &forged);
+    }
+
+    #[test]
+    fn limited_stock_and_repeated_labels_preserve_each_required_length() {
+        let mut problem = empty_problem();
+        problem.stock[0].available = Some(1);
+        problem.stock[0].trim = 78;
+        problem.demands.push(problem.demands[0].clone());
+        problem.demands.push(CutDemand1D { name: "cut".into(), length: 1, quantity: 1 });
+        let mut solution =
+            crate::one_d::solve_1d(problem.clone(), OneDOptions::default()).expect("limited stock");
+        let plan = plan_cuts(&problem, &solution, &CutPlanOptions1D::default())
+            .expect("partial packing with two 10-unit cuts and a 2-unit kerf");
+        assert_eq!(plan.bar_plans[0].num_cuts, 1);
+        assert_eq!(solution.unplaced.len(), 1);
+        solution.unplaced[0].length = 10;
+        assert!(matches!(
+            plan_cuts(&problem, &solution, &CutPlanOptions1D::default()),
+            Err(CutPlanError::InvalidOptions(_))
+        ));
+    }
+
+    #[test]
+    fn finite_prices_cannot_overflow_the_plan_total() {
+        let mut problem = empty_problem();
+        problem.demands[0].length = 60;
+        problem.demands[0].quantity = 2;
+        let solution = crate::one_d::solve_1d(problem.clone(), OneDOptions::default())
+            .expect("one cut per bar");
+        let options = CutPlanOptions1D { cut_cost: Some(f64::MAX), ..Default::default() };
+        assert!(matches!(
+            plan_cuts(&problem, &solution, &options),
+            Err(CutPlanError::InvalidOptions(_))
+        ));
     }
 
     #[test]

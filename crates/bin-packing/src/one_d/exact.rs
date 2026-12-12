@@ -29,25 +29,15 @@ struct BuildContext<'a> {
     explored_states: usize,
 }
 
-impl Pattern {
-    fn used_length(&self, stock: &Stock1D, lengths: &[u32]) -> u32 {
-        let mut pieces = 0_u32;
-        let mut total = 0_u32;
-
-        for (count, length) in self.counts.iter().zip(lengths) {
-            pieces = pieces.saturating_add(*count as u32);
-            total = total.saturating_add(length.saturating_mul(*count as u32));
-        }
-
-        if pieces > 1 { total.saturating_add(stock.kerf.saturating_mul(pieces - 1)) } else { total }
-    }
-
-    fn total_pieces(&self) -> usize {
-        self.counts.iter().sum()
-    }
+pub(super) fn solve_exact(problem: &OneDProblem, options: &OneDOptions) -> Result<OneDSolution> {
+    solve_with_incumbent(problem, options, None)
 }
 
-pub(super) fn solve_exact(problem: &OneDProblem, options: &OneDOptions) -> Result<OneDSolution> {
+pub(super) fn solve_with_incumbent(
+    problem: &OneDProblem,
+    options: &OneDOptions,
+    incumbent: Option<&OneDSolution>,
+) -> Result<OneDSolution> {
     if problem.stock.len() != 1 {
         return Err(BinPackingError::Unsupported(
             "column generation currently supports exactly one stock type".to_string(),
@@ -67,7 +57,7 @@ pub(super) fn solve_exact(problem: &OneDProblem, options: &OneDOptions) -> Resul
     let quantities = demands.iter().map(|demand| demand.quantity).collect::<Vec<_>>();
     let weights =
         lengths.iter().map(|length| length.saturating_add(stock.kerf)).collect::<Vec<_>>();
-    let capacity = stock.adjusted_capacity();
+    let capacity = stock.pattern_capacity(&problem.demands);
 
     if demands.is_empty() {
         return Ok(OneDSolution::from_bins(
@@ -87,97 +77,116 @@ pub(super) fn solve_exact(problem: &OneDProblem, options: &OneDOptions) -> Resul
         ));
     }
 
-    let mut heuristic = heuristics::solve_local_search(problem, options)?;
-
-    let mut patterns = initial_patterns(&quantities, &weights, capacity);
-    let mut seen = patterns.iter().map(|pattern| pattern.counts.clone()).collect::<HashSet<_>>();
+    let mut heuristic = match incumbent {
+        Some(solution) => solution.clone(),
+        None => heuristics::solve_local_search(problem, options)?,
+    };
+    // Explicit requests can exceed Auto's limits. Keep recursive row and
+    // bar searches within the same depth envelope as the arc-flow backend.
+    const MAX_DEPTH: usize = 128;
+    let mut bound = lower_bound(&quantities, &weights, capacity);
+    if bound < heuristic.stock_count && demands.len() > MAX_DEPTH {
+        heuristic.algorithm = "column_generation".into();
+        heuristic.lower_bound = Some(bound as f64);
+        heuristic.metrics.notes.push("column generation skipped above 128 demand rows".into());
+        return Ok(heuristic);
+    }
     let mut generated_patterns = 0;
-    let mut certified_lp_lower_bound = None;
-
-    for _ in 0..options.column_generation_rounds {
-        let Ok(dual) = solve_dual_lp(&patterns, &quantities) else {
-            break;
-        };
-
-        let priced = best_pricing_pattern(&weights, &quantities, &dual.values, capacity);
-        if priced.value <= 1.0 + 1e-6 {
-            certified_lp_lower_bound = Some(dual.objective);
-            break;
-        }
-
-        if seen.insert(priced.pattern.counts.clone()) {
+    let mut patterns = Vec::new();
+    if bound < heuristic.stock_count {
+        patterns = initial_patterns(&quantities, &weights, capacity);
+        let mut seen = patterns.iter().cloned().collect::<HashSet<_>>();
+        for _ in 0..options.column_generation_rounds {
+            let Ok(dual) = solve_dual_lp(&patterns, &quantities) else {
+                break;
+            };
+            let priced = best_pricing_pattern(&weights, &quantities, &dual, capacity);
+            bound = bound.max(priced.bound);
+            if bound == heuristic.stock_count
+                || priced.value <= PRICE_SCALE
+                || !seen.insert(priced.pattern.clone())
+            {
+                break;
+            }
             patterns.push(priced.pattern);
             generated_patterns += 1;
-        } else {
-            break;
         }
     }
 
-    let mut enumerated_all = true;
-    let enumerated_patterns =
-        enumerate_patterns(&weights, &quantities, capacity, options.exact_pattern_limit)
-            .unwrap_or_else(|| {
-                enumerated_all = false;
-                Vec::new()
-            });
-
-    for pattern in enumerated_patterns {
-        if seen.insert(pattern.counts.clone()) {
-            patterns.push(pattern);
-        }
+    // A witness matching a global lower bound is optimal independently of
+    // the pattern budget. No enumeration or reconstruction is needed.
+    if bound == heuristic.stock_count {
+        heuristic.algorithm = "column_generation".into();
+        heuristic.lower_bound = Some(bound as f64);
+        heuristic.exact = true;
+        heuristic.metrics.generated_patterns = generated_patterns;
+        heuristic.metrics.notes.push("incumbent meets the integer lower bound".into());
+        return Ok(heuristic);
     }
 
-    patterns.sort_by(|left, right| {
-        right.total_pieces().cmp(&left.total_pieces()).then_with(|| {
-            right.used_length(stock, &lengths).cmp(&left.used_length(stock, &lengths))
-        })
-    });
+    if heuristic.stock_count > MAX_DEPTH {
+        heuristic.algorithm = "column_generation".into();
+        heuristic.lower_bound = Some(bound as f64);
+        heuristic.metrics.generated_patterns = generated_patterns;
+        heuristic.metrics.notes.push("integer search skipped above 128 bars".into());
+        return Ok(heuristic);
+    }
 
-    let state_limit = heuristic.stock_count.max(1);
-    let demand_state = quantities.clone();
+    // Every initial or priced column is in the complete enumeration. Replacing
+    // the pool avoids hashing (and cloning) every enumerated count vector.
+    let enumeration =
+        enumerate_patterns(&weights, &quantities, capacity, options.exact_pattern_limit);
+    let enumerated_all = enumeration.is_some();
+    if let Some(all) = enumeration {
+        patterns = all;
+    }
+    // Explore the most tightly filled patterns first. The largest load is
+    // also a valid per-bar capacity for this pool, including a restricted one.
+    patterns.sort_by_cached_key(|p| std::cmp::Reverse(load(&p.counts, &weights)));
+    let pool_capacity = patterns.first().map_or(capacity, |p| load(&p.counts, &weights) as u32);
     let mut cache = HashMap::new();
     let mut explored_states = 0;
-
     let Some(best_count) = exact_search(
-        &demand_state,
+        &quantities,
         &patterns,
-        &lengths,
-        capacity,
-        state_limit,
+        &weights,
+        pool_capacity,
+        // The incumbent itself is feasible. Look only for an improvement.
+        heuristic.stock_count.saturating_sub(1),
         &mut cache,
         &mut explored_states,
     ) else {
         heuristic.algorithm = "column_generation".to_string();
-        heuristic.lower_bound =
-            Some(valid_lower_bound(certified_lp_lower_bound, &demand_state, &lengths, capacity));
+        heuristic.lower_bound = Some(bound as f64);
         heuristic.metrics.generated_patterns = generated_patterns;
         heuristic.metrics.enumerated_patterns = if enumerated_all { patterns.len() } else { 0 };
         heuristic.metrics.explored_states = explored_states;
-        heuristic.metrics.notes.push("exact search fell back to heuristic incumbent".to_string());
+        if enumerated_all {
+            heuristic.exact = true;
+            heuristic.lower_bound = Some(heuristic.stock_count as f64);
+            heuristic
+                .metrics
+                .notes
+                .push("complete pattern search ruled out a smaller packing".into());
+        } else {
+            heuristic
+                .metrics
+                .notes
+                .push("pattern enumeration hit the configured cap; result is best-known".into());
+        }
         return Ok(heuristic);
     };
 
-    if best_count > heuristic.stock_count {
-        heuristic.algorithm = "column_generation".to_string();
-        heuristic.lower_bound =
-            Some(valid_lower_bound(certified_lp_lower_bound, &demand_state, &lengths, capacity));
-        heuristic.metrics.generated_patterns = generated_patterns;
-        heuristic.metrics.enumerated_patterns = if enumerated_all { patterns.len() } else { 0 };
-        heuristic.metrics.explored_states = explored_states;
-        heuristic.metrics.notes.push("heuristic incumbent outperformed pattern search".to_string());
-        return Ok(heuristic);
-    }
-
-    let mut remaining = demand_state.clone();
-    let mut selected_patterns = Vec::new();
+    let mut remaining = quantities;
+    let mut selected_patterns = Vec::with_capacity(best_count);
     while remaining.iter().any(|count| *count > 0) {
         let choice = cache.get(&remaining).and_then(|entry| entry.choice).ok_or_else(|| {
             BinPackingError::Unsupported(
                 "pattern-search reconstruction failed to recover the incumbent".to_string(),
             )
         })?;
-        let pattern = patterns[choice].clone();
-        subtract_pattern(&mut remaining, &pattern).ok_or_else(|| {
+        let pattern = &patterns[choice];
+        subtract_pattern(&mut remaining, pattern).ok_or_else(|| {
             BinPackingError::Unsupported(
                 "pattern-search reconstruction produced an infeasible subtraction".to_string(),
             )
@@ -189,14 +198,10 @@ pub(super) fn solve_exact(problem: &OneDProblem, options: &OneDOptions) -> Resul
         stock,
         demands: &demands,
         lengths: &lengths,
-        exact: enumerated_all,
-        lower_bound: if enumerated_all {
-            best_count as f64
-        } else {
-            valid_lower_bound(certified_lp_lower_bound, &demand_state, &lengths, capacity)
-        },
+        exact: enumerated_all || best_count == bound,
+        lower_bound: if enumerated_all { best_count as f64 } else { bound as f64 },
         generated_patterns,
-        enumerated_patterns: patterns.len(),
+        enumerated_patterns: if enumerated_all { patterns.len() } else { 0 },
         explored_states,
     };
     let solution = build_solution_from_patterns(&build_context, &selected_patterns);
@@ -204,7 +209,7 @@ pub(super) fn solve_exact(problem: &OneDProblem, options: &OneDOptions) -> Resul
     Ok(solution)
 }
 
-fn build_solution_from_patterns(context: &BuildContext<'_>, patterns: &[Pattern]) -> OneDSolution {
+fn build_solution_from_patterns(context: &BuildContext<'_>, patterns: &[&Pattern]) -> OneDSolution {
     let mut bins = patterns
         .iter()
         .map(|pattern| {
@@ -243,7 +248,7 @@ fn build_solution_from_patterns(context: &BuildContext<'_>, patterns: &[Pattern]
             notes: vec![
                 "column generation uses only certified lower bounds".to_string(),
                 if context.exact {
-                    "pattern dynamic programming proved optimality".to_string()
+                    "pattern search established the minimum bar count".to_string()
                 } else {
                     "pattern enumeration hit the configured cap; result is best-known".to_string()
                 },
@@ -267,72 +272,64 @@ fn initial_patterns(quantities: &[usize], weights: &[u32], capacity: u32) -> Vec
         .collect()
 }
 
+// The LP suggests item prices. The proof uses only integers: even if the
+// simplex output is inaccurate, no bar can earn more than the knapsack optimum.
+// A unit price is at most 2^32 and the validated total quantity is < 2^32.
+const PRICE_SCALE: u64 = 1 << 32;
+
 fn best_pricing_pattern(
     weights: &[u32],
     quantities: &[usize],
     dual_values: &[f64],
     capacity: u32,
 ) -> PricingResult {
+    let prices: Vec<_> = dual_values
+        .iter()
+        .map(|price| (price.clamp(0.0, 1.0) * PRICE_SCALE as f64) as u64)
+        .collect();
     let mut cache = HashMap::new();
-    let (value, counts) =
-        price_recursively(0, capacity, weights, quantities, dual_values, &mut cache);
-
-    PricingResult { value, pattern: Pattern { counts } }
+    let value = price_recursively(0, capacity, weights, quantities, &prices, &mut cache);
+    let total: u64 = prices.iter().zip(quantities).map(|(&p, &q)| p * q as u64).sum();
+    let bound = total.div_ceil(value.max(1)) as usize;
+    let mut remaining = capacity;
+    let mut counts = Vec::with_capacity(weights.len());
+    for (index, &weight) in weights.iter().enumerate() {
+        let count = cache[&(index, remaining)].1;
+        counts.push(count);
+        remaining -= weight.saturating_mul(count as u32);
+    }
+    PricingResult { value, bound, pattern: Pattern { counts } }
 }
 
+// Each (row, capacity) caches only the optimum and first decision. This takes
+// O(states) storage and reconstructs one winning vector in O(demand types).
 fn price_recursively(
     index: usize,
     remaining_capacity: u32,
     weights: &[u32],
     quantities: &[usize],
-    dual_values: &[f64],
-    cache: &mut HashMap<(usize, u32), (f64, Vec<usize>)>,
-) -> (f64, Vec<usize>) {
-    if let Some(result) = cache.get(&(index, remaining_capacity)) {
-        return result.clone();
-    }
-
+    prices: &[u64],
+    cache: &mut HashMap<(usize, u32), (u64, usize)>,
+) -> u64 {
     if index == weights.len() {
-        return (0.0, vec![0; weights.len()]);
+        return 0;
     }
-
-    let mut best_value = f64::MIN;
-    let mut best_counts = vec![0; weights.len()];
-    let limit =
-        usize::try_from(remaining_capacity / weights[index]).unwrap_or(0).min(quantities[index]);
-
+    let key = (index, remaining_capacity);
+    if let Some(&(value, _)) = cache.get(&key) {
+        return value;
+    }
+    let mut best = (0, 0);
+    let limit = ((remaining_capacity / weights[index]) as usize).min(quantities[index]);
     for count in 0..=limit {
-        let residual_capacity =
-            remaining_capacity.saturating_sub(weights[index].saturating_mul(count as u32));
-        let (tail_value, tail_counts) = price_recursively(
-            index + 1,
-            residual_capacity,
-            weights,
-            quantities,
-            dual_values,
-            cache,
-        );
-
-        let value = tail_value + dual_values[index] * count as f64;
-        if value > best_value {
-            best_value = value;
-            best_counts = tail_counts;
-            best_counts[index] = count;
+        let residual = remaining_capacity - weights[index].saturating_mul(count as u32);
+        let value = prices[index] * count as u64
+            + price_recursively(index + 1, residual, weights, quantities, prices, cache);
+        if value > best.0 {
+            best = (value, count);
         }
     }
-
-    let result = (best_value.max(0.0), best_counts);
-    cache.insert((index, remaining_capacity), result.clone());
-    result
-}
-
-fn valid_lower_bound(
-    certified_lp_lower_bound: Option<f64>,
-    remaining: &[usize],
-    lengths: &[u32],
-    capacity: u32,
-) -> f64 {
-    certified_lp_lower_bound.unwrap_or_else(|| lower_bound(remaining, lengths, capacity) as f64)
+    cache.insert(key, best);
+    best.0
 }
 
 fn enumerate_patterns(
@@ -364,12 +361,11 @@ fn enumerate_patterns_recursively(
     patterns: &mut Vec<Pattern>,
     pattern_limit: usize,
 ) -> bool {
-    if patterns.len() > pattern_limit {
-        return false;
-    }
-
     if index == weights.len() {
         if current.iter().any(|count| *count > 0) {
+            if patterns.len() == pattern_limit {
+                return false;
+            }
             patterns.push(Pattern { counts: current.to_vec() });
         }
         return true;
@@ -401,17 +397,12 @@ fn enumerate_patterns_recursively(
 
 #[derive(Debug, Clone)]
 struct PricingResult {
-    value: f64,
+    value: u64,
+    bound: usize,
     pattern: Pattern,
 }
 
-#[derive(Debug, Clone)]
-struct DualSolution {
-    objective: f64,
-    values: Vec<f64>,
-}
-
-fn solve_dual_lp(patterns: &[Pattern], quantities: &[usize]) -> Result<DualSolution> {
+fn solve_dual_lp(patterns: &[Pattern], quantities: &[usize]) -> Result<Vec<f64>> {
     let variable_count = quantities.len();
     let constraint_count = patterns.len();
     let width = variable_count + constraint_count + 1;
@@ -447,7 +438,7 @@ fn solve_dual_lp(patterns: &[Pattern], quantities: &[usize]) -> Result<DualSolut
                 }
             }
 
-            return Ok(DualSolution { objective: tableau[height - 1][width - 1], values });
+            return Ok(values);
         };
 
         let leaving = (0..constraint_count)
@@ -495,14 +486,16 @@ fn pivot(tableau: &mut [Vec<f64>], pivot_row: usize, pivot_column: usize) {
 
 #[derive(Debug, Clone)]
 struct SearchEntry {
-    cost: Option<usize>,
+    // With a choice this is the optimum. Otherwise it is a proven lower
+    // bound only, and a looser budget must be allowed to revisit this state.
+    bound: usize,
     choice: Option<usize>,
 }
 
 fn exact_search(
     remaining: &[usize],
     patterns: &[Pattern],
-    lengths: &[u32],
+    weights: &[u32],
     capacity: u32,
     incumbent: usize,
     cache: &mut HashMap<Vec<usize>, SearchEntry>,
@@ -511,15 +504,19 @@ fn exact_search(
     if remaining.iter().all(|count| *count == 0) {
         return Some(0);
     }
-
     if let Some(entry) = cache.get(remaining) {
-        return entry.cost;
+        if entry.bound > incumbent {
+            return None;
+        }
+        if entry.choice.is_some() {
+            return Some(entry.bound);
+        }
     }
 
     *explored_states = explored_states.saturating_add(1);
-    let lower_bound = lower_bound(remaining, lengths, capacity);
-    if lower_bound > incumbent {
-        cache.insert(remaining.to_vec(), SearchEntry { cost: None, choice: None });
+    let bound = lower_bound(remaining, weights, capacity);
+    if bound > incumbent {
+        cache.insert(remaining.to_vec(), SearchEntry { bound, choice: None });
         return None;
     }
 
@@ -527,60 +524,54 @@ fn exact_search(
         .iter()
         .enumerate()
         .filter(|(_, count)| **count > 0)
-        .max_by_key(|(index, _)| lengths[*index])
+        .max_by_key(|(index, _)| weights[*index])
         .map(|(index, _)| index)
         .unwrap_or(0);
-
     let mut best_cost = incumbent;
     let mut best_choice = None;
-
+    let mut next = remaining.to_vec();
     for (index, pattern) in patterns.iter().enumerate() {
         if pattern.counts[anchor] == 0 || !pattern_fits(remaining, pattern) {
             continue;
         }
-
-        let mut next = remaining.to_vec();
-        if subtract_pattern(&mut next, pattern).is_none() {
-            continue;
+        for ((slot, &left), &used) in next.iter_mut().zip(remaining).zip(&pattern.counts) {
+            *slot = left - used;
         }
-
-        let residual = exact_search(
-            &next,
-            patterns,
-            lengths,
-            capacity,
-            best_cost.saturating_sub(1),
-            cache,
-            explored_states,
-        );
-
-        if let Some(residual) = residual {
-            let cost = residual.saturating_add(1);
-            if cost <= best_cost {
-                best_cost = cost;
-                best_choice = Some(index);
+        // After a witness, only a strict improvement is useful.
+        let budget = best_cost.saturating_sub(1 + usize::from(best_choice.is_some()));
+        if let Some(residual) =
+            exact_search(&next, patterns, weights, capacity, budget, cache, explored_states)
+        {
+            best_cost = residual + 1;
+            best_choice = Some(index);
+            if best_cost == bound {
+                break;
             }
         }
     }
-
-    let entry = if let Some(choice) = best_choice {
-        SearchEntry { cost: Some(best_cost), choice: Some(choice) }
-    } else {
-        SearchEntry { cost: None, choice: None }
-    };
-
-    cache.insert(remaining.to_vec(), entry.clone());
-    entry.cost
+    let result = best_choice.map(|_| best_cost);
+    cache.insert(
+        remaining.to_vec(),
+        SearchEntry {
+            bound: result.unwrap_or_else(|| incumbent.saturating_add(1)),
+            choice: best_choice,
+        },
+    );
+    result
 }
 
-fn lower_bound(remaining: &[usize], lengths: &[u32], capacity: u32) -> usize {
-    let total_weight = remaining
-        .iter()
-        .enumerate()
-        .map(|(index, count)| (*count as u64) * u64::from(lengths[index]))
-        .sum::<u64>();
+fn load(remaining: &[usize], weights: &[u32]) -> u64 {
+    remaining.iter().zip(weights).map(|(&q, &w)| q as u64 * u64::from(w)).sum()
+}
 
-    usize::try_from(total_weight.div_ceil(u64::from(capacity))).unwrap_or(0)
+fn lower_bound(remaining: &[usize], weights: &[u32], capacity: u32) -> usize {
+    // Charging one extra kerf per bar and per piece is exactly equivalent to
+    // charging gaps between pieces. Also bound each row by its copies per bar.
+    let volume = load(remaining, weights).div_ceil(u64::from(capacity)) as usize;
+    remaining
+        .iter()
+        .zip(weights)
+        .fold(volume, |bound, (&q, &w)| bound.max(q.div_ceil((capacity / w) as usize)))
 }
 
 fn pattern_fits(remaining: &[usize], pattern: &Pattern) -> bool {
@@ -628,6 +619,136 @@ mod tests {
         Pattern, SearchEntry, best_pricing_pattern, enumerate_patterns, exact_search,
         initial_patterns, pattern_fits, solve_dual_lp, solve_exact, subtract_pattern,
     };
+
+    // Independent assignment oracle. Charge only the gaps inside each bar
+    // and try every partition into up to six bars, without pattern pricing.
+    fn fits(cuts: &[u32], kerf: u32, bars: &[u32]) -> bool {
+        let Some((&cut, rest)) = cuts.split_first() else { return true };
+        for (index, &used) in bars.iter().enumerate() {
+            let next = used + cut + if used == 0 { 0 } else { kerf };
+            if next <= 5 {
+                let mut child = bars.to_vec();
+                child[index] = next;
+                if fits(rest, kerf, &child) {
+                    return true;
+                }
+            }
+            if used == 0 {
+                break;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn pattern_search_and_integer_prices_agree_with_tiny_assignment_oracle() {
+        for kerf in [0, 1, 3] {
+            let stock = Stock1D {
+                name: "bar".into(),
+                length: 7,
+                kerf,
+                trim: 2,
+                cost: 1.0,
+                available: None,
+            };
+            for a in 1..=5 {
+                for b in a..=5 {
+                    for c in b..=5 {
+                        let demands = [a, b, c].map(|length| CutDemand1D {
+                            name: String::new(),
+                            length,
+                            quantity: 1,
+                        });
+                        let capacity = stock.pattern_capacity(&demands);
+                        for mask in 0usize..8 {
+                            let quantities = [1 + (mask & 1), 1 + (mask >> 1 & 1), 1 + (mask >> 2)];
+                            let cuts = [a, b, c]
+                                .into_iter()
+                                .zip(quantities)
+                                .flat_map(|(length, q)| std::iter::repeat_n(length, q))
+                                .collect::<Vec<_>>();
+                            let optimum = (1..=cuts.len())
+                                .find(|&n| fits(&cuts, kerf, &vec![0; n]))
+                                .expect("one bar per cut suffices");
+                            let weights = [a + kerf, b + kerf, c + kerf];
+                            let patterns = enumerate_patterns(&weights, &quantities, capacity, 100)
+                                .expect("at most 26 patterns");
+                            let mut cache = HashMap::new();
+                            let mut states = 0;
+                            for budget in [optimum - 1, cuts.len(), optimum] {
+                                let result = exact_search(
+                                    &quantities,
+                                    &patterns,
+                                    &weights,
+                                    capacity,
+                                    budget,
+                                    &mut cache,
+                                    &mut states,
+                                );
+                                assert_eq!(
+                                    result,
+                                    (budget >= optimum).then_some(optimum),
+                                    "cuts={cuts:?}, kerf={kerf}, budget={budget}"
+                                );
+                            }
+                            let prices = [0.5000001, 0.49999999, 1.0];
+                            let priced =
+                                best_pricing_pattern(&weights, &quantities, &prices, capacity);
+                            assert!(priced.bound <= optimum);
+                            let score = |pattern: &Pattern| {
+                                pattern
+                                    .counts
+                                    .iter()
+                                    .zip(prices)
+                                    .map(|(&count, price)| {
+                                        count as u64 * (price * super::PRICE_SCALE as f64) as u64
+                                    })
+                                    .sum::<u64>()
+                            };
+                            assert_eq!(Some(priced.value), patterns.iter().map(score).max());
+                            assert_eq!(score(&priced.pattern), priced.value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unreachable_bar_tail_certifies_first_fit_without_restarts_or_pricing() {
+        let p = OneDProblem {
+            stock: vec![Stock1D {
+                name: "bar".into(),
+                length: 12,
+                kerf: 1,
+                trim: 2,
+                cost: 1.0,
+                available: None,
+            }],
+            demands: vec![
+                CutDemand1D { name: "a".into(), length: 3, quantity: 4 },
+                CutDemand1D { name: "b".into(), length: 5, quantity: 1 },
+            ],
+        };
+        // Adjusted load 22 appears to fit two bars, but each load is even.
+        assert_eq!(super::lower_bound(&[4, 1], &[4, 6], 11), 2);
+        assert_eq!(p.stock[0].pattern_capacity(&p.demands), 10);
+        let solution = solve_exact(
+            &p,
+            &OneDOptions {
+                multistart_runs: 16,
+                column_generation_rounds: 0,
+                exact_pattern_limit: 0,
+                ..OneDOptions::default()
+            },
+        )
+        .expect("first fit reaches the rounded bound");
+        assert!(solution.exact && solution.unplaced.is_empty());
+        assert_eq!(solution.stock_count, 3);
+        assert_eq!(solution.lower_bound, Some(3.0));
+        assert_eq!(solution.metrics.iterations, 1);
+        assert_eq!(solution.metrics.explored_states, 0);
+    }
 
     #[test]
     fn exact_solver_proves_three_bar_optimum() {
@@ -751,6 +872,9 @@ mod tests {
         assert_eq!(initial[1].counts, vec![0, 2]);
 
         assert!(enumerate_patterns(&[3, 4], &[2, 2], 8, 0).is_none());
+        assert!(enumerate_patterns(&[5], &[1], 5, 0).is_none());
+        assert!(enumerate_patterns(&[5], &[2], 10, 1).is_none());
+        assert_eq!(enumerate_patterns(&[5], &[2], 10, 2).expect("exact cap").len(), 2);
 
         let dual_error =
             solve_dual_lp(&[Pattern { counts: vec![0] }], &[1]).expect_err("unbounded");
@@ -772,7 +896,8 @@ mod tests {
         let priced = best_pricing_pattern(&[1, 1, 1], &[1, 1, 1], &[0.1, 0.0, 0.0], 1);
 
         assert_eq!(priced.pattern.counts, vec![1, 0, 0]);
-        assert!((priced.value - 0.1).abs() < 1e-9);
+        assert_eq!(priced.value, (0.1 * super::PRICE_SCALE as f64) as u64);
+        assert_eq!(priced.bound, 1);
     }
 
     #[test]
@@ -807,7 +932,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_solver_marks_capped_pattern_enumeration_as_best_known() {
+    fn matching_bound_certifies_optimality_even_with_a_zero_pattern_budget() {
         let problem = OneDProblem {
             stock: vec![Stock1D {
                 name: "stock".to_string(),
@@ -830,22 +955,80 @@ mod tests {
         .expect("capped exact solve");
 
         assert_eq!(solution.stock_count, 2);
-        assert!(!solution.exact);
+        assert!(solution.exact);
         assert_eq!(solution.algorithm, "column_generation");
-        assert!(
-            solution
-                .metrics
-                .notes
-                .iter()
-                .any(|note| note
-                    == "pattern enumeration hit the configured cap; result is best-known")
-        );
+        assert_eq!(solution.metrics.enumerated_patterns, 0);
+        let auto = crate::one_d::solve_1d(
+            problem,
+            OneDOptions { exact_pattern_limit: 0, ..OneDOptions::default() },
+        )
+        .expect("auto retains proof");
+        assert!(auto.exact);
+        assert_eq!(auto.lower_bound, Some(2.0));
+    }
+
+    #[test]
+    fn caps_without_a_matching_bound_keep_the_incumbent_unproven() {
+        let mut p = OneDProblem {
+            stock: vec![Stock1D {
+                name: "bar".into(),
+                length: 10,
+                kerf: 0,
+                trim: 0,
+                cost: 1.0,
+                available: None,
+            }],
+            demands: vec![
+                CutDemand1D { name: "a".into(), length: 6, quantity: 3 },
+                CutDemand1D { name: "b".into(), length: 7, quantity: 3 },
+            ],
+        };
+        let options = OneDOptions {
+            column_generation_rounds: 0,
+            exact_pattern_limit: 0,
+            multistart_runs: 1,
+            improvement_rounds: 0,
+            ..OneDOptions::default()
+        };
+        let solution = solve_exact(&p, &options).expect("capped");
+        assert!(!solution.exact);
+        assert_eq!(solution.stock_count, 6);
+        assert_eq!(solution.lower_bound, Some(4.0));
+        let auto =
+            crate::one_d::solve_1d(p.clone(), options.clone()).expect("retained lower bound");
+        assert_eq!(auto.lower_bound, Some(4.0));
+        assert!(!auto.exact);
+        let full = solve_exact(&p, &OneDOptions { exact_pattern_limit: 2, ..options.clone() })
+            .expect("two patterns");
+        assert!(full.exact);
+        assert_eq!(full.lower_bound, Some(6.0));
+        p.demands[0].quantity = 126;
+        let solution = solve_exact(&p, &options).expect("deep bar search");
+        assert!(!solution.exact);
+        assert_eq!(solution.stock_count, 129);
+        assert!(solution.metrics.notes.iter().any(|m| m.contains("128 bars")));
+        p.demands = (0..129)
+            .map(|i| CutDemand1D { name: format!("d{i}"), length: 6, quantity: 1 })
+            .collect();
+        // Even across 129 source rows, only one six fits in each ten.
+        let uniform = solve_exact(&p, &options).expect("lattice bound");
+        assert!(uniform.exact);
+        assert_eq!(uniform.lower_bound, Some(129.0));
+        // Break the common divisor to exercise the depth fallback.
+        p.demands[0].length = 7;
+        let solution = solve_exact(&p, &options).expect("deep row search");
+        assert!(!solution.exact);
+        assert_eq!(solution.stock_count, 129);
+        assert!(solution.metrics.notes.iter().any(|m| m.contains("128 demand rows")));
+        p.demands[0].length = 6;
+        p.stock[0].length = 6;
+        assert!(solve_exact(&p, &options).expect("direct certificate").exact);
     }
 
     #[test]
     fn exact_search_uses_cached_results_and_prunes_impossible_incumbents() {
         let patterns = vec![Pattern { counts: vec![1] }];
-        let mut cache = HashMap::from([(vec![1], SearchEntry { cost: Some(1), choice: Some(0) })]);
+        let mut cache = HashMap::from([(vec![1], SearchEntry { bound: 1, choice: Some(0) })]);
         let mut explored_states = 0;
 
         let cached = exact_search(&[1], &patterns, &[5], 5, 3, &mut cache, &mut explored_states);
@@ -858,6 +1041,14 @@ mod tests {
             exact_search(&[2], &patterns, &[5], 5, 1, &mut pruned_cache, &mut pruned_states);
         assert_eq!(pruned, None);
         assert_eq!(pruned_states, 1);
-        assert_eq!(pruned_cache.get(&vec![2]).and_then(|entry| entry.cost), None,);
+        assert_eq!(pruned_cache[&vec![2]].bound, 2);
+        assert_eq!(
+            exact_search(&[2], &patterns, &[5], 5, 2, &mut pruned_cache, &mut pruned_states),
+            Some(2)
+        );
+        assert_eq!(
+            exact_search(&[2], &patterns, &[5], 5, 1, &mut pruned_cache, &mut pruned_states),
+            None
+        );
     }
 }

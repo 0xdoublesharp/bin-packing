@@ -122,7 +122,7 @@ pub struct SolverMetrics1D {
     pub iterations: usize,
     /// Number of candidate patterns generated during column generation.
     pub generated_patterns: usize,
-    /// Number of patterns enumerated in the exact backend.
+    /// Number of patterns enumerated for the returned result.
     pub enumerated_patterns: usize,
     /// Number of states explored during local search or branching.
     pub explored_states: usize,
@@ -180,13 +180,14 @@ pub struct OneDOptions {
     /// Number of column-generation rounds in the exact backend.
     #[serde(default = "default_column_generation_rounds")]
     pub column_generation_rounds: usize,
-    /// Maximum number of patterns enumerated by the exact backend.
+    /// Caps pattern enumeration in column generation and Auto's repeated-order shortcut.
     #[serde(default = "default_exact_pattern_limit")]
     pub exact_pattern_limit: usize,
-    /// Maximum number of demand types for the Auto mode to attempt exact solving.
+    /// Maximum rows for Auto to try repeated patterns or column generation.
     #[serde(default = "default_auto_exact_max_types")]
     pub auto_exact_max_types: usize,
-    /// Maximum total quantity for the Auto mode to attempt exact solving.
+    /// Maximum total quantity for Auto to attempt column generation. Zero also
+    /// disables repeated patterns.
     #[serde(default = "default_auto_exact_max_quantity")]
     pub auto_exact_max_quantity: usize,
     /// Optional seed for reproducible randomized algorithms.
@@ -230,6 +231,23 @@ impl Stock1D {
 
     pub(crate) fn adjusted_capacity(&self) -> u32 {
         self.usable_length().saturating_add(self.kerf)
+    }
+
+    /// Every adjusted bar load is a multiple of the common cut weight
+    /// divisor. Removing the unreachable tail preserves every pattern.
+    pub(super) fn pattern_capacity(&self, demands: &[CutDemand1D]) -> u32 {
+        let capacity = self.adjusted_capacity();
+        let mut step = 0;
+        for cut in demands {
+            let mut weight = cut.length.saturating_add(self.kerf);
+            while weight != 0 {
+                (step, weight) = (weight, step % weight);
+            }
+            if step == 1 {
+                return capacity;
+            }
+        }
+        capacity - capacity % step.max(1)
     }
 }
 

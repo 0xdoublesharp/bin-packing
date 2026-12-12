@@ -6,9 +6,11 @@
 mod arc_flow;
 pub mod cut_plan;
 mod exact;
+mod exchange;
 mod heuristics;
 mod model;
 pub mod optimization;
+mod repeated;
 
 pub use arc_flow::{solve_1d_arc_flow, solve_1d_min_cost};
 pub use model::{
@@ -24,6 +26,9 @@ use crate::Result;
 /// [`OneDAlgorithm::Auto`] to let the solver choose a heuristic and optionally escalate
 /// to the exact backend when the instance is small enough.
 ///
+/// The solver expands up to 1,048,576 requested copies. Larger inputs
+/// return [`BinPackingError::Unsupported`](crate::BinPackingError::Unsupported).
+///
 /// # Errors
 ///
 /// Returns [`BinPackingError::InvalidInput`](crate::BinPackingError::InvalidInput) for
@@ -34,8 +39,14 @@ use crate::Result;
 pub fn solve_1d(problem: OneDProblem, options: OneDOptions) -> Result<OneDSolution> {
     problem.validate()?;
     problem.ensure_feasible_demands()?;
+    crate::check_expansion(problem.demands.iter().map(|d| d.quantity).sum())?;
 
     let mut solution = solve_1d_core(&problem, &options)?;
+    if !solution.total_cost.is_finite() {
+        return Err(crate::BinPackingError::Unsupported(
+            "total stock cost exceeds f64::MAX".into(),
+        ));
+    }
 
     if problem.stock.iter().any(|stock| stock.available.is_some()) {
         let required_counts = estimate_required_stock_counts(&problem, &options)?;
@@ -78,46 +89,21 @@ fn estimate_required_stock_counts(
         .collect())
 }
 
-type SolverFn1D = fn(&OneDProblem, &OneDOptions) -> Result<OneDSolution>;
-
-fn run_candidates_1d(
-    candidates: &[SolverFn1D],
-    problem: &OneDProblem,
-    options: &OneDOptions,
-) -> Vec<Result<OneDSolution>> {
-    #[cfg(feature = "parallel")]
-    if crate::parallel::use_parallel() {
-        use rayon::prelude::*;
-        return candidates.par_iter().map(|solver| solver(problem, options)).collect();
-    }
-
-    candidates.iter().map(|solver| solver(problem, options)).collect()
-}
-
 fn solve_auto(problem: &OneDProblem, options: &OneDOptions) -> Result<OneDSolution> {
-    let heuristic_candidates: &[SolverFn1D] =
-        &[heuristics::solve_ffd, heuristics::solve_bfd, heuristics::solve_local_search];
-
-    let results = run_candidates_1d(heuristic_candidates, problem, options);
-    let mut best: Option<OneDSolution> = None;
-    let mut last_error: Option<crate::BinPackingError> = None;
-    for result in results {
-        match result {
-            Ok(sol) => {
-                if best.as_ref().is_none_or(|b| sol.is_better_than(b)) {
-                    best = Some(sol);
-                }
-            }
-            Err(e) => last_error = Some(e),
-        }
+    // A certified pattern cover can settle repeated orders before expanding
+    // and sorting the cuts. A miss leaves the entire portfolio intact.
+    // A zero exact-search threshold requests heuristic starts only (also
+    // used when the objective solver evaluates many subsets). A positive
+    // quantity threshold limits column generation on the expanded order.
+    if options.auto_exact_max_quantity > 0
+        && problem.demands.len() <= options.auto_exact_max_types
+        && let Some(solution) = repeated::certified_cover(problem, options.exact_pattern_limit)
+    {
+        return Ok(solution);
     }
-    let mut best = best.ok_or_else(|| {
-        last_error.unwrap_or_else(|| {
-            crate::BinPackingError::Unsupported(
-                "auto: no heuristic candidates were run".to_string(),
-            )
-        })
-    })?;
+    // Local search already constructs both deterministic baselines in
+    // tie-breaking order. Share that work and report the winning strategy.
+    let mut best = heuristics::solve_portfolio(problem, options)?;
 
     // Exact solver runs after heuristics — its result takes precedence when
     // it reports `exact = true` even if the heuristic score is equal.
@@ -127,10 +113,14 @@ fn solve_auto(problem: &OneDProblem, options: &OneDOptions) -> Result<OneDSoluti
         && problem.total_quantity() <= options.auto_exact_max_quantity;
 
     if should_attempt_exact
-        && let Ok(exact) = exact::solve_exact(problem, options)
-        && (exact.is_better_than(&best) || exact.exact)
+        && let Ok(exact) = exact::solve_with_incumbent(problem, options, Some(&best))
     {
-        best = exact;
+        if exact.is_better_than(&best) || exact.exact {
+            best = exact;
+        } else {
+            // A certified lower bound applies to every incumbent.
+            best.lower_bound = exact.lower_bound;
+        }
     }
 
     Ok(best)
@@ -139,6 +129,36 @@ fn solve_auto(problem: &OneDProblem, options: &OneDOptions) -> Result<OneDSoluti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solve_checks_expansion_and_actual_material_cost() {
+        let mut p = OneDProblem {
+            stock: vec![Stock1D {
+                name: "bar".into(),
+                length: 1,
+                kerf: 0,
+                trim: 0,
+                cost: f64::MAX,
+                available: None,
+            }],
+            demands: vec![CutDemand1D {
+                name: "cut".into(),
+                length: 1,
+                quantity: u32::MAX as usize,
+            }],
+        };
+        let options =
+            OneDOptions { algorithm: OneDAlgorithm::FirstFitDecreasing, ..Default::default() };
+        assert!(
+            matches!(solve_1d(p.clone(), options.clone()), Err(crate::BinPackingError::Unsupported(message)) if message.contains("expanded"))
+        );
+        p.demands[0].quantity = 2;
+        assert!(
+            matches!(solve_1d(p.clone(), options.clone()), Err(crate::BinPackingError::Unsupported(message)) if message.contains("cost"))
+        );
+        p.stock[0].length = 2;
+        assert_eq!(solve_1d(p, options).expect("one bar").total_cost, f64::MAX);
+    }
 
     #[test]
     fn auto_upgrades_from_ffd_when_other_heuristics_are_better() {
@@ -261,7 +281,10 @@ mod tests {
         assert_eq!(auto.algorithm, local.algorithm);
         assert_eq!(auto.stock_count, local.stock_count);
         assert_eq!(auto.total_waste, local.total_waste);
-        assert!(!auto.exact);
+        // The exact backend is disabled, but the exchange itself meets the bound.
+        assert!(auto.exact);
+        assert_eq!(auto.lower_bound, Some(2.0));
+        assert_eq!(auto.metrics.generated_patterns, 0);
     }
 
     #[test]

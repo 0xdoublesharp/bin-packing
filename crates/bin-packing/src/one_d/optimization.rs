@@ -185,6 +185,7 @@ impl Model for OneDProblem {
         // The native estimate belongs to the compact selected subproblem, not
         // to the original demands that this result conserves as placed/unplaced.
         solution.stock_requirements.clear();
+        let truncated = !solution.exact;
         if !matches!(options.objective, PackingObjective::BinCount | PackingObjective::TotalCost)
             || selected.iter().zip(&self.demands).any(|(&n, d)| n < d.quantity)
         {
@@ -198,7 +199,7 @@ impl Model for OneDProblem {
             waste: u128::from(solution.total_waste),
             extents: if one_bin { extents.to_vec() } else { self.dimensions() },
             states,
-            truncated: !solution.exact,
+            truncated,
             problem: effective,
             solution,
             stocks,
@@ -262,12 +263,15 @@ mod tests {
             p,
             OptimizationOptions {
                 objective: PackingObjective::OpenDimensionX,
+                max_evaluations: 1,
                 ..Default::default()
             },
         )
         .expect("open length");
         assert!(result.report.complete);
         assert_eq!(result.report.open_extents, vec![9]);
+        assert_eq!(result.report.evaluations, 1);
+        assert_eq!(result.effective_problem.stock[0].length, 9);
         assert!(result.report.primary_optimal);
     }
     #[test]

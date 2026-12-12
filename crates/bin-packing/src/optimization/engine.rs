@@ -179,8 +179,16 @@ pub(crate) fn solve<P: Model>(
         states: 0,
         truncated: false,
     };
+    // With one linear bar the material bound is attainable in any order.
+    // Try its exact length even when the evaluation budget is just one.
+    // If it cannot fit, retain the full extent for a partial witness.
+    let linear = dimensions.len() == 1 && !axes.is_empty();
+    let mut initial = dimensions.clone();
+    if linear {
+        initial[0] = problem.packing.open_bound(axes).min(u128::from(initial[0])) as u32;
+    }
     let mut best = evaluator
-        .run(&requested, &dimensions, !axes.is_empty())?
+        .run(&requested, &initial, !axes.is_empty())?
         .ok_or_else(|| invalid("search", "no initial evaluation"))?;
     if options.objective == PackingObjective::Knapsack {
         let mut frontier = vec![requested.clone()];
@@ -229,7 +237,7 @@ pub(crate) fn solve<P: Model>(
         if !frontier.is_empty() {
             evaluator.truncated = true;
         }
-    } else if !axes.is_empty() {
+    } else if !axes.is_empty() && !linear {
         // Heuristic failure is not infeasibility proof. Binary search is an
         // exploration policy only; the complete incumbent is always retained.
         let orders: Vec<Vec<usize>> = if axes.len() == 2 {
