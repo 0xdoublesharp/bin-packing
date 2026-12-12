@@ -1,7 +1,7 @@
 # First-Fit Decreasing (`first_fit_decreasing`)
 
 `OneDAlgorithm::FirstFitDecreasing` — classic FFD construction for 1D
-cutting stock. Deterministic, O(n²), no randomness, no configuration knobs.
+cutting stock. The order and the bar selection are deterministic.
 It is the baseline that every other 1D algorithm is measured against.
 
 ## Mechanism
@@ -12,7 +12,7 @@ It is the baseline that every other 1D algorithm is measured against.
    tiebreaker so two same-length cuts from different demands always come
    out in a fixed order.
 3. For each piece in that order:
-   1. Scan the currently-open bins in creation order and place the piece in
+   1. Place the piece in
       **the first bin that can accept it** after kerf accounting. A bin
       accepts a piece iff
       `bin.used_length + (piece.length + kerf_if_not_first_cut) <= stock.usable_length`.
@@ -48,10 +48,12 @@ The returned `OneDSolution.metrics.iterations` is always `1`. The
 
 ## Complexity
 
-- **Time**: O(n²) worst case — each of `n` pieces scans up to `O(n)`
-  existing bins. In practice the inner scan is much shorter because bins
-  close once they're tightly filled.
-- **Space**: O(n) for the expanded piece list and bin state.
+Single-stock orders of at least 128 cuts take O(n log n) time and O(n)
+space. A tree stores the largest remaining length after the next kerf
+in each range of bars. Descending into the leftmost range that fits
+finds the first available bar. Only its path to the root needs updating.
+Smaller or multi-stock orders scan existing bars, taking up to O(n) per
+cut plus any projection work when choosing among fresh stocks.
 
 ## Ranking and solution fields
 
@@ -70,9 +72,8 @@ The returned `OneDSolution.metrics.iterations` is always `1`. The
   required and accept a heuristic bar count.
 - As the **warm start** for local search — in the default Auto mode,
   `local_search` seeds from both FFD and BFD.
-- On very large instances (`n > 10_000`) where even O(n²) is borderline,
-  consider calling FFD directly rather than letting Auto run the full
-  ensemble. Classical approximation guarantees for identical, uncapped bins
+- Calling FFD directly skips Auto's other searches.
+  Classical approximation guarantees for identical, uncapped bins
   must not be applied to arbitrary mixed-stock, kerf, trim or finite-inventory jobs.
 
 ## When to avoid it

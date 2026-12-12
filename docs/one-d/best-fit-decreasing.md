@@ -3,16 +3,14 @@
 `OneDAlgorithm::BestFitDecreasing` — the same decreasing-length construction
 as [FFD](first-fit-decreasing.md), but instead of scanning bins in creation
 order it picks the bin that leaves the smallest remaining gap after
-placement. Still deterministic, still O(n²), no randomness.
+placement. The order and the bar selection are deterministic.
 
 ## Mechanism
 
 1. Expand `demands` into a flat list of `n` piece instances.
 2. **Sort pieces by length, descending** (same as FFD).
 3. For each piece in that order:
-   1. Collect every currently-open bin where the piece fits, compute
-      `remaining_after_placement = bin.remaining_length - kerf_delta`, and
-      pick the bin minimizing the lexicographic tuple
+   1. Among open bars where the piece fits, pick the bar minimizing
       `(remaining_after_placement, stock.cost)`. The cost tiebreaker lets
       BFD prefer filling a cheaper bin when two bins would leave the same
       residual.
@@ -27,12 +25,10 @@ vector contains one line:
 
 ## How it differs from FFD
 
-FFD commits to the first bin that *fits*. BFD commits to the bin that fits
-*tightest*. In the expected case where many bins are partially filled, BFD
-closes bins faster and opens fewer new ones. Its result relative to FFD depends on the workload; neither heuristic
-is a general guarantee of fewer bars. On highly uniform workloads (everything is the
-same size) they produce identical output because every fit is equally
-tight.
+FFD picks the first bar that fits. BFD picks the bar with the least
+remaining room after placement. Which uses fewer bars depends on the
+order. With a single stock type and identical cuts, both make the
+same choices.
 
 BFD is also the seed that [local search](local-search.md) often starts
 from — the local search compares the FFD and BFD constructions up front
@@ -41,9 +37,11 @@ loop.
 
 ## Complexity
 
-- **Time**: O(n²) — each of `n` pieces evaluates every open bin for the
-  tight-fit comparison.
-- **Space**: O(n).
+Single-stock orders of at least 128 cuts take O(n log n) time and O(n)
+space. The index sorts open bars by usable room after the next kerf,
+then by bar number. A lower-bound lookup for the cut length returns the
+tightest fit and preserves the earliest bar on ties. Smaller and multi-stock
+orders scan all open bars, plus any projection work for new stock.
 
 ## Ranking and solution fields
 
@@ -55,8 +53,7 @@ loop.
 
 ## When to use it
 
-- As a **fast deterministic heuristic** when you want better packing than
-  FFD without the cost of local search.
+- To compare a deterministic tightest-fit baseline with FFD.
 - When the workload is **dominated by pairs of mid-sized cuts** — BFD
   aggressively collects two-piece bins, which is often the shape that
   wastes the most capacity under FFD.

@@ -1,4 +1,4 @@
-# DoubleSharp Counterpoint 2D (`auto`)
+# Default sheet solver (`auto`)
 
 The default solver looks for a layout whose quality can be proven directly.
 If the proof covers only the sheet count, it compares that layout with
@@ -128,6 +128,34 @@ residue and area tests here use no coordinate-sized grid.
 for normalized, disjoint placements satisfying the free-space and boundary
 conditions. The visit limit and placement order remain heuristic.
 
+### Joining parts into full sheets (`slicing_cover`)
+
+Auto divides the total padded part area by the padded sheet area and
+rounds up. A complete layout using exactly that many sheets proves the
+minimum count. The search considers a single stock type without edge
+relief and uses each part in its supplied orientation.
+
+First divide the quantities and target sheet count by their common
+divisor. The solver can repeat the resulting batch without splitting a
+copy. Divide padded lengths by the common divisor on each axis. Factor
+the average area per sheet on this grid and try the widest fitting
+rectangle, allowing unused material beyond the rectangle.
+
+On grids up to 256 × 256 with at most 128 copies per batch, two bit
+masks identify complementary lengths that can meet along a straight
+cut. The solver works up from the pieces, then traces possible cuts
+back down from the target. It expands only rectangles that could
+participate in a full sheet. Each copy gets its own bit. Two rectangles
+can join only when their copy sets are disjoint. The last step chooses
+a set of sheets covering every copy exactly once, starting with the part
+that has the fewest compatible sheets.
+
+The search limits the number of cuts, pairs, stored layouts, and cover
+choices. It also favors balanced cuts on larger jobs. A miss leaves the
+ordinary search available, including any allowed rotations. A complete
+cover with waste still competes on offcut quality. A zero-waste cover
+settles the full ranking.
+
 ## Repeated parts on several sheets (`slicing_patterns`)
 
 After either ensemble, Auto can use the same [slicing patterns](../three-d/auto.md#slicing-patterns)
@@ -147,10 +175,48 @@ the available stock, place every part and either resolve a shortage or
 use fewer sheets. Existing ties keep their offcut ranking. The label
 `slicing_patterns` identifies a winning layout in the output.
 
+## Nested strip packing (`strip_knapsack`)
+
+Auto also tries building strips along either axis for 24–1,024 parts
+on one stock type with at least two demand rows and no edge relief.
+This is useful when parts have similar heights but many different widths.
+
+1. Start a strip with the tallest remaining part. Search the next 32
+   parts for a combination with high covered padded area within the
+   remaining width. All of them are at most as tall as the anchor.
+2. Start a sheet with the tallest remaining strip. Use the same subset
+   algorithm to fill the remaining height with whole strips.
+3. Repeat with the coordinate axes exchanged. This changes the cut
+   direction and preserves grain. A part rotates only when its original
+   orientation cannot fit and rotation is allowed.
+
+Each subset uses a 32-bit mask and at most 257 table entries. Divide
+large spans and fitting lengths by their common divisor first. If the
+span still exceeds 256 units, round the available space down and each
+required length up to fit the table. Try unselected parts again in
+the true remaining space. The rounded search can miss combinations,
+but every selected subset fits.
+The solver replays original dimensions with the blade gap. Each sheet
+has a slicing layout. Only a complete plan that saves a sheet or
+resolves a shortage can replace the current result.
+
 ## Default ensemble (`guillotine_required = false`)
 
-The unrestricted fallback evaluates the following eleven constructions with this tie-breaking order and keeps whichever
-is best under `is_better_than`:
+For more than 16 parts on one stock type without edge relief, the solver
+starts with four MaxRects variants. Up to 256 parts, it can also try a
+slicing tree and a best-fit shelf layout. If a complete layout still
+exceeds the bound, it can try multistart and rotation search. It can
+stop when any candidate proves a minimum sheet count.
+
+On a complete layout of up to 128 parts that still exceeds the bound,
+the solver can also try rebuilding a slicing layout if saving one sheet
+would leave at most eight parts per sheet on average. The ordinary
+ranking selects the winner. Through-cuts are optional here.
+
+The unrestricted fallback evaluates up to eleven constructions in the
+following tie-breaking order. It skips multistart when there are no
+geometric ties to break, and rotation search when no part has two
+distinct legal orientations. Either would repeat the first MaxRects run.
 
 1. [`max_rects`](max-rects.md#max_rects--best-area-fit-baf) — Best-Area-Fit MaxRects. Seed the `best` slot.
 2. [`max_rects_best_short_side_fit`](max-rects.md#max_rects_best_short_side_fit--best-short-side-fit-bssf) — BSSF MaxRects.
@@ -173,8 +239,9 @@ The ensemble is deliberately curated to cover several failure modes:
 - **Skyline and skyline-min-waste** catch workloads where a 1D-over-x
   representation outperforms 2D free-rect tracking.
 - **BFDH** is the fast shelf baseline — a cheap safety net on simple
-  workloads. Its row-wise layouts are guillotine-style, but the current
-  solver reports `solution.guillotine = false` for shelf variants.
+  workloads. Shelf layouts are structurally verified for two-stage kerfed
+  guillotine cuttability in O(N log S) time and report `solution.guillotine = true`
+  when valid.
 - **Two Guillotine variants** extend the above with non-MaxRects
   geometry, often winning on workloads with many similar-size items.
 - **MultiStart** gives the ensemble access to non-greedy BAF runs that
@@ -182,7 +249,8 @@ The ensemble is deliberately curated to cover several failure modes:
 - **RotationSearch** explores the global rotation assignment landscape,
   catching workloads where greedy per-placement rotation is suboptimal.
 
-**Not in the default ensemble** (reachable only via explicit selection):
+The unrestricted fallback omits the following variants. Some also run in
+the through-cut ensemble.
 
 - [`max_rects_bottom_left`](max-rects.md#max_rects_bottom_left--bottom-left-bl) — dominated by BAF / BSSF on bin count, kept for visualization purposes.
 - [`guillotine`](guillotine.md#guillotine--best-area-fit--beamboth) (BAF+BeamBoth) — close to `guillotine_best_short_side_fit` in practice.
@@ -194,8 +262,11 @@ You can always bypass Auto and invoke these explicitly via
 
 ## Guillotine-required ensemble (`guillotine_required = true`)
 
-When `TwoDOptions.guillotine_required = true`, Auto narrows its candidate
-set to the full [Guillotine family](guillotine.md):
+For more than 16 parts on one stock type without edge relief, Auto
+starts with a slicing tree, then tries two shelf methods and three
+narrow beam searches while the count remains open. For other jobs the
+fallback evaluates seven [Guillotine variants](guillotine.md) and two
+shelf constructions. It keeps only verified through-cut layouts.
 
 1. `guillotine` — BAF + BeamBoth.
 2. `guillotine_best_short_side_fit` — BSSF + BeamBoth.
@@ -204,14 +275,37 @@ set to the full [Guillotine family](guillotine.md):
 5. `guillotine_longer_leftover_axis` — BAF + LLAS.
 6. `guillotine_min_area_split` — BAF + MinArea.
 7. `guillotine_max_area_split` — BAF + MaxArea.
+8. `best_fit_decreasing_height` — BFDH shelf (kept when structurally verified guillotine).
+9. `first_fit_decreasing_height` — FFDH shelf (kept when structurally verified guillotine).
 
-All seven produce `TwoDSolution.guillotine = true`. Auto skips the
-MaxRects, Skyline, Shelf, MultiStart, and RotationSearch families.
-Repeated bands and slicing patterns are sliceable by construction. A contour layout qualifies
-only if the cut-tree check succeeds.
+Auto skips the MaxRects, Skyline, MultiStart, and RotationSearch families.
+Repeated bands, slicing patterns, strips, and slicing trees are cuttable
+by construction. A contour layout qualifies only if the cut-tree check
+succeeds.
 
-See [2D overview — `guillotine_required`](README.md#guillotine_required-and-twodsolutionguillotine)
-for why the flag does not participate in the solution comparator.
+## Adaptive spaces and slicing-tree repair (`adaptive_spaces_2d`)
+
+For a single stock type without edge kerf relief and 2–4,096 parts, the
+solver can try to improve a layout that still exceeds the [sheet-count
+bound](bounds.md). It removes and repacks groups of sheets, favoring
+emptier ones. A complete layout can replace a partial result. To replace
+a complete layout, the repair must save a sheet.
+
+- **Through-cuts.** The solver can rebuild up to five sheets at a time.
+  Each node of a slicing tree stores its occupied size `(w, h)` and the
+  available room `(aw, ah)` allowed by the rest of the tree. A padded part
+  `(pw, ph)` fits beside the node exactly when `w + pw <= aw && ph <= ah`.
+  Exchanging axes gives the test for stacking it above the node.
+  The [Lean model](../../proofs/Slack.lean) proves the test and shows that
+  the tree yields a guillotine layout.
+- **Unrestricted layouts.** With up to 400 demand rows, a skyline search
+  tries both sheet directions and prioritizes parts stranded in earlier
+  attempts. The solver can then rebuild up to three sheets at a time using
+  MaxRects. It checks four coordinates together in a single `u128` word
+  when their sizes permit it.
+
+See [through-cut compatibility](README.md#guillotine_required-and-twodsolutionguillotine)
+for the meaning of the `guillotine` flag.
 
 ## Ranking
 
@@ -238,27 +332,26 @@ ensemble order wins.
   used by the single-run families.
 - **`auto_rotation_search_max_types`** — passed to
   `rotation_search`; controls the exhaustive-vs-sampled threshold.
-- **`seed`** — passed to `multi_start` and `rotation_search`, the two
-  randomized families in the ensemble. When `seed = None`, both fall
-  back to their internal constants so the Auto run is still
-  reproducible across processes.
+- **`seed`** controls multistart, sampled rotation search, and randomized
+  repair moves. An omitted seed uses fixed internal defaults. The adaptive
+  entry points use zero when the seed is omitted.
 
 The `guillotine_required` flag is consumed directly by Auto itself to
 route the dispatch path.
 
 ## Complexity
 
-After the geometric checks, the default fallback
-runs eleven constructions; the guillotine-required ensemble runs seven.
-The `parallel` feature can evaluate independent candidates concurrently on
-native multicore hosts; WASM evaluates them sequentially. Candidate reduction
-preserves ensemble order for ties. Actual runtime depends on input and controls.
+After the geometric checks, the general fallback tries up to eleven
+constructions for unrestricted layouts or nine for through-cuts. The
+single-stock paths above can stop sooner. With the `parallel` feature,
+native multicore hosts can evaluate independent candidates concurrently.
+WebAssembly evaluates them sequentially. Ensemble order breaks ties.
 
 ## When to use it
 
 - As the **default**. `TwoDOptions::default().algorithm` is Auto.
-  It returns early when every ranking criterion is settled and
-  otherwise compares the eligible layouts.
+  It compares eligible layouts and can stop at a proven sheet count
+  on larger single-stock jobs. Offcut quality can still vary.
 - When you want **the best answer in the configured Auto portfolio** without
   having to profile your workload against each variant.
 - When you need **guillotine compatibility** — set

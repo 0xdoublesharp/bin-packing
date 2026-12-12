@@ -1,4 +1,4 @@
-# DoubleSharp Counterpoint Ensemble (`auto`)
+# Default box solver (`auto`)
 
 `ThreeDAlgorithm::Auto` runs a tiered ensemble of 3D algorithms and returns
 the best successful candidate under `ThreeDSolution::is_better_than`. If every
@@ -73,8 +73,8 @@ width in each group. For example, with a span of 11 and edges of 4 and
 Doing this on all three axes lets more catalogues fit the work limit.
 An equal-scoring pattern may appear in a different order after reduction.
 
-When the full catalogue exceeds its budget, Counterpoint Ensemble can
-still build a smaller sample. For each cuboid it keeps a layout with the
+When the full catalogue exceeds its budget, the solver can still build
+a smaller sample. For each cuboid it keeps a layout with the
 largest occupied volume and one layout per box type that prioritizes
 copies of that type. Given bin volume `V`, each type scores a layout as
 `copies × (V + 1) + occupied volume`. One more copy beats any difference
@@ -124,6 +124,56 @@ leaves, a one-axis reduction step, score ordering, addition across a cut,
 the 64-bit score limit, exchange arithmetic and conservation of each
 count after trimming. The [benchmark report](../experiments/2026-12-11-same-host.md)
 separates the 47 development orders from the additional tests.
+
+## Matching faces
+
+When two boxes have identical faces, joining them along that face fills
+a larger block exactly. The solver tries this with one bin type, at least
+two demand rows, and at most 512 boxes. A block can rotate only if all its
+children permit the resulting orientations.
+
+### Exact cover of full bins
+
+The solver first tries joining boxes with few matching partners. It can
+set aside blocks that already fill a bin and search for a cover of the
+remaining boxes. If a greedy choice might have hidden a better match,
+the solver can repeat the search with fewer forced joins or start again
+from individual boxes.
+
+The search groups equivalent boxes and tracks how many copies of each
+shape a block contains. Two blocks can join only when their combined
+counts fit the available supply. When all rotations are legal, equivalent
+rotations can share one entry. Full-face slabs can also combine by adding
+their thicknesses along the remaining axis.
+
+The cover search tries whole-bin blocks first, then allows smaller blocks.
+It must account for every copy exactly once. The solver restores original
+names and orientations as it expands the chosen trees. If the total volume
+fills the bins exactly, volume alone proves that fewer bins are impossible.
+A layout with gaps can also prove the count by meeting an independent bound.
+
+Each cover search considers up to 64 bins, 6,144 block nodes, and 2,048
+candidate roots, with a budget of up to 65,536 probes. A search that runs
+out of work leaves feasibility open.
+
+### Greedy joins
+
+For unrestricted jobs, the solver can also send joined blocks and the
+remaining boxes to Extreme Points when joining reduced the number of
+objects by at least a quarter. Each compression pass allows up to 16
+rounds and 32,768 pair checks.
+
+A `face_blocks` layout must be complete and improve the current result.
+Each block has a cutting tree, but different blocks in one bin can
+interlock. The Extreme Points fallback therefore marks the result as
+guillotine-compatible only when each bin holds one block. Setting
+`guillotine_required` skips this fallback.
+
+The [Lean proofs](../../proofs/Slicing.lean) show that a valid matching-face
+tree preserves the names, orientations, dimensions, and volume of its
+leaves. Expanding the trees of a valid block layout preserves containment
+and separation. The Rust search and the mapping of copies to leaves are
+tested separately.
 
 ## Item-specific volume bound
 
@@ -236,6 +286,31 @@ For a single stock type, Auto tries the first eligible constructor before
 dispatching the others. A complete packing at the lower bound settles all
 ranking criteria because the count fixes both waste and cost. In that case
 Auto stops. Otherwise it compares the remaining candidates in order.
+
+## Adaptive spaces
+
+If the count remains open after the ensemble, the solver can try a repair
+on one bin type with at least two demand rows and up to 512 boxes.
+
+For unrestricted jobs, `adaptive_spaces` starts each bin as one empty
+cuboid. Each placement splits every intersecting space at its six faces.
+The solver removes contained spaces and strips too narrow for any legal
+orientation. Remaining spaces may overlap, so adding their volumes would
+overstate capacity.
+
+Trials use both volume and surface-area ordering. Some penalize gaps too
+narrow for any box. If the target count strands boxes, the next trial
+moves those boxes toward the front. A complete improvement tightens the
+target by one bin. Up to 16 construction passes share a budget of 262,144
+orientation and containment comparisons.
+
+If a complete layout still exceeds the bound, the solver can dismantle
+and rebuild groups of bins with a separate budget of 262,144 probes.
+Through-cut jobs go straight to this repair with `slicing_tree_rr_3d`.
+Each rebuilt bin has a slicing tree. The [Lean model](../../proofs/Slack.lean)
+covers subtree replacement and the packed integer comparisons used to
+test containment and overlap. Only a complete improvement replaces the
+current layout. A minimum count still requires an independent bound.
 
 ## Ranking
 

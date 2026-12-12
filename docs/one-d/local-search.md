@@ -46,16 +46,11 @@ search keeps the previous layout and leaves the count open.
 
 For `run in 0..multistart_runs.max(1)`:
 
-1. **Perturb the piece order.** `perturb_piece_order` does three things:
-   1. Shuffle the piece list uniformly.
-   2. Re-sort descending. This restores the decreasing-size prior that
-      makes construction heuristics work, but on a freshly shuffled tie
-      ordering — two pieces of identical length can now end up in either
-      order, whereas the raw baseline always uses `demand_index` as the
-      tiebreaker.
-   3. Do `max(n / 4, 1)` random swaps between piece pairs whose lengths
-      differ by at most `5`. This injects near-miss reorderings that a
-      pure shuffle-then-sort wouldn't produce.
+1. Start from decreasing lengths with demand index breaking ties.
+   Advance the seeded generator as for a shuffle, using zero-sized
+   placeholders. This preserves the previous sequence of random draws
+   without sorting the cuts again. Try `max(n / 4, 1)` random swaps,
+   accepting pairs whose lengths differ by at most 5.
 2. **Pack** the perturbed order with best-fit on even runs and first-fit
    on odd runs, alternating between the two placement strategies. This
    turns the single `run` index into two independent trajectories.
@@ -63,7 +58,9 @@ For `run in 0..multistart_runs.max(1)`:
    run the **bin-elimination repair pass** (see Phase 3).
 4. Compare the candidate against the running best under the 1D comparator.
    If it improves, swap it in and record an `"accepted improved run N"`
-   note.
+   note. For a complete single-stock baseline, restarts use row indices
+   and restore names only when the candidate uses fewer bars. Equal
+   counts fix cost and waste.
 
 ### Phase 3 — bin-elimination repair
 

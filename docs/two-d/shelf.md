@@ -23,41 +23,25 @@ subsequent literature.
 1. **Expand and sort items** by declared height descending, with area as a
    tiebreaker and width as the third key. Area widens to `u64` before
    multiplying.
-2. **For each item in that order:**
-   1. **Try an existing shelf.** Consult the variant-specific
-      `choose_existing_shelf`. If a shelf accepts the item, place it at
-      `(shelf.used_width, shelf.y)` and increment `shelf.used_width` by
-      the placed width.
-   2. **Try opening a new shelf** on one of the already-open sheets.
-      `choose_new_shelf` consults the same variant selector to find a
-      target sheet, then computes the new shelf's `y` as the current
-      top of the topmost shelf on that sheet. If the new shelf fits
-      within the remaining sheet height, place at `(0, y)` and push a
-      new `Shelf { y, height: item.height, used_width: item.width }`.
-   3. **Open a fresh sheet.** If neither step above worked, select a
-      new sheet via `choose_new_sheet`, which picks the sheet type
-      with minimum `waste = sheet.area - item.area` (ties broken by
-      cost). The new sheet starts with a single shelf at `y = 0`
-      containing the item.
-   4. Items that can't fit any sheet in any orientation are appended
-      to `unplaced`.
-3. The returned `TwoDSolution.metrics.explored_states` tracks one
-   increment per item processed. `metrics.iterations = 1`.
+2. **Try an existing shelf.** Place the item after the last item in a
+   compatible row, leaving one kerf between them.
+3. **Try a new shelf.** If no row accepts the item, try starting a row
+   on an open sheet. Leave one kerf below the preceding row. The first
+   item sets the height of the new row in its chosen orientation.
+4. **Try a fresh sheet.** The [new-sheet rule](#new-sheet-selection)
+   selects available stock and starts its first row at the origin. If no
+   suitable stock remains, add the item to `unplaced`.
 
-**All three variants produce row-wise guillotine-compatible layouts**, but
-the current implementation reports `TwoDSolution.guillotine = false` for
-Shelf results. Auto's `guillotine_required` path therefore uses the
-Guillotine family rather than Shelf.
+**All three variants check the shelf structure** on every sheet. The
+solver verifies row and placement bounds and the required kerf gaps before
+setting `TwoDSolution.guillotine`. Verified BFDH and FFDH layouts can
+compete in the [through-cut ensemble](auto.md#guillotine-required-ensemble-guillotine_required--true).
 
 ## Shelf acceptance
 
-A shelf accepts an item in some orientation iff:
-
-- The item's height (in that orientation) is ≤ the shelf's height
-  (shelves keep their original height — a shorter item does not
-  shrink the shelf, which is the whole reason the DFH order matters).
-- The item's width fits in the remaining shelf width: `shelf.used_width
-  + item.width ≤ sheet.width`.
+A part in an allowed orientation must fit the row height. It must also
+satisfy `used_width + kerf + part_width ≤ effective_sheet_width` when the
+row already has an item. The first part in a row pays no leading gap.
 
 When multiple orientations satisfy both checks, the orientation
 producing the smaller `remaining_width` after placement wins, with
@@ -77,10 +61,8 @@ eligible to receive a new shelf. When that sheet runs out of vertical
 space, NFDH opens a fresh sheet and the current-shelf pointer moves
 again.
 
-**Rationale.** NFDH is the simplest shelf strategy: it only tracks
-one open shelf at a time, giving it O(1) placement and the tightest
-implementation-level memory footprint. Its worst-case approximation
-ratio is `2 · OPT + 1` for the number of sheets used.
+NFDH checks only the current shelf. Closing earlier rows can leave
+usable space behind.
 
 **Output algorithm name:** `"next_fit_decreasing_height"`.
 
@@ -94,11 +76,8 @@ it.
 open sheets and pick the first one that has enough remaining vertical
 space to host a new shelf at the item's height.
 
-**Rationale.** FFDH can reuse earlier shelves that NFDH would have
-abandoned, producing strictly-better-or-equal packings at the cost of
-per-placement scanning over the open shelves. The worst-case
-approximation ratio is `1.7 · OPT + 1` — a tangible improvement over
-NFDH.
+FFDH can reuse a shelf that NFDH closed earlier. The extra scan may
+improve utilization. Either method can win on an individual order.
 
 **Output algorithm name:** `"first_fit_decreasing_height"`.
 
@@ -106,72 +85,54 @@ NFDH.
 
 **Existing-shelf selector:** collect every shelf across every sheet
 that accepts the item in some orientation, then pick the one with
-**smallest `remaining_width`** after placement. Ties break on shelf
-height ascending, then sheet / shelf index.
+**smallest `remaining_width`** after placement. Ties favor the shorter oriented
+part, then earlier sheet and shelf indices.
 
 **New-shelf selector:** among open sheets eligible for a new shelf,
 pick the one that would leave the smallest `remaining_width` after
 the new shelf is placed.
 
-**Rationale.** BFDH closes shelves faster than FFDH because every
-placement commits to the tightest available fit. Often beats FFDH by
-a small but consistent margin on mixed-width workloads. BFDH is the
-shelf variant that [Auto](auto.md) includes in its default ensemble
-(NFDH and FFDH are reachable only via explicit selection).
-
-**Note on "best fit".** "Best fit" here means "tightest along the
-shelf's fill axis" — the comparator minimizes leftover shelf width
-(horizontal slack), not leftover shelf height. Leftover shelf height
-is always zero immediately after a shelf is opened (the shelf's
-height equals its first item's height) and is fixed for the rest of
-the shelf's lifetime, so it does not participate in the comparator.
+BFDH prioritizes filling each row across its width. A shorter part can
+leave space above it that the row cannot reuse. The unrestricted
+fallback includes BFDH. The through-cut fallback also includes FFDH.
 
 **Output algorithm name:** `"best_fit_decreasing_height"`.
 
 ## New-sheet selection
 
-Shelf variants use a simpler new-sheet comparator than MaxRects /
-Skyline / Guillotine: candidates are ranked by
-lex `(waste, cost, stock_index)` where
-`waste = sheet.area - item.area` widened to `u64`. There is no
-scoring-family interaction — once the existing-shelf and new-shelf
-paths have been exhausted, the next sheet is simply the tightest-fit
-unused sheet by area.
+For mixed stock, the solver projects how many of the remaining parts each
+available sheet and orientation could take using a shelf layout. It prefers
+more placements, then less unused area after the first item, lower cost,
+and earlier stock order. With one stock type the projection is skipped.
+Area uses the effective sheet dimensions and `u64` arithmetic.
 
 ## Complexity
 
-- **NFDH:** O(n) total. The selector is O(1) per item.
-- **FFDH:** O(n × total_shelf_count) total. Typically fine because
-  the total shelf count grows slowly relative to n.
-- **BFDH:** O(n × total_shelf_count) total. Same order as FFDH — the
-  best-fit pass touches every candidate shelf — but with a constant
-  factor for the `min_by` rather than an early-return scan.
-- **Space:** O(n + total_shelf_count). Much smaller than MaxRects or
-  Guillotine because shelves are a compact one-dimensional
-  representation.
+Sorting n parts costs O(n log n). NFDH checks one existing shelf. FFDH
+can stop at the first fit and BFDH can scan all shelves. After a placement
+on an existing shelf, updating the sheet's maximum remaining width can
+also scan its rows. Single-stock placement takes at most O(n × S) time
+for S shelves, plus the final structural check. Mixed stock adds the cost
+of projections when opening sheets. Storage is O(n + S) for parts and
+shelves, plus stock counters.
 
 ## Output
 
 - `TwoDSolution.algorithm` = `"next_fit_decreasing_height"`,
   `"first_fit_decreasing_height"`, or `"best_fit_decreasing_height"`.
-- `guillotine = false` in the current implementation, even though the shelf
-  structure itself is guillotine-compatible.
+- `guillotine = true` when every sheet passes the structural check.
 - `metrics.iterations = 1`, `metrics.explored_states = n`.
 - `notes = ["decreasing-height shelf packing heuristic"]`.
 
 ## When to use the shelf family
 
-- When you need **speed on large workloads**. Shelf variants are the
-  fastest 2D family in the library — O(n) to O(n × shelves) with
-  tiny constants.
+- When you want a simple row-based baseline for large orders.
 - When items are **strongly sorted by height** — NFDH and FFDH shine
   when the first few items define a tall shelf and subsequent items
   fit comfortably under the resulting row.
-- When **guillotine compatibility is required** and you want simpler
-  output than the Guillotine beam search. Shelf layouts are trivially
-  guillotine by construction: one horizontal cut per shelf, then one
-  vertical cut per item within the shelf. If callers need the returned
-  `guillotine` flag to be true, select the Guillotine family instead.
+- When **guillotine compatibility is required** and a row layout suits
+  the stock. Cut the shelves horizontally, separate each row into columns,
+  then trim individual pieces to height as needed.
 
 ## When to avoid it
 
@@ -195,7 +156,7 @@ let solution = solve_2d(
         ..Default::default()
     },
 )?;
-assert!(!solution.guillotine);
+assert!(solution.guillotine);
 ```
 
 All three variants:

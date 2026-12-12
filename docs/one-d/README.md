@@ -12,7 +12,7 @@ algorithm is chosen via `OneDOptions.algorithm`.
 
 1. **[First-Fit Decreasing (`first_fit_decreasing`)](first-fit-decreasing.md)** —
    sort cuts descending, place each into the first open bin that fits.
-   Deterministic, O(n²).
+   Large single-stock jobs use an O(n log n) index.
 2. **[Best-Fit Decreasing (`best_fit_decreasing`)](best-fit-decreasing.md)** —
    same sort, but place each cut into the open bin with the tightest fit
    after placement. Typically better than FFD on mixed-size demand.
@@ -22,10 +22,11 @@ algorithm is chosen via `OneDOptions.algorithm`.
 4. **[Column Generation (`column_generation`)](column-generation.md)** —
    proves a minimum bar count by matching an integer lower bound or
    searching all patterns. Requires a single stock with unlimited inventory.
-5. **[Auto (`auto`)](auto.md)** — the default. Checks repeated orders for
-   a provably optimal pattern mix. Otherwise it shares both sorted baselines
-   with local search and stops heuristic work when FFD attains the material
-   bound. Small single-stock jobs can use column generation.
+5. **[Default bar solver (`auto`)](auto.md)** — checks for repeated patterns,
+   pairs, and full triples that prove a minimum count. It can repair two
+   bars, rebuild an order with bin completion, and reuse the sorted FFD
+   and BFD inputs in local search. Small single-stock jobs with unlimited
+   inventory can use column generation.
 
 ## Additional entry points
 

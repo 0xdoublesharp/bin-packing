@@ -93,10 +93,17 @@ placed items.
 
 ## Complexity
 
-Per placement: O(sheets × free_rects × orientations) candidate
-enumeration plus O(free_rects²) pruning. Over `n` items the total is
-roughly O(n² × average free rect count), which is workload-dependent
-but typically keeps up for `n` on the order of several thousand.
+Each sheet stores three maxima over free rectangles, covering area,
+shorter side and longer side. MaxRects and the guillotine beam skip any
+sheet that fails one of these tests. A pass still needs a rectangle that
+fits both dimensions in an allowed orientation. Consecutive identical
+parts can also skip MaxRects sheets that failed a previous search and
+have stayed unchanged.
+
+After a placement, MaxRects checks containment only for new fragments.
+An unchanged rectangle cannot be contained by a fragment because the
+fragment's parent would already have contained it. For F old rectangles
+and S fragments, pruning costs O(F + S × F), still O(F²) in the worst case.
 
 All area calculations widen to `u64` before multiplying to avoid
 overflow; `saturating_*` is used for coordinate arithmetic near the

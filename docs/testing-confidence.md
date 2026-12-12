@@ -18,6 +18,10 @@ The tests include independent geometry, inventory and physical constraint checks
   bounds and forged loading metadata.
 - Small finite knapsack oracles, mandatory demand accounting, objective changes,
   cropped defects/trims and fixed axle positions after cropping.
+- Exhaustive small packing comparisons for 1D bar-count bounds and dominance
+  reductions, and 2D sheet-count bounds before and after refinement. The
+  [adaptive example](two-d/adaptive.md#refining-through-cut-layouts-in-rust)
+  shows how a stronger bound can prove a layout already uses the fewest sheets.
 - A fixed-seed set of 64 generated jobs across 28 separate 3D strategies. Every
   result must place an item, respect finite stock and the single allowed source
   rotation, conserve quantities, stay within bounds and avoid overlap. Existing
@@ -43,11 +47,12 @@ standard foundations.
 | [Orthogonal](../proofs/Orthogonal.lean) | Even–odd crossing strips reconstruct material with axis-aligned edges, including concavities and holes. Tile clearance proves disjoint material. |
 | [Sloped](../proofs/Sloped.lean) | Exact cross-multiplication checks the ordering and separation of sloped strip edges at zero clearance, including concave polygons and holes. |
 | [IrregularExact](../proofs/IrregularExact.lean) | Exact sloped-tile and disc-to-segment clearance, distance preservation under exact rotations, error margins for approximate rotations, and conservative chord-slab bounds for minor arcs. |
-| [Optimality](../proofs/Optimality.lean) | Padded length, effective area, or volume can certify minimum count for complete single-stock-type packings. For repeated bars, complete prefix pricing bounds every bar and justifies the residual pruning rule. A tight price-per-usable-length bound can certify minimum 1D material cost across stock types with integral prices. |
+| [Optimality](../proofs/Optimality.lean) | Capacity bounds for complete single-stock packings, 1D pairing, shortfall and Martello–Toth L2 bounds, two-bar repair, exact-pair reductions, repeated-order pricing, and minimum material cost with integral stock prices. |
 | [ExactLinear](../proofs/ExactLinear.lean) | Exhaustive allocation proves attainability and excludes better count-first or cost-first scores with finite inventory and unplaced cuts. |
 | [ExactGrid](../proofs/ExactGrid.lean) | Exhaustive integer-grid placement excludes complete packings with fewer sheets or bins under source, orientation, and kerf constraints. |
 | [Contour](../proofs/Contour.lean) | The bitset updates, leading-zero deficit, histogram sweep and mixed-direction split give safe pruning under the normalized geometry and coverage assumptions. Periodic waste inequalities assume per-residue conservation in 2D and aggregate coverage in 3D, with disjoint hole accounting. |
-| [Slicing](../proofs/Slicing.lean) | Cutting a cuboid and deleting surplus leaves preserves geometry. Integer box intersection reduces to six coordinate comparisons. Guarded subtraction preserves a packed comparison lane. |
+| [Slicing](../proofs/Slicing.lean) | Cutting a cuboid and deleting surplus leaves preserves geometry. Expanding matching-face trees preserves their oriented leaves and volume in a valid zero-gap layout. Integer box intersection reduces to six coordinate comparisons. Guarded subtraction preserves a packed comparison lane. |
+| [Slack](../proofs/Slack.lean) | Available room characterizes valid subtree replacements in 2D and 3D slicing trees. The model covers guillotine layouts, removal of 2D kerf padding, conservation of parts during repair, and four- and six-lane integer comparisons. |
 | [Conditional](../proofs/Conditional.lean) | Simultaneous edge charges preserve capacity along every one-dimensional chain, including quantization and integer rounding. |
 | [Bounds](../proofs/Bounds.lean) | Conservative scales preserve one-axis capacity. Transformed layouts give sound lower bounds for complete 2D and 3D packings under the modeled stock and rotation conditions. Pointwise maxima bound all scores skipped by the 3D sweep. |
 | [Optimization](../proofs/Optimization.lean) | Objective ranking and bounds, source-indexed optimized result checks, and sound bounded exact witnesses for knapsack, grid cost, open dimensions, and infeasibility. |
@@ -125,8 +130,13 @@ as `0.1`. For cut-plan presets with non-dyadic defaults such as `0.3`, `0.2`, or
 - Set `dimension` to `"1d"`, `"2d"`, or `"3d"` with `problem` and `solution`.
   Ordinary packing uses unique demand names to identify source rows.
 - Use `"optimal_1d"`, `"optimal_2d"`, or `"optimal_3d"` with the same inputs
-  for the single-stock capacity witness. The witness may be inconclusive on an
-  optimal result when the capacity bound is weak.
+  for a single-stock capacity witness. When every padded cut exceeds a
+  third of the padded bar capacity, `optimal_1d` also checks the
+  [pairing bound](one-d/auto.md#pairs-and-full-triples). For up to
+  4,096 cuts the checker can also prove a count by recomputing
+  [shortfall and Martello–Toth L2 bounds](one-d/auto.md#bin-completion)
+  over the padded cuts. Its L2 thresholds come from observed cut lengths.
+  A weak bound can leave the result inconclusive even for an optimal layout.
 - Use `"min_cost_1d"` for the multi-stock material-price witness. Stock prices
   and the reported total must be exact nonnegative integers at most `2^53`.
 - Use `"exact_1d"` or `"exact_min_cost_1d"` to check the full numerical
@@ -141,10 +151,16 @@ as `0.1`. For cut-plan presets with non-dyadic defaults such as `0.3`, `0.2`, or
   grid positions and permitted orientations on stock slots that could be used
   in a cheaper plan. It admits at most 64 items, 65,536 stock cells, and an
   upper bound of 65,536 combinations of cells and orientations.
-- Use `"lower_bound_2d"` with the numeric return value of the 2D lower-bound
-  API, or `"lower_bound_3d"` with the value of the solution's `lower_bound`
-  field. Put that number in `solution`. The 3D checker covers one unlimited
-  stock type with each demand restricted to the original orientation.
+- Use `"lower_bound_2d"` with a number in `solution`. The checker requires
+  equality with its own area and base-scale calculation. The
+  [Rust bound](two-d/bounds.md) can be stronger because it accounts for
+  kerf on a single stock without edge relief and evaluates additional scales.
+  Lean can therefore reject a valid Rust bound. The checker also omits the
+  knapsack step in `solve_2d_refined`. To check an adaptive, restarted, or
+  refined layout, use `"2d"` with the inner `solution` object. That check
+  leaves the outer `count_optimal` flag unverified.
+- Use `"lower_bound_3d"` with the numeric `lower_bound` in `solution` for one
+  unlimited stock type with each demand restricted to the original orientation.
 - Use `"conditional_3d"` to check the maximum of raw volume and item-specific
   charges. Use `"hybrid_3d"` to check a positive integer lower bound up to
   the maximum of these and all 729 scale products. Both support a single

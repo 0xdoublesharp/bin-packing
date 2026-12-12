@@ -21,7 +21,8 @@ within one backend/toolchain, and can differ between architectures.
 | Lowest material price for linear stock | `solve1dMinCost`; [1D minimum cost](one-d/min-cost.md) |
 | Rectangular trims/defects | `solve2dConstrained`; [2D constraints](two-d/constrained.md) |
 | Cuboid payload limits | `solve3dConstrained`; [3D constraints](three-d/constrained.md) |
-| Stop when minimum sheet count is attained | `solve2dAdaptive`, `lowerBound2d`; [adaptive search](two-d/adaptive.md) |
+| Bound sheet count or stop at a proven minimum | `lowerBound2d`, `solve2dAdaptive` ([adaptive search](two-d/adaptive.md)) |
+| Retry complete searches or repair a through-cut layout | `solve2dRestarted`, `solve2dRefined` ([budgets and eligibility](two-d/adaptive.md)) |
 | Profit, mandatory quantities, feasibility or open size | `solve1dOptimized`, `solve2dOptimized`, `solve3dOptimized`; [objectives](objectives.md) |
 | Physical staged guillotine tree | `solve2dStaged`, `solve2dStagedOptimized`; [staged cutting](two-d/staged.md) |
 | Upright nesting, stack rules, axles or unloading | `solve3dLoading`, `solve3dLoadingOptimized`; [loading](three-d/loading.md) |

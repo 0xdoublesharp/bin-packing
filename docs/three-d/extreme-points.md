@@ -14,8 +14,8 @@ used to rank feasible placements.
 1. Expand demands into one item per unit of `quantity`.
 2. Sort items by decreasing volume.
 3. For each item, scan existing bins in open order.
-4. Inside each bin, evaluate every extreme point and every allowed
-   deduplicated rotation.
+4. Inside each bin, test anchors and distinct legal orientations until
+   the scoring rule determines the best feasible placement.
 5. Place the item at the candidate with the lowest variant-specific score.
 6. Remove the consumed extreme point and project new points from the placed
    box.
@@ -50,6 +50,13 @@ The solver packs each point into 16 bytes. Six guard bits let one integer
 subtraction test all six inequalities without borrowing between fields.
 Undoing a placement removes its point. [The geometric equivalence and
 guard arithmetic](../../proofs/Slicing.lean) are proved in Lean.
+
+Every rotation at an anchor contains a cube whose side is the shortest
+box dimension. If the cube crosses a bin wall or hits a placed box,
+the solver can skip every rotation there. Each anchor remembers one
+previous blocker by index. The solver retests that index against the
+current placement list before using it, since undo can remove a box
+or reuse its index. An inconclusive test falls back to the full scan.
 
 ## Scoring variants
 

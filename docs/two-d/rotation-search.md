@@ -27,7 +27,48 @@ Reproducible under `TwoDOptions.seed`.
    3. **Run MaxRects Best-Area-Fit** on the fixed-orientation item list.
 4. **Return the best candidate** under the 2D solution comparator.
    `metrics.notes` records whether the search was exhaustive or sampled,
-   plus the number of assignments evaluated.
+   plus the size of the assignment space or the number of samples.
+
+## Sharing work across assignments
+
+Rotation preserves area and longest side, so the stable MaxRects sort puts
+the rows in the same order for every assignment. Exhaustive search can
+branch when it reaches a rotatable row and share everything packed so far.
+For a run of identical parts, a heap ranks sheets by fit and sheet index.
+After a placement only the winning sheet needs a new score. The search
+caches each sheet's best move, including failed fits, and the geometry
+that results from applying it.
+
+Once no existing sheet can take the next copy, every new sheet follows
+the same sequence of moves until the row runs out. The solver fills one
+new sheet, repeats its state for each identical full run and follows
+parent links back to the prefix needed for the last partial sheet.
+The copies still occupy separate sheet slots, so later rows can change
+them independently and the original sheet-index tie order is preserved.
+
+This path requires one stock type, enough inventory for one sheet per
+piece, 3–16 rotatable rows, at most 32 rows and at most 4,096 pieces.
+With that inventory a complete assignment exists. The search skips
+orientations that exceed physical stock dimensions and branches that
+would open more sheets than the best complete layout. Equal counts still
+compete on waste and both reusable offcut metrics. The earliest mask wins
+an exact tie. An ordinary MaxRects run recreates its full output.
+
+With zero kerf, any empty rectangle lies inside at least one MaxRects
+free rectangle. Splitting preserves it in a child on a separating side,
+and containment pruning preserves it inside the larger rectangle.
+Equal sheet counts fix waste, so the search can skip detailed offcut
+scoring when every free rectangle is strictly smaller than the incumbent's
+largest usable drop. Equal areas still require the full comparison.
+
+The cache starts releasing completed branches above 4,096 nodes or
+262,144 geometry entries. The active path can add up to one node per
+piece. If retaining the geometry would exceed 524,288 entries, or if
+aggregate waste or cost might overflow, the ordinary batch sweep takes
+over. Other stock configurations also use that sweep. The tree runs
+sequentially. With multiple Rayon workers, the solver keeps the parallel
+sweep if more than half the pieces occur at or after the last rotation
+decision and their total order area fits within one sheet's area.
 
 ## Why rotation assignment matters
 
@@ -47,15 +88,16 @@ rotation cannot reach.
 ## Exhaustive vs sampled mode
 
 - **Exhaustive** (`k <= min(auto_rotation_search_max_types, 16)`):
-  evaluates every possible combination. For k = 16 this is 65,536
-  assignments, each requiring a MaxRects construction. Selects the best assignment
+  covers every possible combination. For k = 16 this is 65,536
+  assignments. Selects the best assignment
   among these per-type fixed-orientation BAF constructions. This does not
   enumerate arbitrary layouts or mixed orientations within a repeated row.
 - **Sampled** (above the effective exhaustive threshold): generates
   `max(multistart_runs, 1)` random masks via `SmallRng` seeded from
-  `options.seed` (or a fixed constant). Does not guarantee optimality
-  but explores the rotation landscape cheaply on workloads with many
-  rotatable types.
+  `options.seed` (or a fixed constant). With one stock type and enough
+  inventory for one sheet per part, the solver fixes each row that fits
+  in only one physical orientation. All other bits keep their seeded
+  values. Sampling does not guarantee optimality.
 
 ## Options
 
@@ -70,9 +112,9 @@ rotation cannot reach.
 
 ## Complexity
 
-- **Exhaustive mode:** O(2^k × n²) where n = total expanded items and
-  k = rotatable demand types. Each assignment runs a full MaxRects BAF
-  construction in O(n²).
+- **Exhaustive mode:** up to 2^k assignments for k rotatable demand
+  types. Sharing prefixes reduces repeated work, but the worst case
+  still grows exponentially in k.
 - **Sampled mode:** O(max(multistart_runs, 1) × n²). Linear in the sample
   count.
 - **Space:** at most 32 completed trial results are retained per ordered
@@ -84,8 +126,8 @@ rotation cannot reach.
 - `TwoDSolution.algorithm = "rotation_search"`.
 - `guillotine = false` — MaxRects BAF does not produce
   guillotine-compatible layouts.
-- `metrics.notes` contains the mode description (exhaustive or sampled)
-  and the number of assignments evaluated.
+- `metrics.notes` contains the mode description and the exhaustive
+  assignment space size or sample count.
 
 ## When to use it
 

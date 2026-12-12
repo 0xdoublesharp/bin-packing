@@ -1,11 +1,13 @@
-# DoubleSharp Counterpoint 1D (`auto`)
+# Default bar solver (`auto`)
 
 `OneDAlgorithm::Auto` checks for a [repeated order](#repeated-orders)
-before expanding copies. If that shortcut misses, it starts with
+before expanding copies. It also checks for [pairs and full triples](#pairs-and-full-triples).
+If these shortcuts miss, it starts with
 [FFD](first-fit-decreasing.md). With
 one stock type, a complete layout meeting the [material bound](column-generation.md#pattern-model)
 settles the count. A [two-bar repair](local-search.md#two-bar-repair) can
 reach the same bound or recover cuts that exceeded available stock.
+Auto can then try [bin completion](#bin-completion) on the same stock.
 If the count remains open, Auto tries [BFD](best-fit-decreasing.md) and
 [local search](local-search.md). The three strategies share their sorted
 input and each baseline runs once. Small single-stock jobs can also use
@@ -16,21 +18,24 @@ input and each baseline runs once. Small single-stock jobs can also use
 ```
 if cover := certified_cover(problem, options.exact_pattern_limit):
     return cover
+if matched := match_pairs_or_full_triples(problem, options):
+    return matched
 best := solve_portfolio(problem, options)
 
 if should_attempt_exact(problem, options):
     if exact := solve_with_incumbent(problem, options, best):
+        bound := strongest_available(best.lower_bound, exact.lower_bound)
         if exact.is_better_than(best) or exact.exact:
             best := exact
-        else:
-            best.lower_bound := exact.lower_bound
+        best.lower_bound := bound
+        best.exact := best.exact or bound == best.stock_count
 
 return best
 ```
 
 ### Repeated orders
 
-Counterpoint Reprise works on one stock type, including capped inventory,
+The repeated-order shortcut works on one stock type, including capped inventory,
 with 2–14 demand rows, at least 32 cuts and at least four cuts per row
 on average. Each row keeps its own identity, including equal lengths.
 The result reports `repeated_patterns` when this shortcut succeeds.
@@ -67,6 +72,120 @@ The [Lean lemmas](../../proofs/Optimality.lean) prove the bound given
 complete prefix pricing, the residual pruning rule and feasibility after
 trimming. Rust enumerates the prefixes and checks the physical layout.
 
+### Pairs and full triples
+
+For a single stock type and at least 32 cuts, let `C = length - trim + kerf`
+and charge each cut its length plus kerf. This accounts for the gap between
+successive cuts. Either shortcut requires enough available stock for its
+complete solution. Setting `auto_exact_max_types`, `auto_exact_max_quantity`
+or `exact_pattern_limit` to zero disables both. Positive type and quantity
+thresholds control the other searches independently.
+
+- **`pair_matching`** applies when the shortest padded cut exceeds C/3
+  and is at most C/2.
+  At most two cuts can share a bar. Pair the largest remaining cut with
+  the smallest if they fit. Otherwise the largest must stand alone. This
+  maximizes the number of pairs. When every padded cut exceeds C/2,
+  first fit directly assigns a bar to each cut in decreasing order and
+  certifies the count without searching for partners.
+- **`full_triples`** applies to multiples of three cuts in the range
+  [C/4, C/2] whose total padded length equals C times one third of the
+  cut count. Index the triples summing to C, then start with the length
+  having the fewest available triples per remaining copy. Each move
+  updates the affected triples. A dead end restores their previous counts.
+  On success the solver replays all cuts with their original identities.
+  Every bar is full, so the material bound proves optimality.
+
+Triple search allows up to 3,072 cuts, 768 distinct lengths and
+`min(exact_pattern_limit, 25_000)` distinct triples. It makes at most
+four passes, each with at most `n/3 + 512` trial placements. Retries
+change the order of tied lengths or triples. A miss continues to the
+ordinary portfolio without making an infeasibility claim.
+
+The [Lean checker](../../proofs/Optimality.lean) can certify a pairing
+even when the material bound is too low. Take the shortest single cut
+on a bar whose padded length exceeds C/2 as a threshold. Cuts at least
+that long cost two points. Cuts that fit beside the threshold cost zero.
+All others cost one. With no such singleton, every cut costs one point.
+Because every cut exceeds C/3, no bar can carry more than two points.
+The total price divided by two and rounded up gives a lower bound.
+The checker recomputes prices from demand and verifies the layout.
+
+### Bin completion
+
+For one stock type and 32–4,096 cuts, Auto can rebuild the order when first
+fit and repair leave a count gap. This requires positive improvement rounds,
+both Auto exact thresholds above zero and a positive pattern limit. The
+result reports `bin_completion` if this construction wins.
+
+First, the solver sets aside bars that can safely appear in a minimum-count
+layout. These include cuts that fill a bar, exact pairs, and a longest cut
+matched to its largest fitting partner when no two partners could fit.
+It compares the lower bound for the full job with the count of bars set
+aside plus the lower bound for the rest. It keeps the larger bound.
+
+A best-fit pass packs the remaining cuts. If the count is still open, the
+solver can try two more ways to fill bars.
+
+- When all padded lengths are between one quarter and half the capacity,
+  find the largest number t for which the shortest 3t cuts weigh at most
+  t times the capacity. Reserve that prefix for triples. For each long cut
+  within it, use two pointers to find the tightest fitting pair. Defer
+  cuts that cannot form a triple. Any two leftovers fit together.
+- Otherwise start each bar with the longest remaining cut. Compare single
+  cuts, pairs and triples to fill the remaining space. At most 20 light
+  cuts seed a triple search. The whole construction has a shared budget
+  of 262,144 pair probes, O(n²) worst-case time and O(n) space.
+
+In the second case, repeated lengths also allow a compressed search.
+This search also competes with triple reservation when the shortest
+padded cut is exactly a quarter of the capacity, so four can fit.
+Group the remaining cuts by padded length. Starting from the longest
+cut, look for a single, pair or triple that fills the bar exactly.
+For equally short completions, prefer the one that leaves the fewest
+equal-length pairs in inventory. If a length has q copies, taking one
+removes q − 1 equal pairs. Taking another removes q − 2. This gives
+an integer score that favors using abundant lengths and keeps scarce
+ones available for later bars. If no exact complement is found, take
+the longest cut that fits and try the smaller gap again.
+
+This additional pass runs when the number of cuts times the number of
+distinct lengths is at most 262,144. It has its own 65,536 pair probes.
+If it reaches the count bound, the solver skips further completion work.
+Otherwise the plans compete on bar count. When the count is still open,
+a bounded subset search can fill bars with four or more cuts. The solver
+then tries to redistribute cuts and empty a bar. Individual copies keep
+their original demand indices even when labels or lengths coincide.
+
+Only a complete replay using fewer bars or resolving a shortage replaces
+the incumbent. A failed attempt carries no implication about feasibility.
+
+**A count bound from shortfalls.** For each observed padded length h, write
+the lattice-rounded capacity as C = kh + r with 0 ≤ r < h. Ignore cuts of
+weight at most r. For the remaining n cuts, sum D = Σ max(0, h − weight).
+A bar with k + j of these cuts for j ≥ 1 needs a shortfall of at least
+jh − r ≥ j(h − r). Hence B bars can hold at most
+kB + floor(D / (h − r)) cuts. The solver evaluates the bounds using a
+sorted prefix sum in O(n log n) time. The
+[Lean checker](../../proofs/Optimality.lean) independently recomputes them
+from the demand lengths for orders up to 4,096 cuts.
+
+For example, take 9, 6, 3, 6, 7 and 5 copies of padded lengths 6 through
+11 respectively. At capacity 23 the material bound is 299 / 23 = 13.
+For h = 10, k = 2 and r = 3, the shortfall is 66. Thirteen bars can
+hold at most 26 + floor(66 / 7) = 35 of the 36 cuts. A feasible
+14-bar layout therefore proves optimality.
+
+**Other count bounds.** The solver also checks the Martello–Toth L2
+bound. For a threshold α at most half the bar capacity C, each cut longer
+than C − α occupies its own bar and leaves no room for any cut of length
+at least α. For the cuts between α and C − α inclusive, take the larger
+of the material bound and the number longer than half a bar. Add that
+many bars to the ones already required by the longest cuts. The solver
+also evaluates eight Fekete–Schepers scales. Each scale changes cut lengths
+and bar capacity while preserving every feasible combination. Matching
+any valid bound with a complete layout proves the count.
+
 ### Escalation gate
 
 `should_attempt_exact` is conservative: column generation is attempted
@@ -83,9 +202,12 @@ only when every condition holds:
 
 When any of these fails, Auto skips column generation. The earlier
 pattern and material bounds can still prove the minimum count.
-When the gate opens, Auto passes its best layout to column generation.
-If that layout meets the lower bound, Auto keeps the layout and records the
-proof. Otherwise Auto accepts a better packing or a proven optimum. When
+Best fit and the ordered restarts stop as soon as a complete layout
+reaches the strongest available count bound. When the gate opens, Auto passes its best
+layout and bound to column generation. If a count proof already
+settles a gap above the material bound, Auto preserves the winning
+constructor and skips pricing and enumeration. Otherwise Auto accepts
+a better packing or a proven optimum. When
 the heuristic layout wins, it still inherits the certified lower bound.
 If the backend fails, Auto retains the heuristic result.
 
@@ -136,6 +258,8 @@ Every option inherited from the underlying algorithms applies:
 | Instance shape | What Auto runs | Returns |
 | --- | --- | --- |
 | Single stock with a successful repeated-order shortcut | Pattern pricing and residual search | Certified minimum count, before the remaining branches below |
+| Single stock with a successful pairing or full-triple match | Matching and physical replay | Certified minimum count |
+| Single stock, 32–4,096 cuts with a gap | Bin completion when enabled | Complete improvement or prior incumbent, with a proof if the bound matches |
 | Large, multi-stock | FFD + BFD + local | Best of the three heuristics |
 | Small, multi-stock | FFD + BFD + local | Exact gate skipped (multi-stock rejected) |
 | Small, single-stock, uncapped, ≤ gate thresholds | FFD + BFD + local + exact | The better of (best heuristic, exact result), with a proof if `exact = true` |

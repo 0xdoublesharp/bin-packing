@@ -124,15 +124,17 @@ does not use this flag as a tie-breaker.
 
 ## Guillotine compatibility
 
-`ThreeDSolution.guillotine` is set to `true` by every `guillotine_3d*`
-variant, `regular_grid`, `mixed_slabs`, `slicing_patterns`, and `layer_building_guillotine`. Other 3D algorithms return
-`false`, even when a particular output happens to be guillotine-compatible.
+Set `ThreeDOptions.guillotine_required = true` with the default solver
+to require a slicing layout. It considers only compatible candidates,
+including grids, mixed slabs, slicing patterns, and matching-face trees.
+Its [through-cut ensemble](auto.md#guillotine-required-ensemble-guillotine_required--true)
+includes all seven `guillotine_3d*` variants and `layer_building_guillotine`.
+If the count remains open, a [slicing-tree repair](auto.md#adaptive-spaces)
+can try to remove a bin.
 
-`ThreeDOptions.guillotine_required`: when `true`, `ThreeDAlgorithm::Auto`
-checks grids and mixed slabs, then uses a guillotine-only ensemble (all seven `guillotine_3d*` variants
-plus `layer_building_guillotine`) and returns only candidates where
-`solution.guillotine = true`. Selecting a single guillotine variant explicitly
-is also valid and avoids the multi-candidate overhead.
+For a single algorithm, choose a guillotine variant directly. Inspect
+`ThreeDSolution.guillotine` to see whether the result carries a slicing
+guarantee. A false flag leaves compatibility open.
 
 ## Options
 

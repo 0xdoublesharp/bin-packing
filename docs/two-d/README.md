@@ -19,7 +19,7 @@ family appear as H2 sections on the family page.
 | **MaxRects** | [max-rects.md](max-rects.md) | 5 scoring variants | No |
 | **Skyline** | [skyline.md](skyline.md) | 2 scoring variants | No |
 | **Guillotine beam search** | [guillotine.md](guillotine.md) | 7 ranking × split variants | Yes |
-| **Shelf heuristics** | [shelf.md](shelf.md) | NFDH, FFDH, BFDH | Layout yes; flag false |
+| **Shelf heuristics** | [shelf.md](shelf.md) | NFDH, FFDH, BFDH | Verified per layout |
 | **Multistart MaxRects** | [multi-start.md](multi-start.md) | 1 randomized meta-strategy | No |
 | **Rotation Search** | [rotation-search.md](rotation-search.md) | 1 rotation-assignment meta-strategy | No |
 | **Auto** | [auto.md](auto.md) | Ensemble dispatch | Optional |
@@ -31,8 +31,10 @@ of family × variant. See each family page for the full list.
 
 - [Constraints](constrained.md), [staged cut trees](staged.md) and
   [explicit objectives](../objectives.md) retain source identity and physical rules.
-- [Adaptive search](adaptive.md) and [lower bounds](bounds.md) can certify minimum
-  sheet count when a complete packing meets a conservative bound.
+- [Adaptive, restarted, and refined search](adaptive.md) report a
+  [lower bound](bounds.md) and whether a complete layout proves the minimum
+  sheet count. Restarted search tries several full passes. Refined search can
+  also repair through-cut layouts.
 - [Bounded Rust searches](bounded-searches.md) add pattern recombination,
   demand-aware placement, mixed rotations and forecast-aware offcut reuse.
 - [Workpiece-aware saw planning](saw-planner.md) schedules an existing layout
@@ -143,11 +145,10 @@ when requested.
   algorithm is explicitly selected — the library will still run that
   algorithm and return its result. Callers can inspect
   `solution.guillotine` to confirm the output is guillotine-compatible.
-- `TwoDSolution.guillotine` is set to `true` for regular bands, contour
-  layouts checked for slicing, and every Guillotine variant
-  and `false` by MaxRects, Skyline, Shelf, and MultiStart variants. Shelf
-  layouts are row-wise guillotine-compatible by construction, but the current
-  implementation does not mark the solution flag.
+- `TwoDSolution.guillotine` is true for Guillotine variants and layouts
+  built from slicing trees or regular bands. Shelf solvers check the rows
+  and kerf gaps on every sheet before setting the flag. Contour layouts
+  must pass a slicing check. A false flag leaves cuttability unverified.
 
 See the [Guillotine page](guillotine.md#guillotine-compatibility) for
 the exact definition of guillotine-compatibility.
