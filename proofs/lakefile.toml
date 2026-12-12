@@ -18,6 +18,7 @@ roots = [
   "Conditional",
   "Contour",
   "Slicing",
+  "Slack",
   "Bounds",
   "Optimization",
   "Reuse",

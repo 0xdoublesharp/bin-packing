@@ -107,6 +107,277 @@ theorem two_bar_interval (kerf usable : Nat) {cuts left right : List Nat}
   rw [padded_fit_iff, padded_fit_iff]
   omega
 
+namespace Shortfall
+
+/-- A bar of capacity k*h+r with more than k cuts needs at least h-r
+units of shortfall below h per extra cut. Smaller cuts may be omitted. -/
+def deficit (h : Nat) (xs : List Nat) : Nat := (xs.map (fun x => h - x)).sum
+
+private theorem load (h : Nat) (xs : List Nat) :
+    xs.length * h ≤ xs.sum + deficit h xs := by
+  induction xs with
+  | nil => simp
+  | cons x xs ih =>
+    simp only [deficit, List.length_cons, Nat.succ_mul, List.sum_cons, List.map_cons] at *
+    omega
+
+theorem bar {k h r : Nat} (hr : r < h) {xs : List Nat} (fits : xs.sum ≤ k*h+r) :
+    xs.length * (h-r) ≤ k * (h-r) + deficit h xs := by
+  by_cases small : xs.length ≤ k
+  · exact Nat.le_trans (Nat.mul_le_mul_right _ small) (Nat.le_add_right _ _)
+  obtain ⟨m, hm⟩ := Nat.exists_eq_add_of_le (show k+1 ≤ xs.length by omega)
+  have total := load h xs
+  have weaken := Nat.mul_le_mul_left m (show h - r ≤ h by omega)
+  rw [hm, Nat.add_mul, Nat.add_mul, Nat.one_mul] at total ⊢
+  omega
+
+/-- Every order of the kept cuts has the same bound. Apply the per-bar
+inequality after discarding weights at most r, as in the sorted scan. -/
+theorem packing {k h r : Nat} (hr : r < h) (bars : List (List Nat))
+    (fits : ∀ xs ∈ bars, xs.sum ≤ k*h+r) :
+    let kept := bars.flatten.filter (fun x => r < x)
+    kept.length * (h-r) ≤ bars.length * (k * (h-r)) + deficit h kept := by
+  induction bars with
+  | nil => simp
+  | cons xs bars ih =>
+    have smaller : (xs.filter (fun x => r < x)).sum ≤ xs.sum := by
+      clear fits
+      induction xs with
+      | nil => simp
+      | cons x xs ih' =>
+        simp only [List.filter_cons, List.sum_cons]
+        split
+        · rw [List.sum_cons]; omega
+        · omega
+    have step := bar hr (Nat.le_trans smaller (fits xs (by simp)))
+    have rest := ih fun ys hy => fits ys (by simp [hy])
+    simp only [List.flatten_cons, List.filter_append, List.length_append,
+      Nat.add_mul, List.length_cons, Nat.succ_mul, deficit, List.map_append, List.sum_append] at *
+    omega
+
+end Shortfall
+
+namespace Pairing
+
+/-- A trace in removal order, using padded lengths. Pair the largest
+remaining piece with a fitting partner, or leave it alone if even the
+smallest remaining piece is too long. The proof allows any fitting partner. -/
+inductive Trace (cap : Nat) : List Nat → Nat → Prop where
+  | done : Trace cap [] 0
+  | pair (largest : ∀ x ∈ xs, x ≤ a) (fits : a + b ≤ cap)
+      (tail : Trace cap xs n) : Trace cap (a :: b :: xs) (n + 1)
+  | single (largest : ∀ x ∈ xs, x ≤ a) (fits : a ≤ cap)
+      (alone : ∀ x ∈ xs, cap < a + x)
+      (tail : Trace cap xs n) : Trace cap (a :: xs) (n + 1)
+
+/-- Removing the kerf padding yields physical bars in the same removal order. -/
+theorem realize {kerf usable n : Nat} {xs : List Nat}
+    (run : Trace (usable + kerf) xs n) (padded : ∀ x ∈ xs, kerf ≤ x) :
+    ∃ bars : List (List Nat), bars.length = n ∧ bars.flatten.map (· + kerf) = xs ∧
+      ∀ cuts ∈ bars, linearLength kerf cuts ≤ usable := by
+  induction run with
+  | done => exact ⟨[], by simp⟩
+  | @pair xs a b n _ fits _ ih =>
+    have ha := padded a (by simp)
+    have hb := padded b (by simp)
+    obtain ⟨bars, len, order, bound⟩ := ih fun x hx => padded x (by simp [hx])
+    refine ⟨[a - kerf, b - kerf] :: bars, by simp [len],
+      by simp [order, Nat.sub_add_cancel ha, Nat.sub_add_cancel hb], ?_⟩
+    intro cuts h
+    rcases List.mem_cons.mp h with rfl | hm
+    · simp [linearLength]; omega
+    · exact bound _ hm
+  | @single xs a n _ fits _ _ ih =>
+    have ha := padded a (by simp)
+    obtain ⟨bars, len, order, bound⟩ := ih fun x hx => padded x (by simp [hx])
+    refine ⟨[a - kerf] :: bars, by simp [len], by simp [order, Nat.sub_add_cancel ha], ?_⟩
+    intro cuts h
+    rcases List.mem_cons.mp h with rfl | hm
+    · simp [linearLength]; omega
+    · exact bound _ hm
+
+/-- Double the price of pieces at least as long as the threshold and
+charge nothing for pieces small enough to share their bar. -/
+private def price (cap t x : Nat) : Nat :=
+  if t ≤ x then 2 else if x + t ≤ cap then 0 else 1
+
+private theorem bar_bound {cap t : Nat} (heavy : cap < 2 * t)
+    (xs : List Nat) (big : ∀ x ∈ xs, cap < 3 * x) (fits : xs.sum ≤ cap) :
+    (xs.map (price cap t)).sum ≤ 2 := by
+  match xs with
+  | [] => simp
+  | [_] => simp [price]; (repeat' split) <;> omega
+  | [a, b] =>
+    simp only [List.sum_cons, List.sum_nil, Nat.add_zero] at fits
+    simp only [List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Nat.add_zero, price]
+    (repeat' split) <;> omega
+  | a :: b :: c :: rest =>
+    have ha := big a (by simp)
+    have hb := big b (by simp)
+    have hc := big c (by simp)
+    simp only [List.sum_cons] at fits
+    omega
+
+private theorem unit_prices {cap t : Nat} {xs : List Nat}
+    (alone : ∀ x ∈ xs, cap < t + x) : xs.length ≤ (xs.map (price cap t)).sum := by
+  induction xs with
+  | nil => simp
+  | cons x xs ih =>
+    have head := alone x (by simp)
+    have tail := ih fun y hy => alone y (by simp [hy])
+    simp only [List.length_cons, List.map_cons, List.sum_cons]
+    have one : 1 ≤ price cap t x := by unfold price; (repeat' split) <;> omega
+    omega
+
+/-- With at most one singleton the ordinary piece count suffices.
+Otherwise the last nonterminal singleton supplies a threshold. All later
+cuts cost at least one, and every earlier largest cut costs two. -/
+private theorem certificate {cap n : Nat} {xs : List Nat} (run : Trace cap xs n) :
+    2 * n ≤ xs.length + 1 ∨ ∃ t ∈ xs, cap < 2 * t ∧
+      2 * n ≤ (xs.map (price cap t)).sum + 1 := by
+  induction run with
+  | done => left; simp
+  | @pair xs a b n largest _ _ ih =>
+    rcases ih with h | ⟨t, ht, heavy, bound⟩
+    · left; simp only [List.length_cons]; omega
+    · right
+      refine ⟨t, by simp [ht], heavy, ?_⟩
+      simp only [List.map_cons, List.sum_cons]
+      have : price cap t a = 2 := ite_eq_left (largest t ht)
+      omega
+  | @single xs a n largest _ alone _ ih =>
+    rcases ih with h | ⟨t, ht, heavy, bound⟩
+    · cases xs with
+      | nil => left; simp at h ⊢; omega
+      | cons x xs =>
+        have h₁ := largest x (by simp)
+        have h₂ := alone x (by simp)
+        right
+        refine ⟨a, by simp, by omega, ?_⟩
+        have le := unit_prices alone
+        rw [List.map_cons, List.sum_cons, show price cap a a = 2 by simp [price]]
+        omega
+    · right
+      refine ⟨t, by simp [ht], heavy, ?_⟩
+      rw [List.map_cons, List.sum_cons, show price cap t a = 2 by simp [price, largest t ht]]
+      omega
+
+private theorem price_bound {kerf usable n t : Nat} {xs : List Nat}
+    (heavy : usable + kerf < 2 * t)
+    (bound : 2 * n ≤ (xs.map (price (usable + kerf) t)).sum + 1)
+    (big : ∀ x ∈ xs, usable + kerf < 3 * x)
+    (bars : List (List Nat)) (same : xs.Perm (bars.flatten.map (· + kerf)))
+    (fit : ∀ cuts ∈ bars, linearLength kerf cuts ≤ usable) : n ≤ bars.length := by
+  have total : (xs.map (price (usable + kerf) t)).sum ≤ 2 * bars.length := by
+    rw [(same.map (price (usable + kerf) t)).sum_nat]
+    have big' : ∀ x ∈ bars.flatten.map (· + kerf), usable + kerf < 3 * x :=
+      fun x hx => big x (same.mem_iff.mpr hx)
+    clear same
+    induction bars with
+    | nil => simp
+    | cons cuts bars ih =>
+      simp only [List.flatten_cons, List.map_append, List.sum_append, List.length_cons]
+        at big' ⊢
+      have head := bar_bound heavy (cuts.map (· + kerf))
+        (fun x hx => big' x (List.mem_append_left _ hx)) (paddedLoad_fits _ _ cuts
+          (fit cuts (by simp)))
+      have tail := ih (fun ys hy => fit ys (by simp [hy]))
+        (fun x hx => big' x (List.mem_append_right _ hx))
+      omega
+  omega
+
+/-- For padded cuts longer than a third of capacity, every complete physical
+packing uses at least as many bars as a largest-first pairing trace. -/
+theorem optimal {kerf usable n : Nat} {xs : List Nat}
+    (run : Trace (usable + kerf) xs n)
+    (big : ∀ x ∈ xs, usable + kerf < 3 * x)
+    (bars : List (List Nat)) (same : xs.Perm (bars.flatten.map (· + kerf)))
+    (fit : ∀ cuts ∈ bars, linearLength kerf cuts ≤ usable) : n ≤ bars.length := by
+  rcases certificate run with h | ⟨t, _, ht, le⟩
+  · refine price_bound (t := usable + kerf + 1) (by omega) ?_ big bars same fit
+    have := unit_prices (cap := usable + kerf) (t := usable + kerf + 1)
+      (xs := xs) (by intros; omega)
+    omega
+  · exact price_bound ht le big bars same fit
+
+/-- Read a proposed threshold from the shortest heavy singleton. With no
+such singleton, unit prices test the ordinary two-cuts-per-bar bound.
+Only the independently recomputed prices matter for soundness. -/
+def check (c : Certificate) (stock : Stock) : Bool :=
+  let cap := stock.bounds.x + stock.gap
+  let xs := (requiredLengths c).map (· + stock.gap)
+  let t := c.layouts.foldl (fun best bar =>
+    match bar.pieces with
+    | [p] =>
+      let x := p.extent.x + stock.gap
+      if cap < 2 * x then min best x else best
+    | _ => best) (cap + 1)
+  xs.all (fun x => decide (cap < 3 * x)) && decide (cap < 2 * t) &&
+    decide (2 * c.layoutCount ≤ (xs.map (price cap t)).sum + 1)
+
+theorem check_sound {c : Certificate} {stock : Stock} (h : check c stock = true)
+    (bins : List (List Nat)) (same : bins.flatten.Perm (requiredLengths c))
+    (fit : ∀ cuts ∈ bins, linearLength stock.gap cuts ≤ stock.bounds.x) :
+    c.layoutCount ≤ bins.length := by
+  simp only [check, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+  exact price_bound h.1.2 h.2 h.1.1 bins (same.symm.map (· + stock.gap)) fit
+
+end Pairing
+
+namespace RotationSearch
+
+structure Move where
+  waste : Nat
+  short : Nat
+  long : Nat
+  index : Nat
+
+def Move.key (m : Move) (sheet : Nat) : List Nat :=
+  [m.waste, m.short, m.long, sheet, m.index]
+
+def Move.heapKey (m : Move) (sheet : Nat) : List Nat :=
+  [m.waste, m.short, m.long, sheet]
+
+/-- An absent entry means this sheet cannot take the current part. -/
+def Minimum (sheet : Nat) (offers : Move → Prop) (entry : Option Move) : Prop :=
+  (∀ m, entry = some m → offers m) ∧
+  ∀ p, offers p → ∃ m, entry = some m ∧ m.key sheet ≤ p.key sheet
+
+/-- The heap compares one local winner per sheet. Its shorter key preserves
+the global order since the free-rectangle index only breaks same-sheet ties. -/
+theorem heap_minimum {offers : Nat → Move → Prop} {cache : Nat → Option Move}
+    (valid : ∀ i, Minimum i (offers i) (cache i))
+    {i : Nat} {m : Move} (picked : cache i = some m)
+    (best : ∀ j q, cache j = some q → m.heapKey i ≤ q.heapKey j) :
+    offers i m ∧ ∀ j p, offers j p → m.key i ≤ p.key j := by
+  refine ⟨(valid i).1 m picked, ?_⟩
+  intro j p hp
+  obtain ⟨q, hq, le⟩ := (valid j).2 p hp
+  by_cases same : i = j
+  · subst j
+    rw [Option.some.inj (picked.symm.trans hq)]
+    exact le
+  · apply List.le_trans _ le
+    have h := best j q hq
+    simp only [Move.key, Move.heapKey, List.cons_le_cons_iff, same, false_and, or_false] at h ⊢
+    exact h
+
+/-- Across identical copies only the sheet that received a placement
+needs a fresh minimum. This also permits a newly opened sheet. -/
+theorem refresh {offers next : Nat → Move → Prop} {cache : Nat → Option Move}
+    (valid : ∀ i, Minimum i (offers i) (cache i)) {j : Nat}
+    (unchanged : ∀ i, i ≠ j → next i = offers i)
+    {fresh : Option Move} (best : Minimum j (next j) fresh) :
+    ∀ i, Minimum i (next i) (if i = j then fresh else cache i) := by
+  intro i
+  split
+  · subst i; exact best
+  · rename_i h
+    rw [unchanged i h]
+    exact valid i
+
+end RotationSearch
+
 namespace BarPatterns
 
 /-- A pattern gives the number of cuts of each type. The coefficients
@@ -235,7 +506,274 @@ theorem lattice_capacity {g k capacity : Nat} (cuts : List Nat)
   have := Nat.mod_add_div (capacity + k) g
   omega
 
-/-- Certify attainment of the padded-load bound for a single source stock type. -/
+namespace Shortfall
+
+/-- Recompute the shortfall witnesses directly, without relying on the
+sorted prefix sums or the heuristic used to place the cuts. -/
+def check (c : Certificate) (stock : Stock) : Bool :=
+  let xs := (requiredLengths c).map (· + stock.gap)
+  let step := (requiredLengths c).foldl (fun a x => Nat.gcd a (x + stock.gap)) 0
+  let raw := stock.bounds.x + stock.gap
+  let cap := raw - raw % step
+  xs.length ≤ 4096 && xs.any fun h =>
+    let k := cap / h
+    let r := cap % h
+    let kept := xs.filter (fun x => r < x)
+    decide (r < h ∧ (c.layoutCount - 1) * (k * (h-r)) + deficit h kept < kept.length * (h-r))
+
+theorem check_sound {c : Certificate} {stock : Stock} (good : check c stock = true)
+    (bins : List (List Nat)) (same : bins.flatten.Perm (requiredLengths c))
+    (fit : ∀ cuts ∈ bins, linearLength stock.gap cuts ≤ stock.bounds.x) :
+    c.layoutCount ≤ bins.length := by
+  let step := (requiredLengths c).foldl (fun a x => Nat.gcd a (x + stock.gap)) 0
+  let raw := stock.bounds.x + stock.gap
+  let cap := raw - raw % step
+  let xs := (requiredLengths c).map (· + stock.gap)
+  simp only [check, Bool.and_eq_true, List.any_eq_true, decide_eq_true_eq] at good
+  obtain ⟨h, _, hr, strict⟩ := good.2
+  let k := cap / h
+  let r := cap % h
+  let padded := bins.map (fun ys => ys.map (· + stock.gap))
+  have stretch : ∀ ys ∈ padded, ys.sum ≤ k*h+r := by
+    intro ys hy
+    obtain ⟨cuts, hc, rfl⟩ := List.mem_map.mp hy
+    have eq : k*h+r = cap := by
+      rw [Nat.add_comm, Nat.mul_comm k h]
+      exact Nat.mod_add_div cap h
+    rw [eq]
+    apply lattice_capacity cuts _ (fit cuts hc)
+    intro x hx
+    exact (step_dvd stock.gap 0 _).2 x
+      (same.mem_iff.mp (List.mem_flatten.mpr ⟨cuts, hc, hx⟩))
+  have order : padded.flatten.Perm xs := by
+    simpa only [padded, List.map_flatten] using same.map (· + stock.gap)
+  have kept := order.filter (fun x => decide (r < x))
+  have bound := packing (k := k) (r := r) (h := h) hr padded stretch
+  dsimp only [deficit] at bound
+  rw [kept.length_eq, sum_eq_of_perm (kept.map (fun x => h - x))] at bound
+  have len : padded.length = bins.length := by simp [padded]
+  rw [len] at bound
+  apply Classical.byContradiction
+  intro fewer
+  have le := Nat.mul_le_mul_right (k * (h-r)) (show bins.length ≤ c.layoutCount - 1 by omega)
+  exact Nat.not_lt_of_ge (Nat.le_trans bound (Nat.add_le_add_right le _)) strict
+
+end Shortfall
+
+namespace L2
+
+/-! Martello-Toth L2 lower bound for 1D bin packing.
+For any threshold `α` with `2 * α ≤ cap`, partition items into:
+- `N1`: `cap < x + α` (cannot share a bar with any item `≥ α`),
+- `N2`: `cap < 2 * x ∧ x + α ≤ cap` (at most one item from `N1 ∪ N2` per bar),
+- `N3`: `α ≤ x ∧ 2 * x ≤ cap`.
+Every feasible bar satisfies both `|N1 ∩ bar| + |N2 ∩ bar| ≤ 1` and
+`cap * |N1 ∩ bar| + sum(N2 ∩ bar) + sum(N3 ∩ bar) ≤ cap`. -/
+
+def isN1 (cap α x : Nat) : Bool := decide (cap < x + α)
+def isN2 (cap α x : Nat) : Bool := decide (cap < 2 * x ∧ x + α ≤ cap)
+def isN3 (cap α x : Nat) : Bool := decide (α ≤ x ∧ 2 * x ≤ cap)
+
+def n1Count (cap α : Nat) (xs : List Nat) : Nat := (xs.filter (isN1 cap α)).length
+def n2Count (cap α : Nat) (xs : List Nat) : Nat := (xs.filter (isN2 cap α)).length
+def n2Sum (cap α : Nat) (xs : List Nat) : Nat := (xs.filter (isN2 cap α)).sum
+def n3Sum (cap α : Nat) (xs : List Nat) : Nat := (xs.filter (isN3 cap α)).sum
+
+private theorem mem_le_sum {a : Nat} {xs : List Nat} (h : a ∈ xs) : a ≤ xs.sum := by
+  induction xs with
+  | nil => cases h
+  | cons x rest ih =>
+    simp only [List.mem_cons, List.sum_cons] at h ⊢
+    rcases h with rfl | hrest
+    · omega
+    · have := ih hrest; omega
+
+private theorem n12_bar {cap α : Nat} {xs : List Nat} (hα : 2 * α ≤ cap) (fits : xs.sum ≤ cap) :
+    n1Count cap α xs + n2Count cap α xs ≤ 1 := by
+  unfold n1Count n2Count
+  induction xs with
+  | nil => simp
+  | cons x rest ih =>
+    simp only [List.sum_cons, List.filter_cons] at fits ⊢
+    by_cases hx : isN1 cap α x = true ∨ isN2 cap α x = true
+    · have hbig : cap < 2 * x := by
+        rcases hx with h | h <;> simp only [isN1, isN2, decide_eq_true_eq] at h <;> omega
+      have hrest : ∀ y ∈ rest, isN1 cap α y = false ∧ isN2 cap α y = false := by
+        intro y hy
+        have hyle : y ≤ rest.sum := mem_le_sum hy
+        simp only [isN1, isN2, decide_eq_false_iff_not]
+        omega
+      have h1 : rest.filter (isN1 cap α) = [] :=
+        List.filter_eq_nil_iff.mpr fun y hy => by simp [(hrest y hy).1]
+      have h2 : rest.filter (isN2 cap α) = [] :=
+        List.filter_eq_nil_iff.mpr fun y hy => by simp [(hrest y hy).2]
+      rw [h1, h2]
+      rcases hx with h | h
+      · have hnot2 : isN2 cap α x = false := by
+          simp only [isN1, isN2, decide_eq_true_eq, decide_eq_false_iff_not] at h ⊢; omega
+        simp [h, hnot2]
+      · have hnot1 : isN1 cap α x = false := by
+          simp only [isN1, isN2, decide_eq_true_eq, decide_eq_false_iff_not] at h ⊢; omega
+        simp [h, hnot1]
+    · have hn1 : isN1 cap α x = false := by
+        cases h : isN1 cap α x <;> simp_all
+      have hn2 : isN2 cap α x = false := by
+        cases h : isN2 cap α x <;> simp_all
+      simp only [hn1, hn2]
+      exact ih (by omega)
+
+private theorem filter_disj_sum {p q : Nat → Bool} (hdisj : ∀ x, ¬ (p x = true ∧ q x = true))
+    (xs : List Nat) : (xs.filter p).sum + (xs.filter q).sum ≤ xs.sum := by
+  induction xs with
+  | nil => simp
+  | cons x rest ih =>
+    simp only [List.filter_cons, List.sum_cons]
+    cases hp : p x <;> cases hq : q x
+    · simp only [Bool.false_eq_true, ↓reduceIte]; omega
+    · simp only [Bool.false_eq_true, ↓reduceIte, List.sum_cons]; omega
+    · simp only [Bool.false_eq_true, ↓reduceIte, List.sum_cons]; omega
+    · exact absurd ⟨hp, hq⟩ (hdisj x)
+
+theorem bar {cap α : Nat} {xs : List Nat} (hα : 2 * α ≤ cap) (fits : xs.sum ≤ cap) :
+    cap * n1Count cap α xs + n2Sum cap α xs + n3Sum cap α xs ≤ cap := by
+  by_cases h1 : n1Count cap α xs = 0
+  · rw [h1, Nat.mul_zero, Nat.zero_add]
+    unfold n2Sum n3Sum
+    have hdisj : ∀ x, ¬ (isN2 cap α x = true ∧ isN3 cap α x = true) := by
+      intro x ⟨h2, h3⟩
+      simp only [isN2, isN3, decide_eq_true_eq] at h2 h3
+      omega
+    exact Nat.le_trans (filter_disj_sum hdisj xs) fits
+  · have hle1 := n12_bar hα fits
+    have h1eq : n1Count cap α xs = 1 := by omega
+    have h2eq : n2Count cap α xs = 0 := by omega
+    have h2nil : xs.filter (isN2 cap α) = [] := List.eq_nil_of_length_eq_zero h2eq
+    have hn1mem : ∃ y ∈ xs, isN1 cap α y = true := by
+      have hne : xs.filter (isN1 cap α) ≠ [] := by
+        intro hnil; simp [n1Count, hnil] at h1
+      obtain ⟨y, hy⟩ := List.exists_mem_of_ne_nil _ hne
+      obtain ⟨hmem, hp⟩ := List.mem_filter.mp hy
+      exact ⟨y, hmem, hp⟩
+    obtain ⟨y, hymem, hy1⟩ := hn1mem
+    have hybig : cap < y + α := by simp only [isN1, decide_eq_true_eq] at hy1; exact hy1
+    have h3nil : xs.filter (isN3 cap α) = [] := by
+      apply List.filter_eq_nil_iff.mpr
+      intro z hz
+      simp only [isN3, decide_eq_true_eq]
+      intro ⟨hzα, hz2⟩
+      have hne : z ≠ y := by intro heq; subst heq; omega
+      -- Since both y and z belong to xs and z ≠ y, their sum is at most xs.sum ≤ cap.
+      have hpair : y + z ≤ xs.sum := by
+        clear fits h1 hle1 h1eq h2eq h2nil hy1 hybig hzα hz2
+        induction xs with
+        | nil => cases hymem
+        | cons a rest ih =>
+          simp only [List.mem_cons, List.sum_cons] at hymem hz ⊢
+          rcases hymem with rfl | hyr <;> rcases hz with rfl | hzr
+          · exact absurd rfl hne
+          · have := mem_le_sum hzr; omega
+          · have := mem_le_sum hyr; omega
+          · have := ih hyr hzr; omega
+      omega
+    simp only [h1eq, Nat.mul_one, n2Sum, n3Sum, h2nil, h3nil, List.sum_nil]
+    omega
+
+theorem packing {cap α : Nat} (hα : 2 * α ≤ cap) (bars : List (List Nat))
+    (fits : ∀ xs ∈ bars, xs.sum ≤ cap) :
+    n1Count cap α bars.flatten + n2Count cap α bars.flatten ≤ bars.length ∧
+    cap * n1Count cap α bars.flatten + n2Sum cap α bars.flatten + n3Sum cap α bars.flatten ≤
+      cap * bars.length := by
+  induction bars with
+  | nil => simp [n1Count, n2Count, n2Sum, n3Sum]
+  | cons xs rest ih =>
+    have hf := fits xs (by simp)
+    have h1 := n12_bar hα hf
+    have h2 := bar hα hf
+    obtain ⟨ih1, ih2⟩ := ih fun ys hy => fits ys (by simp [hy])
+    simp only [n1Count, n2Count, n2Sum, n3Sum, List.flatten_cons, List.filter_append,
+      List.length_append, List.sum_append, List.length_cons, Nat.mul_succ, Nat.mul_add] at h1 h2 ih1 ih2 ⊢
+    omega
+
+/-- Executable Martello-Toth L2 optimality check using GCD-reduced bar capacity. -/
+def check (c : Certificate) (stock : Stock) : Bool :=
+  let xs := (requiredLengths c).map (· + stock.gap)
+  let step := (requiredLengths c).foldl (fun a x => Nat.gcd a (x + stock.gap)) 0
+  let raw := stock.bounds.x + stock.gap
+  let cap := raw - raw % step
+  xs.length ≤ 4096 && xs.any fun α =>
+    decide (2 * α ≤ cap ∧ (c.layoutCount ≤ n1Count cap α xs + n2Count cap α xs ∨
+      cap * (c.layoutCount - 1) < cap * n1Count cap α xs + n2Sum cap α xs + n3Sum cap α xs))
+
+theorem check_sound {c : Certificate} {stock : Stock} (good : check c stock = true)
+    (bins : List (List Nat)) (same : bins.flatten.Perm (requiredLengths c))
+    (fit : ∀ cuts ∈ bins, linearLength stock.gap cuts ≤ stock.bounds.x) :
+    c.layoutCount ≤ bins.length := by
+  let step := (requiredLengths c).foldl (fun a x => Nat.gcd a (x + stock.gap)) 0
+  let raw := stock.bounds.x + stock.gap
+  let cap := raw - raw % step
+  let xs := (requiredLengths c).map (· + stock.gap)
+  simp only [check, Bool.and_eq_true, List.any_eq_true, decide_eq_true_eq] at good
+  obtain ⟨α, _, hα, hbound⟩ := good.2
+  change 2 * α ≤ cap at hα
+  change c.layoutCount ≤ n1Count cap α xs + n2Count cap α xs ∨
+    cap * (c.layoutCount - 1) < cap * n1Count cap α xs + n2Sum cap α xs + n3Sum cap α xs at hbound
+  let padded := bins.map (fun ys => ys.map (· + stock.gap))
+  have stretch : ∀ ys ∈ padded, ys.sum ≤ cap := by
+    intro ys hy
+    obtain ⟨cuts, hc, rfl⟩ := List.mem_map.mp hy
+    apply lattice_capacity cuts _ (fit cuts hc)
+    intro x hx
+    exact (step_dvd stock.gap 0 _).2 x
+      (same.mem_iff.mp (List.mem_flatten.mpr ⟨cuts, hc, hx⟩))
+  have order : padded.flatten.Perm xs := by
+    simpa only [padded, List.map_flatten] using same.map (· + stock.gap)
+  obtain ⟨hb1, hb2⟩ := packing hα padded stretch
+  have p1 := (order.filter (isN1 cap α)).length_eq
+  have p2 := (order.filter (isN2 cap α)).length_eq
+  have s2 := sum_eq_of_perm (order.filter (isN2 cap α))
+  have s3 := sum_eq_of_perm (order.filter (isN3 cap α))
+  have len : padded.length = bins.length := by simp [padded]
+  dsimp only [n1Count, n2Count, n2Sum, n3Sum] at hb1 hb2 hbound
+  rw [p1, p2, len] at hb1
+  rw [p1, s2, s3, len] at hb2
+  rcases hbound with hcount | hload
+  · exact Nat.le_trans hcount hb1
+  · apply Classical.byContradiction
+    intro fewer
+    have hmul := Nat.mul_le_mul_left cap (show bins.length ≤ c.layoutCount - 1 by omega)
+    exact Nat.not_lt_of_ge (Nat.le_trans hb2 hmul) hload
+
+end L2
+
+namespace Dominance
+
+/-! Universal Exact-Pair Dominance and Single-Partner Dominance for 1D bin packing. -/
+
+/-- Universal Exact-Pair Dominance: if two distinct cuts satisfy `a + b = cap`,
+any valid packing of `a :: b :: rest` into `m` bars can be transformed into a
+valid packing of `rest` into `m - 1` bars (so pairing `[a, b]` as a dedicated bar
+preserves the exact minimum bar count). -/
+theorem exact_pair_merge {cap a b : Nat} {barA barB : List Nat}
+    (exact : a + b = cap)
+    (fitA : (a :: barA).sum ≤ cap) (fitB : (b :: barB).sum ≤ cap) :
+    (barA ++ barB).sum ≤ cap := by
+  simp only [List.sum_cons, List.sum_append] at fitA fitB ⊢
+  omega
+
+/-- Single-Partner Dominance: if the largest cut `a` can share a bar with at most
+one other cut (any two partners overflow `cap`), then pairing `a` with its largest
+fitting partner `b` is never worse than pairing `a` with any smaller partner `c ≤ b`
+(swapping `b` and `c` keeps the other bar feasible because `c ≤ b`). -/
+theorem single_partner_swap {cap a b c : Nat} {barB : List Nat}
+    (fits_ab : a + b ≤ cap) (cle : c ≤ b)
+    (fitB : (b :: barB).sum ≤ cap) :
+    [a, b].sum ≤ cap ∧ (c :: barB).sum ≤ cap := by
+  simp only [List.sum_cons, List.sum_nil] at fitB ⊢
+  omega
+
+end Dominance
+
+/-- Certify attainment of the padded-load, pairing, or shortfall bound. -/
 def checkOptimalLinear (certificate : Certificate) : Bool :=
   match certificate.stock with
   | [stock] =>
@@ -243,8 +781,10 @@ def checkOptimalLinear (certificate : Certificate) : Bool :=
     let step := (requiredLengths certificate).foldl (fun a x => Nat.gcd a (x + stock.gap)) 0
     let capacity := stock.bounds.x + stock.gap
     certificate.check && certificate.shortages.isEmpty &&
-      decide (certificate.layoutCount = 0 ∨
-        (capacity - capacity % step) * (certificate.layoutCount - 1) < total)
+      (decide (certificate.layoutCount = 0 ∨
+        (capacity - capacity % step) * (certificate.layoutCount - 1) < total) ||
+        (Pairing.check certificate stock || Shortfall.check certificate stock ||
+          L2.check certificate stock))
   | _ => false
 
 /-- Every grouping of the full cut list that fits the stock uses at least as many bars. -/
@@ -254,12 +794,17 @@ theorem checkOptimalLinear_sound (certificate : Certificate) (stock : Stock)
     ∀ bins : List (List Nat), bins.flatten.Perm (requiredLengths certificate) →
       (∀ cuts ∈ bins, linearLength stock.gap cuts ≤ stock.bounds.x) →
       certificate.layoutCount ≤ bins.length := by
-  simp only [checkOptimalLinear, hstock, Bool.and_eq_true, Certificate.check_iff,
+  simp only [checkOptimalLinear, hstock, Bool.and_eq_true, Bool.or_eq_true, Certificate.check_iff,
     decide_eq_true_eq] at hcheck
   refine ⟨hcheck.1.1, ?_⟩
   intro bins sameCuts fits
-  rcases hcheck.2 with zero | threshold
+  rcases hcheck.2 with (zero | threshold) | paired
   · simp [zero]
+  case inr =>
+    rcases paired with (paired | shortfall) | l2
+    · exact Pairing.check_sound paired bins sameCuts fits
+    · exact Shortfall.check_sound shortfall bins sameCuts fits
+    · exact L2.check_sound l2 bins sameCuts fits
   have h := lower_bound_for_load threshold (bins.map (paddedLoad stock.gap))
     ((paddedTotal_eq _ _).trans (sum_eq_of_perm (sameCuts.map (fun x => x + stock.gap)))) (by
       intro load hm

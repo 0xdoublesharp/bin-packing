@@ -11,6 +11,7 @@ import Sloped
 import Bounds
 import Contour
 import Slicing
+import Slack
 import Optimization
 import Reuse
 import CutPlan
@@ -38,6 +39,15 @@ run_cmd do
     `Packing.Sloped.cleared_shapes_disjoint,
     `Packing.Optimality.lattice_capacity, `Packing.Optimality.checkOptimalLinear_sound,
     `Packing.Optimality.two_bar_interval, `Packing.Optimality.sheet_lift_valid,
+    `Packing.Optimality.Shortfall.bar, `Packing.Optimality.Shortfall.packing,
+    `Packing.Optimality.Shortfall.check_sound,
+    `Packing.Optimality.L2.bar, `Packing.Optimality.L2.packing,
+    `Packing.Optimality.L2.check_sound,
+    `Packing.Optimality.Dominance.exact_pair_merge,
+    `Packing.Optimality.Dominance.single_partner_swap,
+    `Packing.Optimality.Pairing.realize, `Packing.Optimality.Pairing.optimal,
+    `Packing.Optimality.Pairing.check_sound,
+    `Packing.Optimality.RotationSearch.heap_minimum, `Packing.Optimality.RotationSearch.refresh,
     `Packing.Optimality.BarPatterns.fill_last, `Packing.Optimality.BarPatterns.price_le,
     `Packing.Optimality.BarPatterns.count_bound, `Packing.Optimality.BarPatterns.trim_fits,
     `Packing.Optimality.checkOptimalRectangular_sound,
@@ -54,8 +64,18 @@ run_cmd do
     `Packing.Slicing.price_order, `Packing.Slicing.price_cut, `Packing.Slicing.price_fits,
     `Packing.Slicing.exchange_covers, `Packing.Slicing.trim_counts, `Packing.Slicing.exchange_lane,
     `Packing.Slicing.raster_split, `Packing.Slicing.Sliced.trim, `Packing.Slicing.Sliced.sound,
-    `Packing.Slicing.trimmed_valid,
+    `Packing.Slicing.trimmed_valid, `Packing.Slicing.FaceTree.sound,
+    `Packing.Slicing.expand_blocks_valid, `Packing.Slicing.expand_face_trees,
+    `Packing.Slicing.FaceTree.rotate_sound, `Packing.Slicing.Sliced.widen,
+    `Packing.Slicing.sub_bin_valid,
     `Packing.Slicing.overlap_iff_dominance, `Packing.Slicing.guarded_lane,
+    `Packing.Slack.Cut.replace_iff, `Packing.Slack.Cut.insert_x_iff,
+    `Packing.Slack.Cut.insert_y_iff, `Packing.Slack.Cut.emit_sliced,
+    `Packing.Slack.Cut3D.replace_iff, `Packing.Slack.Cut3D.emit_sliced,
+    `Packing.Slack.unpad_2d, `Packing.Slack.recreate_perm,
+    `Packing.Slack.swar4_or_eq_add, `Packing.Slack.swar4, `Packing.Slack.swar4_mask_iff,
+    `Packing.Slack.swar6_or_eq_add, `Packing.Slack.swar6, `Packing.Slack.swar6_mask_iff,
+    `Packing.Slack.lanes3d_contain, `Packing.Slack.lanes3d_overlap,
     `Packing.Conditional.simultaneous_charge,
     `Packing.Bounds.conditional_bound_3d_sound, `Packing.Bounds.checkConditional3D_sound,
     `Packing.Bounds.fs_preserves_chain, `Packing.Bounds.common_fs_preserves_chain,

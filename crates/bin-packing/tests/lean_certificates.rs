@@ -80,6 +80,160 @@ fn reject(cases: &mut Vec<Value>, source: &Value, label: &str, mutate: impl FnOn
 }
 
 fn linear_cases(cases: &mut Vec<Value>) {
+    let mut varied = bar_problem(20, 1, 1);
+    varied.stock[0].kerf = 1;
+    varied.stock[0].trim = 2;
+    varied.stock[0].available = Some(11);
+    varied.demands = [(2, 3), (3, 9), (4, 4), (5, 4), (9, 2), (11, 4), (12, 2), (13, 3), (14, 1)]
+        .into_iter()
+        .flat_map(|(w, n)| std::iter::repeat_n(w - 1, n))
+        .enumerate()
+        .map(|(i, length)| CutDemand1D { name: i.to_string(), length, quantity: 1 })
+        .collect();
+    let completed = solve_1d(varied.clone(), Default::default()).expect("complements");
+    assert_eq!(completed.algorithm, "bin_completion");
+    assert!(completed.exact && completed.stock_count == 11);
+    cases.push(certificate("optimal_1d", "exact complements", &varied, &completed));
+    cases.push(certificate("accounting_1d", "complement totals", &varied, &completed));
+
+    for (label, weights, bars) in [
+        ("full_triples", [3, 3, 3, 4, 4, 4, 4, 5, 6].repeat(4), 12),
+        ("pair_matching", [5, 7].repeat(20), 20),
+        // The material bound gives 19, 18 and 25 respectively. These
+        // cases require unit prices, a heavy threshold, and all singletons.
+        ("pair_matching", [5, 6].repeat(20), 20),
+        ("pair_matching", [[5, 7].repeat(10), vec![6; 8], vec![8; 5]].concat(), 19),
+        ("first_fit_decreasing", [7, 7, 7, 8].repeat(10), 40),
+    ] {
+        let mut order = bar_problem(13, 1, 1);
+        order.stock[0].kerf = 1;
+        order.stock[0].trim = 2;
+        order.stock[0].available = Some(bars);
+        order.demands = weights
+            .into_iter()
+            .enumerate()
+            .map(|(i, w)| CutDemand1D { name: format!("cut-{i}"), length: w - 1, quantity: 1 })
+            .collect();
+        let s = solve_1d(order.clone(), Default::default()).expect("matched order");
+        assert_eq!(s.algorithm, label);
+        assert!(s.exact && s.stock_count == bars);
+        let case = certificate("optimal_1d", format!("{label} {bars} bars"), &order, &s);
+        if bars == 19 {
+            // Split a genuine pair across two bars. The order is still
+            // fulfilled and the metadata still claims optimality.
+            let mut split = case.clone();
+            split["problem"]["stock"][0]["available"] = json!(20);
+            split["solution"]["stock_count"] = json!(20);
+            split["solution"]["lower_bound"] = json!(20.0);
+            let layouts = split["solution"]["layouts"].as_array_mut().expect("bars");
+            let i = s.layouts.iter().position(|b| b.cuts.len() == 2).expect("pair");
+            let pair = layouts.swap_remove(i);
+            for cut in pair["cuts"].as_array().expect("cuts") {
+                let used = cut["length"].as_u64().expect("length");
+                layouts.push(json!({
+                    "stock_name": "bar", "stock_length": 13, "cuts": [cut],
+                    "used_length": used, "remaining_length": 11 - used, "waste": 11 - used,
+                }));
+            }
+            reject(cases, &split, "a split pair cannot justify an extra bar", |_| {});
+            split["dimension"] = json!("1d");
+            split["label"] = json!("the split pair still fits");
+            cases.push(split);
+        }
+        cases.push(case);
+    }
+
+    // Padded load 299 fits the 13-bar material bound exactly. At h=10,
+    // k=2 and r=3 the shortfall is 66, allowing just nine extra cuts.
+    // A 13-bar packing could therefore contain at most 35 of the 36 cuts.
+    let mut shortfall = bar_problem(24, 1, 1);
+    shortfall.stock[0].kerf = 1;
+    shortfall.stock[0].trim = 2;
+    shortfall.stock[0].available = Some(14);
+    shortfall.demands = [9, 6, 3, 6, 7, 5]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(i, n)| std::iter::repeat_n(5 + i as u32, n))
+        .enumerate()
+        .map(|(i, length)| CutDemand1D { name: i.to_string(), length, quantity: 1 })
+        .collect();
+    let result = solve_1d(shortfall.clone(), Default::default()).expect("shortfall bound");
+    assert_eq!(result.algorithm, "bin_completion");
+    assert!(result.exact && result.stock_count == 14);
+    cases.push(certificate("optimal_1d", "shortfall beats padded material", &shortfall, &result));
+    cases.push(certificate("accounting_1d", "shortfall accounting", &shortfall, &result));
+
+    // With unlimited stock and column generation enabled, the same proof
+    // must survive even if enumeration alone would hit its pattern cap.
+    shortfall.stock[0].available = None;
+    let options = OneDOptions {
+        auto_exact_max_types: 36,
+        auto_exact_max_quantity: 36,
+        column_generation_rounds: 0,
+        exact_pattern_limit: 5,
+        ..Default::default()
+    };
+    let certified = solve_1d(shortfall.clone(), options).expect("unlimited shortfall");
+    assert_eq!(certified.algorithm, "bin_completion");
+    assert!(certified.exact && certified.stock_count == 14);
+    assert_eq!(certified.lower_bound, Some(14.0));
+    assert_eq!(certified.metrics.explored_states, 0);
+    let mut longer = solve_1d(
+        shortfall.clone(),
+        OneDOptions { algorithm: OneDAlgorithm::FirstFitDecreasing, ..Default::default() },
+    )
+    .expect("first fit on the same cuts");
+    assert!(longer.unplaced.is_empty() && longer.stock_count > certified.stock_count);
+    longer.exact = true;
+    longer.lower_bound = Some(longer.stock_count as f64);
+    let valid = certificate("1d", "longer shortfall layout fits", &shortfall, &longer);
+    reject(cases, &valid, "shortfall cannot certify extra bars", |case| {
+        case["dimension"] = json!("optimal_1d");
+    });
+    cases.push(valid);
+
+    // Martello-Toth L2 witness: padded cap = 100 (length 101, trim 2, kerf 1 -> usable 99),
+    // padded cuts = [81, 51, 51, 38, 38, 38, 2] (sum 299 -> material bound 3;
+    // cut 2 <= 100/3 -> pairing N/A; every shortfall h gives <= 3; L2 at alpha=38 proves 4).
+    let mut l2_order = bar_problem(101, 1, 1);
+    l2_order.stock[0].kerf = 1;
+    l2_order.stock[0].trim = 2;
+    l2_order.stock[0].available = None;
+    l2_order.demands = [80, 50, 50, 37, 37, 37, 1]
+        .into_iter()
+        .enumerate()
+        .map(|(i, length)| CutDemand1D { name: format!("l2-{i}"), length, quantity: 1 })
+        .collect();
+    let l2_sol = solve_1d(l2_order.clone(), OneDOptions::default()).expect("L2 optimum");
+    assert!(l2_sol.exact && l2_sol.stock_count == 4 && l2_sol.unplaced.is_empty());
+    let l2_cert = certificate(
+        "optimal_1d",
+        "Martello-Toth L2 beats material and shortfall",
+        &l2_order,
+        &l2_sol,
+    );
+    cases.push(certificate("accounting_1d", "Martello-Toth L2 accounting", &l2_order, &l2_sol));
+    // Split a 2-cut bar into two single-cut bars (5 bars): still physically valid ("1d"),
+    // but L2 only certifies 4 bars so "optimal_1d" must reject 5.
+    let mut l2_split = l2_cert.clone();
+    l2_split["solution"]["stock_count"] = json!(5);
+    l2_split["solution"]["lower_bound"] = json!(5.0);
+    let split_layouts = l2_split["solution"]["layouts"].as_array_mut().expect("L2 layouts");
+    let pair_idx = l2_sol.layouts.iter().position(|b| b.cuts.len() == 2).expect("L2 pair bar");
+    let pair_bar = split_layouts.swap_remove(pair_idx);
+    for cut in pair_bar["cuts"].as_array().expect("pair cuts") {
+        let used = cut["length"].as_u64().expect("cut length");
+        split_layouts.push(json!({
+            "stock_name": "bar", "stock_length": 101, "cuts": [cut],
+            "used_length": used, "remaining_length": 99 - used, "waste": 99 - used,
+        }));
+    }
+    reject(cases, &l2_split, "Martello-Toth L2 rejects suboptimal 5-bar claim", |_| {});
+    l2_split["dimension"] = json!("1d");
+    l2_split["label"] = json!("Martello-Toth L2 5-bar split still fits");
+    cases.push(l2_split);
+    cases.push(l2_cert);
+
     let mut repeated = bar_problem(13, 10, 27);
     repeated.stock[0].available = Some(55);
     repeated.stock[0].kerf = 1;
@@ -369,6 +523,134 @@ fn linear_cases(cases: &mut Vec<Value>) {
 }
 
 fn sheet_cases(cases: &mut Vec<Value>) {
+    let mut panels = sheet_problem((29, 22), (1, 1), 1);
+    panels.sheets[0].kerf = 1;
+    panels.sheets[0].quantity = Some(3);
+    panels.demands = [
+        (9, [11, 6, 3, 10]),
+        (14, [5, 6, 3, 16]),
+        (14, [2, 6, 18, 4]),
+        (9, [2, 12, 9, 7]),
+        (14, [8, 6, 9, 7]),
+        (9, [14, 6, 3, 7]),
+    ]
+    .into_iter()
+    .flat_map(|(h, widths)| widths.map(|w| (w - 1, h - 1)))
+    .enumerate()
+    .map(|(i, (width, height))| RectDemand2D {
+        name: i.to_string(),
+        width,
+        height,
+        quantity: 1,
+        can_rotate: false,
+    })
+    .collect();
+    let filled =
+        solve_2d(panels.clone(), TwoDOptions { guillotine_required: true, ..Default::default() })
+            .expect("strips");
+    assert_eq!(filled.algorithm, "strip_knapsack");
+    assert!(filled.guillotine && filled.sheet_count == 3 && filled.unplaced.is_empty());
+    sheet_plan::plan_cuts(&filled, &Default::default()).expect("slicing cuts");
+    cases.push(certificate("2d", "paired strips with kerf", &panels, &filled));
+    cases.push(certificate("accounting_2d", "strip totals", &panels, &filled));
+
+    // Realistic 4x8 ft kerfed plywood cabinet order (mixed grain, panel-saw guillotine).
+    let plywood = TwoDProblem {
+        sheets: vec![Sheet2D {
+            name: "plywood-4x8".into(),
+            width: 2440,
+            height: 1220,
+            cost: 1.0,
+            quantity: None,
+            kerf: 3,
+            edge_kerf_relief: false,
+        }],
+        demands: vec![
+            RectDemand2D {
+                name: "side".into(),
+                width: 760,
+                height: 580,
+                quantity: 4,
+                can_rotate: false,
+            },
+            RectDemand2D {
+                name: "shelf".into(),
+                width: 820,
+                height: 560,
+                quantity: 4,
+                can_rotate: true,
+            },
+            RectDemand2D {
+                name: "door".into(),
+                width: 720,
+                height: 410,
+                quantity: 4,
+                can_rotate: false,
+            },
+            RectDemand2D {
+                name: "drawer".into(),
+                width: 520,
+                height: 190,
+                quantity: 6,
+                can_rotate: true,
+            },
+        ],
+    };
+    let ply_sol = solve_2d(
+        plywood.clone(),
+        TwoDOptions { guillotine_required: true, seed: Some(7), ..Default::default() },
+    )
+    .expect("plywood cabinet guillotine");
+    assert!(ply_sol.guillotine && ply_sol.unplaced.is_empty());
+    let ply_prices = CutPlanOptions2D {
+        preset: CutPlanPreset2D::PanelSaw,
+        cut_cost: Some(1.0),
+        fence_reset_cost: Some(0.5),
+        rotate_cost: Some(2.0),
+        tool_up_down_cost: Some(0.25),
+        travel_cost: Some(0.125),
+    };
+    let ply_plan = sheet_plan::plan_cuts(&ply_sol, &ply_prices).expect("plywood panel-saw plan");
+    let ply_valid = certificate("2d", "kerfed plywood cabinet guillotine", &plywood, &ply_sol);
+    reject(cases, &ply_valid, "kerfed plywood rejects touching parts", |case| {
+        let p = &mut case["solution"]["layouts"][0]["placements"];
+        let x0 = p[0]["x"].as_u64().expect("x0");
+        let y0 = p[0]["y"].as_u64().expect("y0");
+        let w0 = p[0]["width"].as_u64().expect("w0");
+        p[1]["x"] = json!(x0 + w0);
+        p[1]["y"] = json!(y0);
+    });
+    cases.push(ply_valid);
+    cases.push(certificate(
+        "accounting_2d",
+        "kerfed plywood cabinet accounting",
+        &plywood,
+        &ply_sol,
+    ));
+    let ply_cut_input = json!({ "solution": ply_sol, "options": ply_prices });
+    cases.push(certificate(
+        "cut_plan_2d",
+        "kerfed plywood cabinet panel-saw cut plan",
+        &ply_cut_input,
+        &ply_plan,
+    ));
+
+    let mut rotations = sheet_problem((27, 19), (5, 4), 6);
+    rotations.sheets[0].quantity = None;
+    rotations.sheets[0].kerf = 1;
+    rotations.demands[0].can_rotate = true;
+    rotations.demands.extend([
+        RectDemand2D { name: "a".into(), width: 4, height: 5, quantity: 4, can_rotate: true },
+        RectDemand2D { name: "b".into(), width: 8, height: 11, quantity: 7, can_rotate: true },
+    ]);
+    let result = solve_2d(
+        rotations.clone(),
+        TwoDOptions { algorithm: TwoDAlgorithm::RotationSearch, ..Default::default() },
+    )
+    .expect("cached rotation replay");
+    cases.push(certificate("2d", "shared MaxRects prefixes", &rotations, &result));
+    cases.push(certificate("accounting_2d", "shared MaxRects totals", &rotations, &result));
+
     let mut source = sheet_problem((28, 22), (17, 7), 11);
     source.sheets[0].kerf = 2;
     source.sheets[0].quantity = Some(9);
@@ -547,6 +829,128 @@ fn sheet_cases(cases: &mut Vec<Value>) {
 }
 
 fn box_cases(cases: &mut Vec<Value>) {
+    let mut tiled = box_problem((30, 23, 17), (1, 1, 1), 1);
+    tiled.bins[0].quantity = Some(2);
+    tiled.demands = [
+        (4, 23, 17),
+        (27, 23, 6),
+        (30, 9, 3),
+        (6, 2, 7),
+        (6, 7, 7),
+        (24, 9, 7),
+        (30, 14, 10),
+        (3, 23, 4),
+        (26, 23, 17),
+        (27, 23, 1),
+        (3, 23, 2),
+        (3, 23, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (width, height, depth))| BoxDemand3D {
+        name: i.to_string(),
+        width,
+        height,
+        depth,
+        quantity: 1,
+        allowed_rotations: RotationMask3D::XYZ,
+    })
+    .collect();
+    let cover =
+        solve_3d(tiled.clone(), ThreeDOptions { guillotine_required: true, ..Default::default() })
+            .expect("full roots");
+    assert_eq!(cover.algorithm, "face_blocks");
+    assert!(cover.guillotine && cover.exact && cover.bin_count == 2);
+    cases.push(certificate("optimal_3d", "disjoint face cover", &tiled, &cover));
+    cases.push(certificate("accounting_3d", "cover totals", &tiled, &cover));
+
+    // Generalized widened + fully rotatable S3 face_blocks recovery (sub-bin embedding).
+    let mut widened = tiled.clone();
+    widened.bins[0].width += 1;
+    for d in &mut widened.demands {
+        d.allowed_rotations = RotationMask3D::ALL;
+    }
+    let widened_sol = solve_3d(
+        widened.clone(),
+        ThreeDOptions { guillotine_required: true, ..Default::default() },
+    )
+    .expect("widened rotatable face cover");
+    assert_eq!(widened_sol.algorithm, "face_blocks");
+    assert!(
+        widened_sol.guillotine && widened_sol.unplaced.is_empty() && widened_sol.bin_count == 2
+    );
+    let widened_cert = certificate("3d", "widened S3 rotatable face cover", &widened, &widened_sol);
+    reject(cases, &widened_cert, "widened S3 face cover rejects duplicate placement", |case| {
+        let p = &mut case["solution"]["layouts"][0]["placements"];
+        p[1] = p[0].clone();
+    });
+    cases.push(widened_cert);
+    cases.push(certificate(
+        "accounting_3d",
+        "widened S3 rotatable face cover accounting",
+        &widened,
+        &widened_sol,
+    ));
+
+    let mut spaces = box_problem((10, 9, 8), (8, 3, 3), 1);
+    let masks = [RotationMask3D::XYZ, RotationMask3D::UPRIGHT, RotationMask3D::ALL];
+    for (i, (width, height, depth)) in
+        [(6, 3, 2), (5, 4, 5), (2, 3, 4), (8, 6, 5), (5, 5, 7)].into_iter().enumerate()
+    {
+        spaces.demands.push(BoxDemand3D {
+            name: i.to_string(),
+            width,
+            height,
+            depth,
+            quantity: 1,
+            allowed_rotations: masks[(i + 1) % 3],
+        });
+    }
+    let next = solve_3d(spaces.clone(), ThreeDOptions { multistart_runs: 0, ..Default::default() })
+        .expect("mixed rotation space splitting");
+    assert_eq!(next.algorithm, "adaptive_spaces");
+    assert!(next.exact && next.bin_count == 1);
+    cases.push(certificate("optimal_3d", "adaptive spaces", &spaces, &next));
+    cases.push(certificate("accounting_3d", "adaptive space totals", &spaces, &next));
+
+    let mut blocks = box_problem((10, 10, 9), (6, 6, 9), 1);
+    for (name, width, height, depth, quantity) in
+        [("a", 7, 4, 9, 1), ("b", 3, 4, 9, 1), ("c", 2, 6, 3, 6)]
+    {
+        blocks.demands.push(BoxDemand3D {
+            name: name.into(),
+            width,
+            height,
+            depth,
+            quantity,
+            allowed_rotations: RotationMask3D::XYZ,
+        });
+    }
+    let packed = solve_3d(blocks.clone(), Default::default()).expect("face joins");
+    assert_eq!(packed.algorithm, "face_blocks");
+    assert!(packed.exact && packed.bin_count == 1);
+    cases.push(certificate("optimal_3d", "face joins", &blocks, &packed));
+    cases.push(certificate("accounting_3d", "face join totals", &blocks, &packed));
+
+    // Two copies have the same dimensions but different demand labels.
+    // Swapping a label must fail even though geometry and totals still fit.
+    blocks.demands[3].quantity -= 1;
+    blocks.demands.push(BoxDemand3D {
+        name: "last".into(),
+        quantity: 1,
+        ..blocks.demands[3].clone()
+    });
+    let named = solve_3d(blocks.clone(), Default::default()).expect("distinct copies");
+    assert_eq!(named.algorithm, "face_blocks");
+    let valid = certificate("optimal_3d", "equal boxes with distinct names", &blocks, &named);
+    reject(cases, &valid, "face cover reuses one demand and loses another", |case| {
+        let placements =
+            case["solution"]["layouts"][0]["placements"].as_array_mut().expect("boxes");
+        let last = placements.iter_mut().find(|p| p["name"] == "last").expect("named box");
+        last["name"] = json!("c");
+    });
+    cases.push(valid);
+
     for (label, stock, a, b, count) in [
         ("three to two", (60, 52, 64), (36, 28, 24, 50), (40, 32, 20, 60), 16),
         ("mixed final cut", (25, 21, 25), (7, 8, 3, 56), (12, 11, 4, 28), 2),
