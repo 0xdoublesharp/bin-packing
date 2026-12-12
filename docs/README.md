@@ -47,11 +47,11 @@ See [v0.6.2](releases/v0.6.2.md) for release and compatibility notes and the
 | Best-Fit Decreasing | [one-d/best-fit-decreasing.md](one-d/best-fit-decreasing.md) | No | No |
 | Multistart Local Search | [one-d/local-search.md](one-d/local-search.md) | No | Yes |
 | Column Generation | [one-d/column-generation.md](one-d/column-generation.md) | Yes † | No |
-| Auto | [one-d/auto.md](one-d/auto.md) | Sometimes | Indirectly |
+| Counterpoint 1D (`auto`) | [one-d/auto.md](one-d/auto.md) | Sometimes | Indirectly |
 
-† Column generation proves optimality only when it enumerates the full
-pattern set under `exact_pattern_limit`. Otherwise it returns the best
-solution it found with a certified LP or conservative length/capacity bound.
+† Column generation proves optimality when the layout matches a certified
+integer lower bound or a complete pattern search finishes. Otherwise it
+reports the best layout it found and a lower bound on the bar count.
 
 ## 2D algorithms
 
@@ -63,7 +63,7 @@ solution it found with a certified LP or conservative length/capacity bound.
 | Shelf heuristics — NFDH / FFDH / BFDH | [two-d/shelf.md](two-d/shelf.md) | Layout yes; flag false | No |
 | Multistart MaxRects | [two-d/multi-start.md](two-d/multi-start.md) | No | Yes |
 | Rotation Search | [two-d/rotation-search.md](two-d/rotation-search.md) | No | Sampled: Yes |
-| Auto | [two-d/auto.md](two-d/auto.md) | Optional | Indirectly |
+| Counterpoint 2D (`auto`) | [two-d/auto.md](two-d/auto.md) | Optional | Indirectly |
 
 ## 3D algorithms
 
@@ -77,7 +77,7 @@ solution it found with a certified LP or conservative length/capacity bound.
 | Volume-sorted FFD/BFD | [three-d/volume-sorted.md](three-d/volume-sorted.md) | No | No |
 | MultiStart, GRASP, LocalSearch | [three-d/meta-strategies.md](three-d/meta-strategies.md) | No | Yes |
 | Branch and Bound | [three-d/branch-and-bound.md](three-d/branch-and-bound.md) | No | No |
-| Auto | [three-d/auto.md](three-d/auto.md) | Optional | Indirectly |
+| Counterpoint Ensemble (`auto`) | [three-d/auto.md](three-d/auto.md) | Optional | Indirectly |
 
 ## Development and publication
 

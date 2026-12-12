@@ -16,17 +16,17 @@ Empty slabs are discarded. Every returned solution from this family has
 All seven variants share one beam-search engine:
 
 1. Expand demands and sort items by decreasing volume.
-2. Start with one empty beam node: no open bins, no placements, all items
-   remaining.
-3. At each step, take the first remaining item in each live beam node.
+2. Start with one empty beam node. All nodes share the same item order.
+3. At each step, compute the next item's orientations once.
 4. Enumerate every feasible placement into existing free cuboids and allowed
    rotations.
 5. If no open bin accepts the item, open the smallest compatible bin type and
    enumerate placements at its root free cuboid.
-6. Apply the placement, replace the chosen free cuboid with right/top/front
-   slabs, and accumulate primary and secondary scores.
-7. Sort child nodes by `(primary_score, secondary_score)` and keep the best
-   `beam_width.max(1)` nodes.
+6. Rank proposals by accumulated primary score, secondary score and
+   encounter order. Keep the best `beam_width.max(1)` proposals.
+7. Construct those children by replacing the chosen free cuboid with
+   right, top and front slabs. The last surviving child of each parent
+   can reuse the parent's storage.
 8. When leaves are reached, build solutions and return the best one under the
    3D comparator.
 
@@ -107,14 +107,15 @@ more alternatives at roughly linear additional memory and time cost.
 
 ## Complexity
 
-Per beam step:
+Let `k` be the beam width. Whenever the buffer holds `2k` proposals,
+the solver partitions it and keeps the best `k`. A discarded proposal
+already has at least `k` better alternatives. Future proposals cannot
+change that. Including encounter order in the key preserves ties.
 
-```text
-O(beam_width * open_bins * free_cuboids * orientations)
-```
-
-Each child node clones its partial state, so memory grows with beam width and
-the number of placements retained in live nodes.
+After enumerating the placements, selecting from `P` proposals and
+sorting the survivors costs `O(P + k log k)` time and `O(k)` additional
+storage. Copying each surviving sibling after the first costs up to the
+size of its parent's partial layout.
 
 ## Rust entry point
 

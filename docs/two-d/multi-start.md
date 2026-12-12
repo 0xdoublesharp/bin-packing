@@ -2,8 +2,8 @@
 
 `TwoDAlgorithm::MultiStart` — a randomized multistart meta-strategy over
 the [MaxRects Best-Area-Fit](max-rects.md#max_rects--best-area-fit-baf)
-construction. Runs `multistart_runs` trials under different tie orderings
-of the input items, with a minimum of one perturbed trial, and returns the
+construction. Runs up to `multistart_runs.max(1)` trials under different tie orderings
+of the input items and returns the
 best candidate under the 2D solution comparator. Reproducible under
 `TwoDOptions.seed`.
 
@@ -13,11 +13,15 @@ best candidate under the 2D solution comparator. Reproducible under
    standard MaxRects baseline).
 2. **Run the baseline** — one MaxRects Best-Area-Fit construction against
    the deterministic ordering. This becomes the initial `best`.
-3. **Seed the RNG.** If `options.seed = Some(s)`, use
+3. **Check for ties.** Equal area and equal longest side determine both
+   side lengths. If every tie has the same directed dimensions and rotation
+   permission, shuffling can only permute labels. Return the baseline
+   immediately in that case.
+4. **Seed the RNG.** If `options.seed = Some(s)`, use
    `SmallRng::seed_from_u64(s)`. Otherwise fall back to the fixed constant
    `0x4D41_5852_4543_5453`
    (ASCII `"MAXRECTS"`), so the no-seed path is still reproducible.
-4. **For `run in 0..multistart_runs.max(1)`:**
+5. **For `run in 0..multistart_runs.max(1)`:**
    1. **Generate a perturbed ordering** via `multistart_ordered_items`.
       The sort is stable on `(area desc, longer_side desc)` — the
       deterministic primary keys — but breaks ties with a per-item RNG
@@ -27,7 +31,7 @@ best candidate under the 2D solution comparator. Reproducible under
    2. **Run MaxRects Best-Area-Fit** on the perturbed ordering.
    3. **Compare** the candidate against `best` via
       `is_better_than` and swap if the candidate wins.
-5. **Return the best candidate.** `metrics.notes` is augmented with
+6. **Return the best candidate.** `metrics.notes` is augmented with
    `"multistart randomizes tie ordering among similarly ranked items"`
    and `"multistart kept the best candidate"`.
 

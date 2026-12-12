@@ -11,14 +11,15 @@ each layer's footprint packing to the shared 2D `place_into_sheet` engine.
 ## Common mechanism
 
 1. Expand demands into item instances.
-2. For each item, choose the flattest allowed orientation, meaning the
-   rotation with minimum y extent. Ties break by `Rotation3D` declaration
+2. For each item, choose the flattest allowed orientation that fits a
+   declared bin, minimizing y extent. Ties break by `Rotation3D` declaration
    order.
 3. Sort items by decreasing flat y extent, with footprint area as a
    secondary key.
 4. Open the smallest compatible bin type whose cap is not exhausted.
-5. Start a layer at the current y offset. The first pending item fixes the
-   layer height.
+5. Start a layer at the current y offset. The first pending item that fits
+   the bin footprint and remaining height sets the layer height. Keep other
+   items for later layers or different bins.
 6. Collect every pending item whose flat y extent fits under that layer
    height.
 7. Pack the candidates into a synthetic 2D sheet of size

@@ -51,17 +51,15 @@ items onto the sheet, but cannot generally be reproduced on a panel saw.
       3. **Rank candidates** by the active variant's comparator and
          truncate to the **top 6** per state. This is the beam's
          per-state branching factor.
-   2. For each surviving candidate: **clone the state**, place the
-      item, execute the split, and push the child state onto the
-      next beam.
-   3. If a state has no candidates at all (the item doesn't fit
-      anywhere and no new sheet can be opened), clone the state with
-      the item appended to `unplaced`.
-4. **Prune the next beam** to `beam_width.max(1)` by sorting under the
-   beam-state comparator (which ranks on `unplaced`, sheet count,
-   waste, cost, then fragmentation — the full 2D solution ranking plus a
-   final fragmentation term).
-5. After processing every item, return the best remaining beam state.
+   2. Score each proposed split using the clipped area and the number
+      of surviving child rectangles. If an item cannot fit, propose
+      increasing the unplaced count.
+4. Select the best `beam_width.max(1)` proposals by unplaced count, sheet
+   count, waste, cost and fragmentation. The original encounter order
+   breaks ties, including horizontal before vertical for equal splits.
+5. Apply only the winning proposals. Siblings share unchanged sheets.
+   The last winning child of each parent takes ownership of its state.
+   After the last item, copy names into the winning layout.
 
 **Output fields:** `TwoDSolution.algorithm` = variant name,
 `guillotine = true`, `metrics.iterations = n` (one per item processed),
@@ -123,8 +121,10 @@ multiplication.
 
 ## Ranking strategies
 
-Three candidate ranking criteria score candidates before they enter
-the beam. All three use `min_by`, so smaller is better.
+The beam ranks placements on existing sheets first. When multiple stock
+types are available, fresh-sheet candidates with more projected fits rank
+higher. The active strategy then compares the following scores, preferring
+smaller values.
 
 - **`BestAreaFit` (BAF)** — lex `(waste, short_side_fit,
   long_side_fit)`. Minimize the free-rect area the placement doesn't
@@ -209,15 +209,13 @@ does not establish an application latency ceiling.
 
 ## Complexity
 
-- **Per item:** O(beam_width × sheets × free_rects × orientations)
-  candidate enumeration, followed by a sort and truncate to the top
-  6. The beam is then re-sorted and truncated to `beam_width`.
-- **Total:** O(n × beam_width × expansion_per_state). In practice the
-  per-state expansion is tightly bounded because the top-6 truncation
-  and the beam width cap the branching factor.
-- **Space:** Each beam state is a deep clone of the current layout
-  (sheets, placements, free rects). On a tight beam the total memory
-  is dominated by the beam width × current item count.
+For beam width B, each state keeps six candidates during enumeration.
+Maintaining that list costs constant work per candidate. Selecting from
+at most 6B proposals takes O(B) work, then sorting the survivors takes
+O(B log B). Geometry scans and fresh-stock projections still depend on
+the order. In the worst case, all B states have distinct layouts, each
+holding O(n) placements and free rectangles plus usage counts for each
+stock. The proposal buffer adds O(B) space.
 
 ## Output
 

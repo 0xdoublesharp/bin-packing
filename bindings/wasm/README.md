@@ -20,7 +20,7 @@ for the Lean 4 formal verification suite and Node/WASM MIR safe-integer proofs. 
 
 - **1D cutting stock.** First-fit-decreasing, best-fit-decreasing, multistart
   local search, and a restricted column-generation backend that proves count
-  optimality only after complete pattern enumeration and integer search.
+  optimality by matching an integer lower bound or searching all patterns.
 - **2D rectangular packing.** MaxRects (best-area, BSSF, BLSF, bottom-left,
   contact-point), Skyline (+ min-waste), Guillotine beam search (7 variants),
   shelf heuristics (NFDH, FFDH, BFDH), multistart, and rotation search
@@ -307,9 +307,8 @@ Algorithms (`options.algorithm`):
 - `best_fit_decreasing`
 - `local_search` — multistart; honors `seed`, `multistart_runs`, `improvement_rounds`
 - `column_generation` — single uncapped stock type only; other configurations
-  throw. `exact: true` requires complete pattern enumeration and integer search.
-  An optimal result found under a capped enumeration can still be non-exact;
-  `lower_bound` is a certified LP or conservative length/capacity bound.
+  throw. A matching integer `lower_bound` or a completed search over all
+  patterns proves the bar count and sets `exact: true`.
 
 ### `solve2d(problem, options?)`
 

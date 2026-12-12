@@ -1,12 +1,215 @@
-# Auto (`auto`)
+# DoubleSharp Counterpoint Ensemble (`auto`)
 
 `ThreeDAlgorithm::Auto` runs a tiered ensemble of 3D algorithms and returns
 the best successful candidate under `ThreeDSolution::is_better_than`. If every
 candidate errors, Auto propagates the last error it observed.
 
+## Repeated boxes
+
+With one bin type and one repeated demand, Auto tests up to six legal
+orientations. For each it counts grid slots by multiplying the three
+whole-number quotients. The best grid is a feasible packing, and each
+layer can be separated into rows and then individual boxes.
+
+To bound the capacity of *any* packing, including mixtures of orientations,
+take the greatest common divisor of the fitting side lengths on each axis.
+A packing can be compacted independently along each axis by moving boxes
+up against their predecessors. Each coordinate is then a sum of side lengths
+and each pair keeps at least one separating axis. The bin can therefore be
+rounded down to a multiple of each divisor. Divide this smaller volume by
+the box volume and round down to bound the boxes per bin.
+
+When the grid leaves a gap in this bound, consider each box side `p`.
+Write `x,y,z` for the three compacted bin dimensions modulo `p`, and
+`X,Y,Z` for their complements to `p`. The bin must leave at least
+`min(x*y*z, x*Y*Z, X*y*Z, X*Y*z)` cells empty. Take the largest of
+these bounds across sides. For example, six 3 × 4 × 6 boxes fit a
+7 × 8 × 9 bin. A seventh would occupy all the remaining volume, yet
+period six forces at least six empty cells.
+
+To see why, choose one frequent and one rare residue on each axis.
+Frequent residues occur once more than rare ones. Among these eight
+residue triples the bin has one extra cell in the four classes with
+an even number of rare coordinates. Each box spans an entire period
+on some axis, so it contributes equally to both groups. Every such
+choice must leave an empty cell on the even side. A hole in a class
+with `m` triples covers a fraction `1/m` of the choices. This gives
+the minimum above. A zero remainder gives the trivial bound of zero.
+
+When the grid reaches the resulting minimum bin count, Auto returns
+`regular_grid` with `exact = true` and the matching `lower_bound`.
+With one fitting orientation the grid attains capacity directly. With
+limited inventory, a partial grid is returned only when it reaches the
+capacity bound per bin. Partial results keep `exact = false`.
+
+When a uniform grid cannot prove the count, Auto also tries pairs of slab
+thicknesses along each axis. For a given thickness it chooses the permitted
+rotation with the largest grid on the other two axes. The
+[band recurrence](../two-d/auto.md#repeated-rectangles-regular_bands)
+finds the best mix for each pair in logarithmic time. The solver emits
+`mixed_slabs` only for a complete, sliceable layout at a proven minimum.
+For example, a 5 × 6 × 8 bin holds eight 3 × 2 × 4 boxes on the best
+uniform grid. A slab of thickness 3 holds six and one of thickness 2
+holds four, filling the bin.
+
+## Slicing patterns
+
+After the first constructor, Auto can try `slicing_patterns` on a single
+stock type with 2–8 box types and 16–4,096 total boxes. This also works
+when guillotine cuts are required. Like `mixed_slabs`, the name identifies
+the winning layout in the output. Select `auto` to use it.
+
+Each subproblem is a cuboid. A point like (3, 2, 1) represents three
+boxes of the first type, two of the second and one of the third. A cut
+adds its children's count vectors. Every vector retains a tree of cuts
+and legal rotations so the solver can recover physical coordinates.
+If (3, 2, 1) fits, it also covers (3, 1, 1) by omitting a box.
+The full catalogue keeps only vectors that no other vector covers.
+
+Before building the table, Auto groups attainable widths that leave
+room for the same largest attainable complement. It keeps the largest
+width in each group. For example, with a span of 11 and edges of 4 and
+5, widths 4 and 5 both leave room for at most 5. Keeping 5 covers both.
+Doing this on all three axes lets more catalogues fit the work limit.
+An equal-scoring pattern may appear in a different order after reduction.
+
+When the full catalogue exceeds its budget, Counterpoint Ensemble can
+still build a smaller sample. For each cuboid it keeps a layout with the
+largest occupied volume and one layout per box type that prioritizes
+copies of that type. Given bin volume `V`, each type scores a layout as
+`copies × (V + 1) + occupied volume`. One more copy beats any difference
+in volume. Among layouts with the same count, the fuller layout wins.
+The score adds across a cut, so the best children for each score can be
+combined directly. At the last cut, the solver also pairs children that
+won under different scores. Two equal slots might both prefer type A
+under one score and type B under another. Combining the winners allows
+one of each. Each pair still uses a real cut and two fitting subtrees.
+
+For each bin, Auto chooses the pattern that reduces the weighted sum of
+squared remaining quantities the most. The weight for a type is inversely
+proportional to its original quantity times its maximum count in any
+retained pattern. The solver keeps the original greedy selection as a
+fallback. For up to 131,072 pattern evaluations it also tries the larger
+set with mixed cuts, stopping if it would need more bins.
+
+### Replacing three bins with two
+
+When the selected count exceeds the lower bound, the solver checks
+whether two known patterns can cover all items in the last bin plus
+two earlier bins. The comparison uses actual quantities assigned to the
+three bins. Each proposed replacement can supply up to its full pattern.
+The same pattern can be used twice. Once a pair covers all box types,
+the solver reconstructs placements and trims surplus boxes to demand.
+
+The solver packs eight counts into one 128-bit integer. Each 16-bit
+field needs room for at most 381 boxes in the three old bins and 254
+in the two replacements. Setting the top bit of each field before
+subtracting prevents borrowing between fields. If all eight top bits
+survive, every type is covered. The solver stops after one successful
+exchange or two million pair comparisons. When both greedy counts tie,
+it spends up to one eighth of this budget on the smaller catalogue
+first. Unused comparisons stay available. It can miss better combinations
+across more bins. Only an independent lower bound certifies a minimum.
+
+Both methods allow 64 positive attainable lengths per axis before
+reduction and at most 127 copies of the smallest box by volume.
+The full catalogue allows 4,096 cuboids, 32,768 stored patterns and
+two million units of scan work. The sample allows 32,768 cuboids and
+two million scores for cuts with two nonempty children. The final cut
+adds up to 81 combinations at each of at most 96 split positions.
+If neither catalogue fits, the other solvers remain available.
+
+[The Lean proofs](../../proofs/Slicing.lean) cover cuts, removal of surplus
+leaves, a one-axis reduction step, score ordering, addition across a cut,
+the 64-bit score limit, exchange arithmetic and conservation of each
+count after trimming. The [benchmark report](../experiments/2026-12-11-same-host.md)
+separates the 47 development orders from the additional tests.
+
+## Item-specific volume bound
+
+With one bin type, Auto can certify a minimum count even when individual
+copies rotate. On each axis of length `C`, divide lengths by
+`q = ceil(C / 127)` and round down. A 128-bit mask records reachable sums
+of fitting edge lengths in these units. Repeated shifts by doubling strides
+allow unlimited copies, a safe relaxation of the inventory.
+
+For an edge of scaled length `a`, let `U(a)` be `a` plus the largest
+reachable sum at most `floor(C / q) − a`. Any disjoint chain of length
+`L` containing that edge satisfies `L ≤ U(a)`. The charges `a / U(a)`
+therefore sum to at most one along the chain. Zero-length edges contribute
+zero. The implementation rounds each charge down to a multiple of 2⁻³⁰.
+
+Multiply the three charges for each orientation. Use the smallest product
+over fitting rotations and sum over all requested copies. Rounding up
+gives a lower bound on bin count. Auto also keeps the raw volume bound.
+Both passes are linear in demand rows and independent of quantity.
+
+For example, seven cubes of side 4 and four cubes of side 3 occupy
+556 of 729 volume units in a bin of side 9. A line containing a 4 reaches
+at most 8. A line of threes reaches 9. The charges give
+`7/8 + 4/27 > 1`, proving that two bins are necessary even after rounding.
+
+[Conditional.lean](../../proofs/Conditional.lean) proves the simultaneous
+charges safe. [Bounds.lean](../../proofs/Bounds.lean) lifts them to three
+dimensions. This uses the conservative-scale framework of
+[Fekete and Schepers](https://arxiv.org/abs/cs/0402044).
+
+## Skipping families of volume bounds
+
+**Scale Envelope** helps Auto prove that a layout uses the fewest possible
+bins. It computes an upper envelope of the available scales to rule out
+whole groups of bounds at once. The layout keeps the name of the
+algorithm that placed the boxes.
+
+When a complete layout still exceeds the single-stock lower bound and
+there are at most 512 demand rows, Auto tries independent scales for
+each axis. The nine choices are the identity and
+[Fekete and Schepers' Proposition 3](https://arxiv.org/pdf/cs/0402044#page=4)
+for `k = 1…8`. For a normalized length `x`, keep `x` when `(k+1)x` is
+integral and use `floor((k+1)x) / k` otherwise. A denominator of `840C`
+on an axis of capacity `C` represents every charge exactly.
+
+Each triple of scales applies to the whole order. For each demand, take
+the minimum product over fitting rotations and multiply by the quantity.
+The ceiling of their sum bounds the bin count. Auto tries the equal-scale
+triples first and stops once a bound reaches the layout count.
+
+To skip choices, temporarily replace a free axis by the largest of its
+nine charges for each edge. This can only increase each rotation's product,
+so it also bounds the minimum and the sum from above. If that sum cannot
+improve the current lower bound, Auto skips nine triples for one free axis
+or 81 for two. These maxima serve only to skip work. Using them as a bin
+bound could overcharge boxes that fit together.
+
+The table takes at most 360 KiB of charges plus row offsets and quantities.
+Above the row cap Auto retains the earlier bounds. The
+[Lean checker](../../proofs/Bounds.lean) proves the skipping rule and
+independently evaluates all 729 triples for a `hybrid_3d` certificate.
+
+### Combining scales across rotations
+
+A single box must use the same physical orientation in every measurement.
+For at most 16 demand rows with a choice of orientations, Auto uses that
+constraint to combine up to 16 scale triples. Each round chooses a triple
+that scores highly on the current cheapest rotations. Then, for every
+box type, it adds the charges for each rotation **before** taking the
+minimum across rotations. Dividing the total by the sum of the measured
+bin capacities and rounding up gives a valid bin bound after each round.
+
+For example, consider an 8 × 9 × 10 bin and rotatable boxes of sizes
+4 × 5 × 4, 6 × 7 × 3 and 6 × 9 × 6. The 729 separate measurements each
+give a bound of at most one. Combining measurements proves that two bins
+are necessary, and Auto finds a two-bin layout.
+[Lean's `combined_fs_3d_sound`](../../proofs/Bounds.lean) proves the
+inequality for arbitrary lists of legal triples. The `hybrid_3d` checker
+evaluates individual triples. The [joint checker](../testing-confidence.md#lean-verification)
+can replay a witness for the combined bound. The five triples
+`[1,1,3], [1,2,1], [2,1,1], [1,2,3], [2,1,1]` give a joint load of
+91/90 bins. The first four alone give exactly one.
+
 ## Tier 1
 
-Tier 1 always runs these deterministic constructions in order:
+If the constructions cannot settle the job, ordinary Auto tries these deterministic constructions:
 
 1. [`extreme_points`](extreme-points.md#extreme_points)
 2. [`extreme_points_residual_space`](extreme-points.md#extreme_points_residual_space)
@@ -26,8 +229,13 @@ When `ThreeDOptions.multistart_runs > 0`, Auto also runs:
 8. [`local_search`](meta-strategies.md#local_search)
 
 Tier 2 is enabled by the [generated defaults](../reference.md#threedoptions).
-Setting `multistart_runs = 0` disables these meta-strategies and keeps Auto to
-the six tier-1 constructions.
+Setting `multistart_runs = 0` disables these meta-strategies. The geometric
+shortcuts remain available.
+
+For a single stock type, Auto tries the first eligible constructor before
+dispatching the others. A complete packing at the lower bound settles all
+ranking criteria because the count fixes both waste and cost. In that case
+Auto stops. Otherwise it compares the remaining candidates in order.
 
 ## Ranking
 
@@ -39,8 +247,9 @@ Auto keeps the best non-erroring candidate by the 3D solution comparator:
 
 If two candidates tie exactly, the earlier one in the ensemble order remains
 selected. The returned solution's `algorithm` field preserves the winning
-leaf algorithm name (never the literal `"auto"`). `metrics.notes` receives a
-diagnostic note of the form `"auto: tried N algorithms, best was <name>"`.
+leaf algorithm name (never the literal `"auto"`). For a proven grid,
+`metrics.notes` reports its capacity and upper bound. For an ensemble,
+it reports the number of algorithms tried and the winner.
 
 ## Options used by Auto
 
@@ -78,7 +287,7 @@ if none of the candidates succeed.
 
 ## Complexity
 
-Auto's cost is the sum of its candidates. With default options it runs eight
+The grid takes logarithmic arithmetic work followed by linear output. The default fallback runs eight
 candidate strategies; with `multistart_runs = 0`, it runs six. For
 latency-sensitive callers that have already profiled their workload, selecting
 a single algorithm directly is cheaper and more predictable.

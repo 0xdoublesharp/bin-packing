@@ -1,29 +1,71 @@
-# Auto (`auto`)
+# DoubleSharp Counterpoint 1D (`auto`)
 
-`OneDAlgorithm::Auto` — the default 1D algorithm. Runs
-[FFD](first-fit-decreasing.md), [BFD](best-fit-decreasing.md), and
-[local search](local-search.md) unconditionally, then optionally escalates
-to [column generation](column-generation.md) if the instance is small
-enough and single-stock. Returns the best candidate under the 1D solution
-comparator.
+`OneDAlgorithm::Auto` checks for a [repeated order](#repeated-orders)
+before expanding copies. If that shortcut misses, it starts with
+[FFD](first-fit-decreasing.md). With
+one stock type, a complete layout meeting the [material bound](column-generation.md#pattern-model)
+settles the count. A [two-bar repair](local-search.md#two-bar-repair) can
+reach the same bound or recover cuts that exceeded available stock.
+If the count remains open, Auto tries [BFD](best-fit-decreasing.md) and
+[local search](local-search.md). The three strategies share their sorted
+input and each baseline runs once. Small single-stock jobs can also use
+[column generation](column-generation.md).
 
 ## Mechanism
 
 ```
-best := solve_ffd(problem, options)
-bfd  := solve_bfd(problem, options)
-if bfd.is_better_than(best) { best := bfd }
-
-local := solve_local_search(problem, options)
-if local.is_better_than(best) { best := local }
+if cover := certified_cover(problem, options.exact_pattern_limit):
+    return cover
+best := solve_portfolio(problem, options)
 
 if should_attempt_exact(problem, options):
-    if exact := solve_exact(problem, options):
+    if exact := solve_with_incumbent(problem, options, best):
         if exact.is_better_than(best) or exact.exact:
             best := exact
+        else:
+            best.lower_bound := exact.lower_bound
 
 return best
 ```
+
+### Repeated orders
+
+Counterpoint Reprise works on one stock type, including capped inventory,
+with 2–14 demand rows, at least 32 cuts and at least four cuts per row
+on average. Each row keeps its own identity, including equal lengths.
+The result reports `repeated_patterns` when this shortcut succeeds.
+
+1. Add kerf to each length and to the usable stock capacity. Enumerate all
+   fitting combinations of the first rows, filling the remaining space
+   with the shortest cut. Allow excess copies. Each legal bar fits under
+   one of these patterns, which can be trimmed to the cuts still needed.
+2. Use integer simplex pivots to propose a price per cut and a fractional
+   count per pattern. Take whole copies of each suggested pattern. Try to
+   pack the remaining cuts in at most one extra bar per demand row.
+3. Recompute the highest price any pattern earns. Every complete order
+   needs at least the total price of its cuts divided by this maximum,
+   rounded up. Return only when physical replay meets this count, honors
+   stock availability and consumes every requested cut exactly once.
+
+For example, 27 cuts of length 10, 23 of length 7, 25 of length 2 and
+31 of length 1 on stock of length 13 with trim 2 and kerf 1 have a
+material bound of 52 bars. Assigning prices 8, 6, 2 and 1 gives 435
+units in all. A bar can carry at most 8 units, so the 55-bar layout is
+optimal.
+
+Auto abandons the shortcut on an arithmetic limit, a missing witness,
+or an incomplete catalogue. It considers at most
+`min(exact_pattern_limit, 512)` maximal patterns, 128 pivots and 32,768
+residual pattern probes. `auto_exact_max_types` can further limit the
+number of rows. A positive `auto_exact_max_quantity` limits column
+generation only, so long batches can still use the shortcut. Set either
+`auto_exact_max_*` option to zero to skip both pattern solvers. Setting
+`exact_pattern_limit` to zero skips the shortcut and still allows
+column generation to price individual patterns.
+
+The [Lean lemmas](../../proofs/Optimality.lean) prove the bound given
+complete prefix pricing, the residual pruning rule and feasibility after
+trimming. Rust enumerates the prefixes and checks the physical layout.
 
 ### Escalation gate
 
@@ -39,24 +81,15 @@ only when every condition holds:
 - **Small total quantity** —
   `problem.total_quantity() <= options.auto_exact_max_quantity`.
 
-When any of these fails, Auto returns the best of FFD/BFD/local search.
-When the gate opens, Auto calls `solve_exact` but *does not* propagate
-its errors — if the exact backend fails for any reason (including the
-`BinPackingError::Unsupported` it would raise on a configuration it
-cannot handle), Auto silently discards the attempt and keeps the
-heuristic incumbent. This makes Auto safe as a drop-in default: it
-never makes the call site worse than local search.
+When any of these fails, Auto skips column generation. The earlier
+pattern and material bounds can still prove the minimum count.
+When the gate opens, Auto passes its best layout to column generation.
+If that layout meets the lower bound, Auto keeps the layout and records the
+proof. Otherwise Auto accepts a better packing or a proven optimum. When
+the heuristic layout wins, it still inherits the certified lower bound.
+If the backend fails, Auto retains the heuristic result.
 
-### Exact-accepted-even-when-not-strictly-better
-
-The conditional on the exact candidate is
-`exact.is_better_than(best) || exact.exact`. The second clause matters:
-if the heuristic incumbent and the exact solution agree on bin count,
-waste, and cost, they tie under `is_better_than` and the heuristic
-wins by first-seen order. But an `exact: true` solution carries a
-proof of optimality that the heuristic cannot, and the 1D comparator's
-final `!exact` tiebreaker is what makes Auto prefer the proof. See
-[1D overview — ranking](README.md#solution-ranking).
+See [1D solution ranking](README.md#solution-ranking).
 
 ## Inventory-aware procurement
 
@@ -102,6 +135,7 @@ Every option inherited from the underlying algorithms applies:
 
 | Instance shape | What Auto runs | Returns |
 | --- | --- | --- |
+| Single stock with a successful repeated-order shortcut | Pattern pricing and residual search | Certified minimum count, before the remaining branches below |
 | Large, multi-stock | FFD + BFD + local | Best of the three heuristics |
 | Small, multi-stock | FFD + BFD + local | Exact gate skipped (multi-stock rejected) |
 | Small, single-stock, uncapped, ≤ gate thresholds | FFD + BFD + local + exact | The better of (best heuristic, exact result), with a proof if `exact = true` |

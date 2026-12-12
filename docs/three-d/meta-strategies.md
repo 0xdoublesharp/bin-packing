@@ -24,22 +24,16 @@ is included in Auto tier 2 when `multistart_runs > 0`.
 
 ## `local_search`
 
-LocalSearch seeds from `first_fit_decreasing_volume`, then explores local
-neighbourhood moves over the placed items.
+LocalSearch starts from `first_fit_decreasing_volume`. With equal bin prices,
+moving a box can improve the ranking only if it closes a bin. The solver
+tries moving the sole box of a bin, then tries to relocate the entire
+contents of the least-used bin. Relocation can rotate a box. If total
+free volume is smaller than every open bin, no bin can close.
 
-Neighbourhoods:
-
-- **Move**: move a placed item to a feasible extreme point in a different
-  open bin.
-- **Rotate**: try alternate allowed rotations at the same anchor in the
-  current bin.
-- **Swap**: exchange two items across different bins if both destinations
-  remain feasible.
-- **Bin elimination**: target the least-used bin and try to relocate all of
-  its items into other bins.
-
-Acceptance is first-improving. Once a move strictly improves the current best
-solution, it is committed and the pass restarts.
+With mixed prices, sorting the layouts can change floating-point cost
+rounding. The solver retains the additional moves and swaps for that case.
+The first strict improvement starts a new pass. An unchanged restart ends
+the search because the same moves would repeat.
 
 `multistart_runs.max(1)` controls outer restarts. `improvement_rounds`
 controls the maximum number of improvement passes per restart. LocalSearch is

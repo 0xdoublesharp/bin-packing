@@ -2,10 +2,9 @@
 
 The Extreme Points family implements the Crainic, Perboli, and Tadei style
 3D placement heuristic. Each open bin maintains a set of candidate anchor
-points called extreme points. For each item, the solver evaluates every
-feasible `(open bin, extreme point, allowed rotation)` triple, places the
-item at the best-scoring anchor, then projects new extreme points from the
-placed box's far faces.
+points called extreme points. For each item, the solver chooses the first
+bin with a feasible placement, selects the best-scoring anchor within it,
+and projects new points from the placed box's far faces.
 
 All six variants share the same engine. They differ only in the scoring rule
 used to rank feasible placements.
@@ -29,14 +28,28 @@ the output stable across runs.
 
 ## Extreme-point generation
 
-The engine stores points in `(z, y, x)` order so the natural tree order is
-"deepest, then bottom, then left". After placing a box at `(x, y, z)` with
+The engine stores points in `(y, x, z)` order. For bottom-left-back and
+volume-fit residual scoring, this order makes the first feasible anchor
+optimal within the bin. After placing a box at `(x, y, z)` with
 extents `(w, h, d)`, it removes that point and inserts projected anchors on
 the positive x, y, and z faces. Projection keeps anchors on valid support
 surfaces and avoids generating obvious overlaps.
 
 `metrics.extreme_points_generated` reports the number of EP anchors generated
 by the run. Non-EP algorithms leave this metric at zero.
+
+## Six-coordinate overlap test
+
+For a box occupying the half-open intervals from `lo` to `hi`, the solver
+stores a point `(lo, C − hi)` with six coordinates, where `C` is the
+dimension cap. A candidate from `a` to `b` overlaps this box exactly when
+the point is at most `(b − 1, C − a − 1)` in every coordinate. Subtracting
+one keeps face, edge and corner contact legal on the integer grid.
+
+The solver packs each point into 16 bytes. Six guard bits let one integer
+subtraction test all six inequalities without borrowing between fields.
+Undoing a placement removes its point. [The geometric equivalence and
+guard arithmetic](../../proofs/Slicing.lean) are proved in Lean.
 
 ## Scoring variants
 

@@ -1,13 +1,155 @@
-# Auto (`auto`)
+# DoubleSharp Counterpoint 2D (`auto`)
 
-`TwoDAlgorithm::Auto` — the default 2D algorithm. Runs an ensemble of
-strong construction heuristics and returns the best candidate under the
-2D solution comparator. When `TwoDOptions.guillotine_required` is set, the
-ensemble is narrowed to guillotine-compatible algorithms only.
+The default solver looks for a layout whose quality can be proven directly.
+If the proof covers only the sheet count, it compares that layout with
+the ensemble using the [ordinary ranking](#ranking). To stop on a minimum
+sheet count alone, use [adaptive packing](adaptive.md).
+
+## Geometric shortcuts
+
+These constructions apply to a single stock type. Their output names are
+diagnostic labels, not input algorithm selectors. For a gap of `k`, pad
+every part and the effective sheet by `k` on the right and bottom. Two
+disjoint padded rectangles have the required separation on at least one
+axis. Removing the padding leaves the factory edges free.
+
+### Repeated rectangles (`regular_bands`)
+
+For one demand, a horizontal band can hold either a row of unrotated
+parts or a row of rotated parts. For padded sheet height `H`, let the
+two row heights be `p,q` and the counts per row be `u,v`. The best mix
+maximizes
+
+```text
+u x + v floor((H − p x) / q),   0 ≤ x ≤ floor(H / p).
+```
+
+The expression is linear between jumps of the floor. Its maximum on a
+plateau occurs at an endpoint. Index those endpoints by jump number and
+reduce the new slope modulo the divisor, as in the Euclidean algorithm.
+This takes logarithmic arithmetic work rather than one trial per row.
+The same calculation handles columns and finds the longest attainable
+sum of padded sides on each axis.
+
+Those two longest sums bound the capacity of any layout, including one
+that interlocks. Keep each pair's original separating order on one axis.
+Compact along these orders. Every new endpoint is a sum of padded side
+lengths and every pair remains separated. The product of the longest
+sums divided by padded part area, rounded down, is thus an upper bound
+on parts per sheet. If the bands achieve the resulting lower bound on
+sheets, their count is optimal. With only one fitting orientation the
+grid reaches its exact per-sheet capacity.
+
+When rotations leave a gap between these counts, Auto applies the
+[Barnes pallet-loading bound](https://www.sciencedirect.com/science/article/pii/S0377221700001636)
+to the compacted padded sheet. For each padded side `p`, take remainders
+`x = width % p` and `y = height % p`. At least
+`min(x*y, (p-x)*(p-y))` cells must remain empty. The solver deducts
+the larger of the two waste estimates before dividing by the padded
+part area. A 6 × 6 sheet fits eight rotatable 4 × 1 bars. Area alone
+allows nine, but the period of four forces four empty cells.
+
+A complete fill settles the offcut ranking. Otherwise, for unclipped
+parts, concentrating waste on the final sheet bounds both the largest
+offcut and the sum of squared offcut areas. Auto returns early only if
+the layout reaches those bounds. Bands are guillotine-compatible.
+
+### Dense layouts (`contour`)
+
+**Split Contour** searches for a one-sheet layout. Before placing a piece,
+it splits the open space below and beside it to estimate unavoidable waste.
+When this layout wins, the solution reports `algorithm = "contour"`.
+
+Auto tries this search for 2–24 pieces using between 7/8 and all of one
+padded sheet, without edge relief. It tracks the remaining region as a
+histogram and divides each axis by the common divisor of its allowed
+lengths.
+At the highest open point, a perfect tiling must put a corner at the
+left edge of that open run. With spare area, the solver can also discard
+a gap up to the next neighboring level, charging it against that area.
+
+Each remaining piece may contribute zero or one of its legal side lengths
+to a line through the opening. Two 128-bit masks track these sums, one per
+axis. When both normalized dimensions are below 128, zero-filled shifts
+retain every sum that could fit. On larger sheets cyclic shifts store the
+sums modulo 128. Either way, each update reads the old mask for both
+orientations, so a piece contributes at most once.
+
+For a segment of length `L`, find the smallest nonnegative `d` for which
+`L − d` has a set bit. This bounds the empty length from below. For example,
+widths 71, 73, and 74 can cover at most 74 units of a 90-unit gap. The
+exact mask detects 16 units of waste. A cyclic mask also sees the sum
+218 at bit 90, so it gives a safe but weaker bound of zero.
+
+Multiply these deficits by the widths of the vertical strips. A monotone
+stack computes the corresponding sum for connected horizontal intervals
+in one pass over the histogram. The larger sum bounds the empty area.
+Adding them could count the same hole twice. A bound above the remaining
+spare area eliminates the whole partial layout.
+
+Before making a placement, Auto can combine the directions by splitting
+the open run into disjoint columns. Suppose the run is `W × H`, its right
+neighbor has height `R` (zero at the edge), and the proposed top-left
+tile measures `w × h`. Write `dx` and `dy` for the two deficits above.
+Keep the vertical charges outside the run and add
+
+```text
+w · dy(H − h) + max((W − w) · dy(H), min(h, H − R) · dx(W − w))
+```
+
+The first term counts holes below the tile. To its right, the tile and
+the next step isolate a strip of rows. Their holes can overlap those
+found by the right columns, so only the larger charge counts. For example,
+placing a 3 × 3 square in a 5 × 5 corner with only 3-unit lengths
+available gives a lower bound of 10 from either direction alone. Splitting
+gives 6 below plus 6 to the right. The check takes constant time per
+candidate using the masks already computed for the open region.
+
+The first sweep visits at most `4n` states, including failures. Each
+unfinished piece needs at least one visit, so branches that cannot finish
+within the budget stop early. If there is spare area and the first sweep
+fails beyond the root, a perpendicular sweep gets at most `2n` more states.
+It breaks contact ties by preferring less projected waste, then larger area.
+An interior gap in one direction can become a single removable step in
+the other. Swapping axes for the sweep preserves each piece's rotation rules.
+The construction costs O(n² log n) time with O(n²) temporary storage.
+A successful one-sheet layout proves the minimum count. Failure leaves
+the ensemble available. A cut-tree check on the padded footprints
+determines guillotine compatibility. For a perfect padded tiling,
+no empty square has side greater than the kerf. With zero kerf or a
+larger minimum offcut side, all offcut scores are therefore zero. With
+positive kerf and the default offcut threshold, Auto still compares
+the contour layout with the ensemble.
+
+The corner construction builds on [Huang and Korf's work on perfect
+packing and subset sums](https://arxiv.org/abs/1402.0557). The bounded
+residue and area tests here use no coordinate-sized grid.
+[Lean proves the histogram and split bounds](../../proofs/Contour.lean)
+for normalized, disjoint placements satisfying the free-space and boundary
+conditions. The visit limit and placement order remain heuristic.
+
+## Repeated parts on several sheets (`slicing_patterns`)
+
+After either ensemble, Auto can use the same [slicing patterns](../three-d/auto.md#slicing-patterns)
+as the box solver. It gives each padded rectangle and the padded sheet
+depth one. Rotations keep that depth fixed, so every separating cut
+projects to a horizontal or vertical cut. Removing padding restores
+the physical dimensions and the required gap. For a valid padded
+slicing tree, [Lean proves stock containment and pairwise clearance](../../proofs/Optimality.lean).
+The cut planner separately reconstructs the cut sequence in the
+regression test. The pattern search itself leaves optimality open.
+
+Auto tries this on one stock type without edge relief, with 2–8 demand
+rows and 16–4,096 parts. The shared catalogue limits still apply, including
+a padded sheet area of at most 2⁴⁵ and at most 127 parts per sheet by
+padded area. A count proof skips the attempt. The new layout must fit
+the available stock, place every part and either resolve a shortage or
+use fewer sheets. Existing ties keep their offcut ranking. The label
+`slicing_patterns` identifies a winning layout in the output.
 
 ## Default ensemble (`guillotine_required = false`)
 
-Auto evaluates the following eleven constructions with this tie-breaking order and keeps whichever
+The unrestricted fallback evaluates the following eleven constructions with this tie-breaking order and keeps whichever
 is best under `is_better_than`:
 
 1. [`max_rects`](max-rects.md#max_rects--best-area-fit-baf) — Best-Area-Fit MaxRects. Seed the `best` slot.
@@ -63,11 +205,10 @@ set to the full [Guillotine family](guillotine.md):
 6. `guillotine_min_area_split` — BAF + MinArea.
 7. `guillotine_max_area_split` — BAF + MaxArea.
 
-All seven produce `TwoDSolution.guillotine = true`. The MaxRects,
-Skyline, Shelf, and MultiStart families are skipped entirely — the
-`guillotine_required` flag is a **candidate-set filter**, not a
-post-construction check. Every candidate Auto ranks under the flag is
-already guillotine-compatible by construction.
+All seven produce `TwoDSolution.guillotine = true`. Auto skips the
+MaxRects, Skyline, Shelf, MultiStart, and RotationSearch families.
+Repeated bands and slicing patterns are sliceable by construction. A contour layout qualifies
+only if the cut-tree check succeeds.
 
 See [2D overview — `guillotine_required`](README.md#guillotine_required-and-twodsolutionguillotine)
 for why the flag does not participate in the solution comparator.
@@ -107,7 +248,7 @@ route the dispatch path.
 
 ## Complexity
 
-Auto's cost is the sum of its ensemble members. The default ensemble
+After the geometric checks, the default fallback
 runs eleven constructions; the guillotine-required ensemble runs seven.
 The `parallel` feature can evaluate independent candidates concurrently on
 native multicore hosts; WASM evaluates them sequentially. Candidate reduction
@@ -115,13 +256,13 @@ preserves ensemble order for ties. Actual runtime depends on input and controls.
 
 ## When to use it
 
-- As the **default**. `TwoDOptions::default().algorithm` is Auto
-  because Auto is the safest choice across all workload shapes: it
-  runs every strong variant and returns the best result.
+- As the **default**. `TwoDOptions::default().algorithm` is Auto.
+  It returns early when every ranking criterion is settled and
+  otherwise compares the eligible layouts.
 - When you want **the best answer in the configured Auto portfolio** without
   having to profile your workload against each variant.
 - When you need **guillotine compatibility** — set
-  `guillotine_required = true` and Auto runs the full Guillotine
+  `guillotine_required = true` and Auto restricts its fallback to the Guillotine
   ensemble for you.
 
 ## When to bypass it

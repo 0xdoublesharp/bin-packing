@@ -1,15 +1,22 @@
 # Adaptive rectangular packing
 
-`two_d::adaptive::solve_2d_adaptive` runs the existing solvers sequentially and
-retains their best result. `lower_bound_2d` supplies a conservative geometric
-sheet-count bound. Once a complete packing meets that bound, the default mode
-stops before the remaining algorithms.
+`two_d::adaptive::solve_2d_adaptive` first tries the
+[geometric shortcuts](auto.md#geometric-shortcuts).
+A successful construction counts as one candidate. The reported
+`lower_bound` comes from the construction's capacity proof and can be
+stronger than the standalone `lower_bound_2d`. For example, eleven rotatable
+4×6 pieces on 10×15 stock need at least three sheets. Every vertical chain
+has even length, so the usable height for this proof is at most 14.
+
+Otherwise the solver uses `lower_bound_2d` and evaluates the ordinary
+ensemble sequentially, retaining its best result.
 
 This certifies **sheet count only**. It does not certify stock cost, waste across
 different stock sizes, or reusable offcuts. Set `stop_on_count_bound: false` to
-continue searching those secondary metrics. The ordinary `solve_2d` Auto API is
-unchanged. With all eleven candidates enabled, the unconstrained ensemble
-contains the same algorithms as ordinary Auto, though its ordering differs.
+keep the construction and its proof while spending the remaining budget on
+secondary metrics. For example, with a limit of 11, a successful construction
+leaves 10 ordinary calls. Use ordinary Auto to compare count-only
+constructions against its full ensemble.
 
 ```js
 const result = solve2dAdaptive(problem, {
@@ -29,7 +36,8 @@ seven-algorithm ensemble. Inputs accept at most 4,096 parts, 128 demand types an
 32 stocks; beam width is 1..=32, multistart runs 1..=64, and the rotation-search
 threshold is at most 16. Unspecified seeds become zero.
 
-The budget counts whole algorithm calls. It is neither a wall-clock deadline
+The budget counts complete candidate calls. A shortcut that produces no
+layout is part of preprocessing. It is neither a wall-clock deadline
 nor a bound on the work inside a candidate. Validation and bound calculation
 precede the ensemble. No count certificate is returned for a partial packing,
 including when inventory prevents fulfilling the order.

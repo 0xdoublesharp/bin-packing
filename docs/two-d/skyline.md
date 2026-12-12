@@ -64,8 +64,8 @@ the monotone-x invariant holds after the update.
 Placing an item at skyline node `i`:
 
 1. **Find the baseline y.** Walk nodes starting at `i`, accumulating
-   coverage until the item's full width is covered, taking
-   `y = max(y, node.y)` at each step. This is where the item rests.
+   coverage across the item's width plus the right-hand kerf, clipped at
+   the effective sheet boundary. Take `y = max(y, node.y)` at each step. This is where the item rests.
    If the item's lower edge (`y + height`) would exceed the sheet's
    bottom boundary (`sheet.height`), the candidate is rejected.
 2. **Compute the trapped waste.** For every node the item's footprint

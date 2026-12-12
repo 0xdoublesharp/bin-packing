@@ -39,8 +39,10 @@ complete packing in one container with smaller declared dimensions. Only axes
 present in that model are accepted. Exactly one source stock type is required;
 its original dimensions are upper limits and at most one copy may be consumed.
 XY minimizes the product of X and Y. Both orders of coordinate reduction are
-tried; binary size exploration is a heuristic policy, since a failed bounded
-packing attempt is not an infeasibility proof.
+tried. Binary size exploration is heuristic because a bounded packing attempt
+can miss feasible layouts. For one linear bar, the minimum length is the sum
+of cut lengths, trim, and the gaps between cuts. The solver tries that length
+directly in one evaluation when it fits the declared stock.
 
 Open crops retain source coordinates, fixed trim widths, original part geometry,
 load rules and axle positions. Defects are intersected with the cropped stock.

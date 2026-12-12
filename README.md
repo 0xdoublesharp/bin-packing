@@ -12,6 +12,12 @@ and explicit floating-point tolerances for irregular geometry. It is `serde`-fri
 problems and solutions travel cleanly across process boundaries and language
 bindings.
 
+**DoubleSharp Counterpoint** is the default family of solvers for
+[bars](docs/one-d/auto.md), [sheets](docs/two-d/auto.md) and
+[boxes](docs/three-d/auto.md). Select `Auto` in Rust or `"auto"` in JSON.
+The [benchmark report](docs/experiments/2026-12-11-same-host.md) compares
+packing quality and solve time on the same machine.
+
 - Core crate: [crates/bin-packing](crates/bin-packing/) — published to
   [crates.io](https://crates.io/crates/bin-packing) as `bin-packing`.
 - Node.js bindings: [bindings/node](bindings/node/) — published to npm as
@@ -58,6 +64,11 @@ limits. Independent validators check source identity and physical results.
   `length`, `kerf`, `trim`, `cost`, and optional inventory `available` caps.
 - **Kerf and trim modeling.** Each layout deducts trim from usable length and
   charges kerf between adjacent cuts, so results match physical cut lists.
+- **Repeated orders.** Auto can [prove a minimum bar count](docs/one-d/auto.md#repeated-orders)
+  by pricing patterns once, cutting whole batches and fitting the remaining cuts.
+- **Two-bar repair.** For a single stock type, Auto can [redistribute
+  cuts](docs/one-d/local-search.md#two-bar-repair) to save a bar or fit
+  outstanding cuts within a stock limit.
 - **Inventory-aware procurement.** When stock has `available` caps, the
   solver returns both the capped solution and a relaxed-inventory estimate
   so you can see per-stock `used_quantity`, `required_quantity`, and
@@ -65,14 +76,20 @@ limits. Independent validators check source identity and physical results.
 - **Multi-objective ranking.** Solutions are compared lexicographically by
   `(unplaced, stock_count, total_waste, total_cost, !exact)` so better
   heuristic candidates win automatically in `Auto` mode.
-- **Lower bounds.** The column-generation backend reports a certified LP or conservative length bound
-  and marks the solution `exact = true` when full pattern enumeration and
-  integer search establish the optimum.
+- **Lower bounds.** Column generation reports an integer lower bound. A matching
+  layout proves the minimum bar count immediately. Otherwise the solver
+  can prove it by searching the complete pattern set.
 - **Structured errors.** Public boundary validation fails fast with typed
   `BinPackingError` variants instead of panics.
 
 ### 3D box packing
 
+- **Repeated box types.** [Slicing patterns](docs/three-d/auto.md#slicing-patterns)
+  let Counterpoint Ensemble reuse a cutting plan across bins and trim the final bin to
+  the remaining demand.
+- **Proving the bin count.** Auto uses [Scale Envelope](docs/three-d/auto.md#skipping-families-of-volume-bounds)
+  to skip groups of bounds that cannot improve the proof. It can stop as
+  soon as a complete layout matches the lower bound on bins.
 - **Multi-bin support.** Mix any number of bin types with independent
   `width`, `height`, `depth`, `cost`, and optional `quantity` caps.
 - **Per-item rotation control.** Each demand has an `allowed_rotations`
@@ -93,6 +110,15 @@ limits. Independent validators check source identity and physical results.
 
 ### 2D rectangular packing
 
+- **Geometric shortcuts.** Auto can prove sheet counts directly for repeated
+  parts. For dense jobs of 2–24 rectangles, [Split Contour](docs/two-d/auto.md#dense-layouts-contour)
+  looks for a one-sheet layout by checking which gaps the remaining parts
+  can fill. For count-first work, use `solve_2d_adaptive` or
+  `solve2dAdaptive` to stop as soon as the count is proven.
+  See [the geometry and limits](docs/two-d/auto.md#geometric-shortcuts).
+- **Repeated parts.** Auto can reuse the [slicing engine](docs/two-d/auto.md#repeated-parts-on-several-sheets-slicing_patterns)
+  for batches of different rectangles on one stock type. The solver
+  keeps the new cut pattern only when it saves sheets or clears a shortage.
 - **Multi-sheet support.** Mix any number of sheet types with independent
   `width`, `height`, `cost`, and optional `quantity` caps.
 - **Per-item rotation control.** Each demand has its own `can_rotate` flag;
@@ -235,8 +261,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - **`serde` round-tripping.** Every request, option, solution, and metrics
   type derives `Serialize` / `Deserialize`.
-- **Reproducibility.** All randomized strategies accept a `seed`; runs with
-  identical seeds and inputs produce identical output.
+- **Reproducibility.** Randomized strategies accept a `seed`. The same inputs
+  and seed reproduce the result on the same backend and toolchain.
+  [Native and WebAssembly can shuffle items differently](docs/README.md)
+  because the random generator depends on the target architecture.
 - **Metrics.** Each solution carries a `metrics` block
   (`iterations`, `explored_states`, etc.) plus free-form `notes`, so callers
   can surface diagnostics without re-running.
@@ -246,6 +274,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   solvers against randomized inputs.
 
 ## Algorithms
+
+The ordinary 1D, 2D, and 3D solvers expand up to 1,048,576 copies per job.
+Larger requests return `BinPackingError::Unsupported` before allocation.
+The compressed 2D lower bound can still evaluate quantities up to `u32::MAX`.
 
 Selected via `OneDOptions.algorithm`, `TwoDOptions.algorithm`, or
 `ThreeDOptions.algorithm`. All names below are the exact `snake_case` strings
@@ -306,9 +338,9 @@ Meta-strategies:
 | ---- | ----------- |
 | `multi_start` | Randomized EP meta-strategy. Runs `multistart_runs` restarts with shuffled item orderings under `seed`. |
 | `grasp` | Greedy Randomized Adaptive Search: RCL-based randomized construction (top-30% by volume) followed by local search improvement. |
-| `local_search` | Standalone local search seeded from FFD volume. Explores move/rotate/swap neighbourhood with bin-elimination repair. |
+| `local_search` | Starts from FFD volume and tries to empty bins by relocating boxes, skipping moves that cannot improve the ranking. |
 | `branch_and_bound` | Restricted Martello-Pisinger-Vigo exact backend. Computes conservative-scale lower bounds; returns `Unsupported` for multi-bin-type, capped, or rotatable (non-`XYZ`) inputs. |
-| `auto` *(default)* | Tiered sweep: tier-1 runs ExtremePoints (3 variants), Guillotine3D, LayerBuilding, and FFD; tier-2 (when `multistart_runs > 0`) adds MultiStart and LocalSearch. Returns the best result. |
+| `auto` *(default)* | Uses a [certified grid](docs/three-d/auto.md#repeated-boxes) when possible, then falls back to the tiered ensemble of extreme points, guillotine, layer building, volume FFD, multistart, and local search. |
 
 Solution ranking for 3D is lexicographic on
 `(unplaced, bin_count, total_waste_volume, total_cost)`.
@@ -317,11 +349,11 @@ Solution ranking for 3D is lexicographic on
 
 | Name | Description |
 | ---- | ----------- |
-| `auto` *(default)* | Runs FFD, BFD, and local search, then optionally escalates to column generation when the instance is small enough (`auto_exact_max_types`, `auto_exact_max_quantity`, single uncapped stock). Returns the best candidate. |
+| `auto` *(default)* | Checks repeated patterns, then tries FFD, BFD and local search as needed. Small single-stock jobs with unlimited inventory can also use column generation. |
 | `first_fit_decreasing` | Classic FFD: sort cuts by length descending, place each into the first open bin that fits, open a new bin otherwise. O(n²) deterministic. |
 | `best_fit_decreasing` | BFD: place each sorted cut into the open bin with the tightest fit. Typically uses fewer bins than FFD on mixed sizes. |
 | `local_search` | Multistart local search seeded from FFD/BFD, with bin-elimination repair. `multistart_runs` restarts × `improvement_rounds` swap/move rounds, driven by `seed`. |
-| `column_generation` | Exact backend: generates cutting patterns via price-and-solve, refines with pattern search, and runs one capped enumeration pass after at most `column_generation_rounds` LP/pricing rounds. Reports a certified LP or conservative volume lower bound; `exact = true` requires complete pattern enumeration and integer search. |
+| `column_generation` | Uses integer lower bounds, LP-guided knapsack pricing, and capped pattern search. A matching bound or a completed search of all patterns certifies the bar count. See [search limits](docs/one-d/column-generation.md). |
 
 ### 2D (`TwoDAlgorithm`)
 
@@ -372,16 +404,14 @@ Meta-strategies:
 | ---- | ----------- |
 | `multi_start` | Randomized MaxRects meta-strategy. Runs `multistart_runs` restarts with permuted item orderings under `seed`. |
 | `rotation_search` | Exhaustive (or sampled) rotation assignment search: enumerates all 2^k rotation assignments for k rotatable demand types (or samples `multistart_runs` random assignments when k exceeds `auto_rotation_search_max_types`). Each assignment fixes rotations and packs via MaxRects best-area-fit. |
-| `auto` *(default)* | Runs MaxRects (best-area, BSSF, BLSF, contact), Skyline and Skyline-min-waste, BFDH, Guillotine BSSF and shorter-leftover-axis, Multistart, and RotationSearch, then returns the best candidate. When `guillotine_required` is set, only the guillotine variants run. |
+| `auto` *(default)* | Checks geometric shortcuts, then uses the MaxRects, Skyline, shelf, guillotine, multistart, and rotation ensemble when needed. Only guillotine-compatible candidates qualify when requested. |
 
 Solution ranking for 2D is lexicographic on
 `(unplaced, sheet_count, total_waste_area, total_cost, max_usable_drop_area↑, total_sum_sq_usable_drop_areas↑)`.
 The two consolidation keys (↑ = prefer larger) only reorder candidates that
 are already equal on every primary key; waste and cost always win. When
 `guillotine_required` is set, `auto` narrows its candidate set to the
-guillotine variants — the guillotine constraint is enforced by candidate
-selection, not by a ranking tie-break, so every candidate `auto` ranks is
-already guillotine-compatible.
+guillotine-compatible constructions before ranking them.
 
 ## Rust usage
 
@@ -485,12 +515,13 @@ fn main() -> bin_packing::Result<()> {
 - `multistart_runs`: number of restarts for local search.
 - `improvement_rounds`: improvement passes per local-search start.
 - `column_generation_rounds`: LP/pricing rounds before one pattern-enumeration pass.
-- `exact_pattern_limit`: cap on the single exhaustive enumeration pass in the
-  exact backend; hitting it discards that batch and leaves the result non-exact.
-- `auto_exact_max_types`: maximum distinct demand types for `Auto` mode to
-  attempt the exact backend.
-- `auto_exact_max_quantity`: maximum total demand quantity for `Auto` mode
-  to attempt the exact backend.
+- `exact_pattern_limit`: cap on the exhaustive pattern batch in column
+  generation. Auto also applies this cap to its repeated-order shortcut,
+  which considers at most 512 maximal patterns.
+- `auto_exact_max_types`: maximum number of demand rows for Auto to
+  try repeated patterns or column generation.
+- `auto_exact_max_quantity`: maximum total quantity for Auto to try
+  column generation. Zero also disables repeated patterns.
 - `seed`: optional RNG seed for reproducible randomized algorithms.
 
 `OneDSolution` fields of interest:
@@ -932,14 +963,14 @@ line/branch coverage command.
 ### Formal verification (Lean 4 & MIR proofs)
 
 With [Elan](https://lean-lang.org/install/manual/) installed, run the pinned Lean 4
-verification suite (22 proof files, 48 `--verify` certificate tags, no Mathlib
+verification suite (25 proof files, 51 `--verify` certificate tags, no Mathlib
 dependency):
 
 ```sh
 ./scripts/check-proofs.sh
 ```
 
-This runs 287 end-to-end Rust certificate cases, checks dev and release `rustc` MIR
+This runs 326 end-to-end Rust certificate cases, checks dev and release `rustc` MIR
 refinement proofs for six core production arithmetic helpers, audits every Lean
 source file for proof escapes and `set_option` overrides, kernel-audits all local
 Lean theorems against Lean's standard axioms (`propext`, `Quot.sound`,

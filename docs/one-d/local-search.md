@@ -12,10 +12,35 @@ redistributing their contents. Reproducible under `OneDOptions.seed`.
 
 1. Expand demands into `baseline_pieces`, sorted descending.
 2. Run FFD against `baseline_pieces`, producing a baseline solution.
-3. Run BFD against `baseline_pieces`.
+3. If a single-stock FFD layout places every cut and meets the
+   [material bound](column-generation.md#pattern-model), return it with
+   `exact = true`. Try the repair below if there is a gap. A successful
+   repair that meets the bound also ends the search. Otherwise run BFD.
 4. Keep whichever baseline is better under the 1D comparator (see
    [overview](README.md#solution-ranking)). Record whether FFD or BFD won
    in a persistent `"started from ..."` note.
+
+### Two-bar repair
+
+First fit can leave one short cut on an extra bar even when the order
+fits. With usable length 7 and kerf 1, the cuts 3, 2, 2, 1, 1, 1 fit as
+(3, 1, 1) and (2, 2, 1). First fit starts with (3, 2), then (2, 1, 1),
+leaving one cut. Shifting that cut alone cannot fix the packing.
+
+For a single stock type, combine the last bar with two earlier bars.
+When stock runs out, try all outstanding cuts in place of the last bar.
+Pad every cut and the usable capacity by one kerf. If the combined load
+is T and the padded capacity is C, one subset must weigh between T − C
+and C inclusive. Its complement then fits on the second bar.
+[Lean proves both directions](../../proofs/Optimality.lean) assuming the
+two lists together are a permutation of the original cuts.
+
+The [bounded search](../../crates/bin-packing/src/one_d/exchange.rs) fixes
+a longest cut on the first bar by symmetry, skips equivalent lengths
+and keeps a bit for each chosen cut. It considers at most 24 cuts at
+a time. A shared budget of 4,096 bar-pair and subset trials limits all
+rounds combined, regardless of the numeric stock length. A failed
+search keeps the previous layout and leaves the count open.
 
 ### Phase 2 — multistart improvement loop
 
@@ -44,22 +69,16 @@ For `run in 0..multistart_runs.max(1)`:
 
 `eliminate_bins` runs up to `improvement_rounds` rounds. Each round:
 
-1. Sort the current bins by piece count ascending — the bin with the
-   fewest pieces is the easiest target for elimination.
-2. For each candidate bin in that order:
-   1. Clone the current bin list with the candidate removed.
-   2. `try_insert_without_opening` attempts to reinsert every piece from
-      the removed bin into the reduced list, using tightest-fit
-      best-fit placement, **without opening any new bins**.
-   3. If every piece lands, commit the reduced list and break out of
-      the inner loop (one elimination per round).
-3. If a full pass finds no bin that can be eliminated, stop early. The
-   repair is monotone: `bin_count` never increases.
+1. Compute the room on each bar after reserving the next kerf. Skip any
+   donor with a cut longer than the largest available space.
+2. Try the remaining donors in ascending order of cut count, breaking
+   ties by their original position. For each trial, simulate best-fit
+   placement of the largest cuts first on a copy of the free lengths.
+   Each accepted cut reserves the receiving bar's next kerf.
+3. Only when every cut has a destination, move those cuts and remove
+   the empty bar. Preserve the order of the other bars.
 
-This is a classic cutting-stock repair move: the expensive slot is always
-"can I redistribute this bin's contents into the others", and the
-decreasing-length ordering inside `try_insert_without_opening` gives each
-piece the best shot at finding a tight slot.
+A round with no successful elimination ends the repair.
 
 ## Randomness and reproducibility
 
@@ -78,19 +97,17 @@ piece the best shot at finding a tight slot.
   plus O(`multistart_runs.max(1)` × `improvement_rounds` × n²) worst case
   for the repair pass. In practice the repair loop converges quickly because
   most eliminations become infeasible after two or three passes.
-- **Space**: O(n) — the bin list is repeatedly cloned and discarded but
-  the live size is bounded by the current solution's bin count.
+- **Space** is O(n) per restart. Trial storage holds lengths and indices.
 
 ## Ranking and solution fields
 
 - `OneDSolution.algorithm = "local_search"`
-- `exact = false`, `lower_bound = None`
-- `metrics.iterations = multistart_runs.max(1) + 2` (the `+2`
-  accounts for the FFD and BFD baselines)
-- `metrics.notes` always contains the `"started from ..."` baseline note
-  and `"combines multistart reorderings with a bin-elimination repair
-  pass"`, plus one `"accepted improved run N"` line per improvement that
-  was adopted.
+- When FFD or the two-bar repair attains the material bound, `exact = true`, `lower_bound`
+  equals the bar count and `metrics.iterations = 1`.
+- Otherwise `exact = false`, `lower_bound = None` and
+  `metrics.iterations = multistart_runs.max(1) + 2`, including both baselines.
+- `metrics.notes` identifies the baseline, the reason for any early
+  return and each restart that improved the solution.
 - Layouts sorted by utilization descending, unplaced cuts sorted by
   length descending.
 
@@ -98,8 +115,8 @@ piece the best shot at finding a tight slot.
 
 - **`multistart_runs`** — number of perturbed restarts.
 - **`improvement_rounds`** — upper bound on
-  bin-elimination passes per successful restart. The pass breaks early
-  once it can no longer eliminate any bin.
+  two-bar repair rounds and, separately, bin-elimination passes per
+  successful restart. Zero disables both repairs.
 - **`seed`** — optional `u64` for reproducible output.
 
 ## When to use it
@@ -141,6 +158,6 @@ let solution = solve_1d(
 
 Source: [`crates/bin-packing/src/one_d/heuristics.rs`](../../crates/bin-packing/src/one_d/heuristics.rs)
 (see `solve_local_search`, `perturb_piece_order`, `eliminate_bins`,
-`try_insert_without_opening`).
+`plan_reinsertion`).
 
 Effective option defaults are recorded in the [generated reference](../reference.md).

@@ -26,11 +26,10 @@ other strategies.
 
 ## `best_fit_decreasing_volume`
 
-BFD volume evaluates every open bin. For each candidate bin, it snapshots the
-bin state, attempts the EP placement, and measures the resulting used volume.
-The bin with the largest post-placement used volume wins, which is equivalent
-to the smallest leftover volume among accepted bins. Ties keep the earlier
-open bin.
+BFD volume checks feasible placements without changing the open bins.
+It selects the bin with the smallest remaining volume after placement.
+This accounts for differences in bin size. Ties keep the earlier open bin,
+and the first exact fill ends the scan.
 
 BFD usually costs more than FFD but can reduce waste on mixed workloads.
 
@@ -54,8 +53,7 @@ BFD:
 O(n * open_bins * extreme_points * orientations)
 ```
 
-BFD also clones EP state for tentative placements, so its constant factor is
-higher.
+Both policies commit only the selected placement.
 
 ## Rust entry point
 

@@ -43,10 +43,13 @@ standard foundations.
 | [Orthogonal](../proofs/Orthogonal.lean) | Even–odd crossing strips reconstruct material with axis-aligned edges, including concavities and holes. Tile clearance proves disjoint material. |
 | [Sloped](../proofs/Sloped.lean) | Exact cross-multiplication checks the ordering and separation of sloped strip edges at zero clearance, including concave polygons and holes. |
 | [IrregularExact](../proofs/IrregularExact.lean) | Exact sloped-tile and disc-to-segment clearance, distance preservation under exact rotations, error margins for approximate rotations, and conservative chord-slab bounds for minor arcs. |
-| [Optimality](../proofs/Optimality.lean) | Padded length, effective area, or volume can certify minimum count for complete single-stock-type packings. A tight price-per-usable-length bound can certify minimum 1D material cost across stock types with integral prices. |
+| [Optimality](../proofs/Optimality.lean) | Padded length, effective area, or volume can certify minimum count for complete single-stock-type packings. For repeated bars, complete prefix pricing bounds every bar and justifies the residual pruning rule. A tight price-per-usable-length bound can certify minimum 1D material cost across stock types with integral prices. |
 | [ExactLinear](../proofs/ExactLinear.lean) | Exhaustive allocation proves attainability and excludes better count-first or cost-first scores with finite inventory and unplaced cuts. |
 | [ExactGrid](../proofs/ExactGrid.lean) | Exhaustive integer-grid placement excludes complete packings with fewer sheets or bins under source, orientation, and kerf constraints. |
-| [Bounds](../proofs/Bounds.lean) | Floor and threshold scales preserve one-axis capacity. Transformed layouts give sound lower bounds for complete 2D and 3D packings under the modeled stock and rotation conditions. |
+| [Contour](../proofs/Contour.lean) | The bitset updates, leading-zero deficit, histogram sweep and mixed-direction split give safe pruning under the normalized geometry and coverage assumptions. Periodic waste inequalities assume per-residue conservation in 2D and aggregate coverage in 3D, with disjoint hole accounting. |
+| [Slicing](../proofs/Slicing.lean) | Cutting a cuboid and deleting surplus leaves preserves geometry. Integer box intersection reduces to six coordinate comparisons. Guarded subtraction preserves a packed comparison lane. |
+| [Conditional](../proofs/Conditional.lean) | Simultaneous edge charges preserve capacity along every one-dimensional chain, including quantization and integer rounding. |
+| [Bounds](../proofs/Bounds.lean) | Conservative scales preserve one-axis capacity. Transformed layouts give sound lower bounds for complete 2D and 3D packings under the modeled stock and rotation conditions. Pointwise maxima bound all scores skipped by the 3D sweep. |
 | [Optimization](../proofs/Optimization.lean) | Objective ranking and bounds, source-indexed optimized result checks, and sound bounded exact witnesses for knapsack, grid cost, open dimensions, and infeasibility. |
 | [Reuse](../proofs/Reuse.lean) | Recoverable offcuts are live terminal saw workpieces distinct from finished parts, within their source sheet and clear of parts and other offcuts. Forecast placements are valid and disjoint, with checked fulfillment counts, area, and value. |
 | [CutPlan](../proofs/CutPlan.lean) | Bar replay preserves length and operation counts. Sheet checks replay legacy saw cuts or CNC tool state and outlines within physical stock bounds, and recompute operation costs. |
@@ -142,6 +145,20 @@ as `0.1`. For cut-plan presets with non-dyadic defaults such as `0.3`, `0.2`, or
   API, or `"lower_bound_3d"` with the value of the solution's `lower_bound`
   field. Put that number in `solution`. The 3D checker covers one unlimited
   stock type with each demand restricted to the original orientation.
+- Use `"conditional_3d"` to check the maximum of raw volume and item-specific
+  charges. Use `"hybrid_3d"` to check a positive integer lower bound up to
+  the maximum of these and all 729 scale products. Both support a single
+  stock type, finite stock and permitted rotations. Check the layout separately with
+  `"3d"`. A complete layout using the certified count is optimal by count.
+  Repeated-box grid and residue bounds can be stronger.
+- Use `"joint_3d"` to replay 1–16 scale triples on one stock type. Supply
+  `solution` as an object with `lower_bound` and `triples`, for example
+  `{"lower_bound":2,"triples":[[1,1,3],[1,2,1],[2,1,1],[1,2,3],[2,1,1]]}`
+  for the [rotation example](three-d/auto.md#combining-scales-across-rotations).
+  Each index must be between 0 and 8. The checker sums the charges for
+  each legal fitting rotation before taking the minimum. Independently
+  check the full layout with `"3d"` on the same problem. Auto reports
+  the numeric bound and does not export the triples in its normal output.
 - Use `"optimized_1d"`, `"optimized_2d"`, `"optimized_3d"`,
   `"optimized_staged_2d"`, or `"optimized_loading_3d"` for source-indexed packing,
   the effective problem, and the reported objective value and bound. Put the

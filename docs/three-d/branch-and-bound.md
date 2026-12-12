@@ -1,9 +1,9 @@
 # Branch and bound
 
 `branch_and_bound` is the restricted exact backend for 3D bin packing. It is
-based on the Martello, Pisinger, and Vigo style branch-and-bound approach and
-is the only 3D algorithm that can set `ThreeDSolution.exact = true` and
-populate `lower_bound`.
+based on the Martello, Pisinger, and Vigo style branch-and-bound approach.
+[Auto's grid construction](auto.md#repeated-boxes) can also prove a minimum
+bin count for repeated boxes.
 
 ## Supported input shape
 
@@ -24,8 +24,9 @@ axis capacity `C`, scales include identity and `q = floor(C/(k+1)) + 1` for
 `k` from one through eight. Item extents and bin capacity are divided by `q`
 with integer floor rounding. Each scale preserves feasible interval-chain
 capacity, so transformed item volume divided by transformed bin volume is a
-valid count lower bound. The maximum over at most `9^3` combinations is reported
-as `solution.lower_bound`.
+valid count lower bound. The solver takes the larger of the best of these
+`9^3` combinations and the [item-specific bound](auto.md#item-specific-volume-bound)
+and reports it as `solution.lower_bound`.
 
 This includes ordinary volume and greater-than-half restrictions and can detect
 stronger multi-slot cases. It is a bounded family, not every possible bound.
@@ -42,12 +43,14 @@ scale combination. See [bounds.rs](../../crates/bin-packing/src/three_d/bounds.r
 5. Add one more branch that opens a fresh bin for the item.
 6. Prune branches whose current bin count cannot beat the incumbent.
 7. Stop early if the incumbent bin count equals the conservative-scale lower bound.
-8. Stop when `branch_and_bound_node_limit` expanded nodes has been reached.
+8. Charge one node for expanding a non-leaf state. A completed packing
+   reached on the last allowed expansion still counts. The search uses a
+   heap-backed undo log to visit sibling branches without copying bins.
 
-Only an incumbent matching the lower bound before a recorded limit cutoff
-sets `exact = true`. Exhausting the restricted placement search does not prove
-count optimality. A node cutoff returns the best incumbent with `exact = false`. If no incumbent exists yet, a greedy
-fallback produces a valid non-exact solution.
+If the node limit is reached before finding an incumbent, the solver uses
+a greedy fallback. Any complete solution matching the lower bound earns
+`exact = true`, including the fallback. Exhausting the restricted search
+alone cannot prove optimality.
 
 ## Metrics
 

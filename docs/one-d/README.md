@@ -20,12 +20,12 @@ algorithm is chosen via `OneDOptions.algorithm`.
    seeded from both FFD and BFD, then repeatedly perturbs the piece order
    and rebuilds, followed by a bin-elimination repair pass.
 4. **[Column Generation (`column_generation`)](column-generation.md)** —
-   exact cutting-stock backend using dual-LP pricing plus pattern dynamic
-   programming. Proves optimality on single-stock, unlimited-inventory
-   instances under the pattern-enumeration cap.
-5. **[Auto (`auto`)](auto.md)** — the default. Runs FFD, BFD, and local
-   search, then optionally escalates to column generation when the instance
-   is small enough. Returns the best candidate under the 1D comparator.
+   proves a minimum bar count by matching an integer lower bound or
+   searching all patterns. Requires a single stock with unlimited inventory.
+5. **[Auto (`auto`)](auto.md)** — the default. Checks repeated orders for
+   a provably optimal pattern mix. Otherwise it shares both sorted baselines
+   with local search and stops heuristic work when FFD attains the material
+   bound. Small single-stock jobs can use column generation.
 
 ## Additional entry points
 
@@ -83,8 +83,9 @@ When multiple `Stock1D` entries are declared, every algorithm uses the same
 
 1. Only stocks where `usable_length() >= piece.length` and inventory is not
    yet exhausted (`available.map(|a| used < a)`) are eligible.
-2. Among eligible stocks, pick the one minimizing the lexicographic tuple
-   `(waste, cost, length)`:
+2. Simulate placement of the remaining cuts for each choice. Prefer fewer
+   unplaced cuts, then fewer bars, less waste, and lower cost.
+3. Break ties using the immediate `(waste, cost, length)` tuple.
    - **`waste = usable_length - piece.length`** — tightest fit first.
    - **`cost`** — break ties toward cheaper stock.
    - **`length`** — break remaining ties toward the smaller raw stock
@@ -140,7 +141,10 @@ reused by every algorithm that picks among its own candidates.
 After solving, call `bin_packing::one_d::cut_plan::plan_cuts(&problem, &solution, &options)`
 to generate an ordered cut sequence for every bar in the solution. The planner is a
 pure post-processor — it reads the original stock kerf and finished layout and emits steps without
-re-running the solver.
+re-running the solver. It checks cut quantities, lengths, stock availability,
+and each layout's used and remaining lengths against the supplied problem.
+After changing a stock dimension, trim, or kerf, solve the job again before
+planning cuts.
 
 ### 1D cut sequencing
 

@@ -131,21 +131,20 @@ fresh sheet:
 The two consolidation keys only reorder candidates that are already
 equal on every primary key; waste and cost always dominate.
 
-Unlike 1D there is no `exact` flag — no 2D algorithm proves optimality.
-The `guillotine_required`
-flag does **not** participate in ranking. Instead, when it is set,
-[Auto](auto.md) narrows its candidate set to guillotine-compatible
-algorithms, so every candidate Auto ranks is already guillotine-valid
-by construction.
+[Auto](auto.md#geometric-shortcuts) can settle some jobs by construction.
+Use [adaptive packing](adaptive.md) to obtain a machine-readable
+`count_optimal` flag. Auto filters for guillotine compatibility before ranking
+when requested.
 
 ## `guillotine_required` and `TwoDSolution.guillotine`
 
 - `TwoDOptions.guillotine_required = true` restricts Auto to the
-  guillotine family. It has no effect when a specific non-guillotine
+  guillotine family and verified slicing layouts. It has no effect when a specific non-guillotine
   algorithm is explicitly selected — the library will still run that
   algorithm and return its result. Callers can inspect
   `solution.guillotine` to confirm the output is guillotine-compatible.
-- `TwoDSolution.guillotine` is set to `true` by every Guillotine variant
+- `TwoDSolution.guillotine` is set to `true` for regular bands, contour
+  layouts checked for slicing, and every Guillotine variant
   and `false` by MaxRects, Skyline, Shelf, and MultiStart variants. Shelf
   layouts are row-wise guillotine-compatible by construction, but the current
   implementation does not mark the solution flag.
@@ -156,9 +155,8 @@ the exact definition of guillotine-compatibility.
 ## Kerf
 
 Each `Sheet2D` accepts an optional `kerf: u32` field. When
-non-zero, the solver enforces a minimum gap of `kerf` units between every pair
-of placements that share an edge — that is, between any two rectangles whose
-faces would otherwise be adjacent after cutting.
+non-zero, each pair of placements needs a gap of at least `kerf` along
+one or both axes. This also applies to diagonally offset corners.
 
 **Factory-edge rule (D3):** the gap between a placement and the sheet boundary
 does not count as a kerf gap. Only internal cuts — cuts that separate two
@@ -170,7 +168,9 @@ bottom edges) by `kerf` when computing collisions and free space. The published
 `Placement2D` coordinates stay at true item dimensions; the gap is invisible in
 the coordinates but shows up in area accounting.
 
-Two new fields report the kerf area consumed:
+The solver clips cut bands to the sheet, counts crossing bands once, and
+excludes material occupied by parts. It returns an error if the combined
+waste or cost exceeds the range of the corresponding solution field.
 
 - `SheetLayout2D.kerf_area` — the area on that sheet attributed to kerf gaps
   between adjacent placements. This is a sub-component of `waste_area` (`waste_area`
@@ -205,9 +205,9 @@ Two metrics are computed per layout:
 - `SheetLayout2D.largest_usable_drop_area` — area of the single largest
   qualifying free rectangle on that sheet.
 - `SheetLayout2D.sum_sq_usable_drop_areas` — sum of squares of the areas
-  of all qualifying free rectangles on that sheet. Higher values indicate
-  that waste is concentrated into fewer, larger reusable pieces rather
-  than scattered across many small fragments.
+  of qualifying free rectangles in a disjoint horizontal strip partition.
+  The partition prevents overlapping maximal rectangles from counting
+  the same material twice.
 
 These are aggregated into the solution:
 
@@ -326,6 +326,9 @@ pub struct CutPlanSolution2D {
 For a physical table/panel-saw job with workpiece ancestry, blade bands and
 explicit provenance, use the [workpiece-aware saw planner](saw-planner.md).
 The legacy cut sequence above is a separate layout post-processor.
+It rejects overlapping parts and impossible edge overhangs. The layout
+omits the source kerf, so it can only infer a minimum gap from any overhang.
+Use the saw planner to check against a specific stock and blade width.
 
 ## Reproducibility
 

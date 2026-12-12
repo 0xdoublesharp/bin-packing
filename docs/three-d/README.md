@@ -118,17 +118,18 @@ selection policy, documented on their pages.
 - **`total_cost`**: sum of `Bin3D.cost` for consumed bins, compared with
   `f64::total_cmp`.
 
-`ThreeDSolution.exact` is reported by `branch_and_bound`, but the current
-3D comparator does not use it as a tie-breaker.
+Both `branch_and_bound` and [Auto on a single bin type](auto.md#item-specific-volume-bound)
+can certify a complete packing with `ThreeDSolution.exact`. The 3D comparator
+does not use this flag as a tie-breaker.
 
 ## Guillotine compatibility
 
 `ThreeDSolution.guillotine` is set to `true` by every `guillotine_3d*`
-variant and by `layer_building_guillotine`. Other 3D algorithms return
+variant, `regular_grid`, `mixed_slabs`, `slicing_patterns`, and `layer_building_guillotine`. Other 3D algorithms return
 `false`, even when a particular output happens to be guillotine-compatible.
 
 `ThreeDOptions.guillotine_required`: when `true`, `ThreeDAlgorithm::Auto`
-switches to a guillotine-only ensemble (all seven `guillotine_3d*` variants
+checks grids and mixed slabs, then uses a guillotine-only ensemble (all seven `guillotine_3d*` variants
 plus `layer_building_guillotine`) and returns only candidates where
 `solution.guillotine = true`. Selecting a single guillotine variant explicitly
 is also valid and avoids the multi-candidate overhead.

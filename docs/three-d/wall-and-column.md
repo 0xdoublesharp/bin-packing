@@ -52,11 +52,14 @@ the bin floor as a 2D problem over `(bin.width, bin.depth)`.
 2. Sort by floor footprint area descending.
 3. Assign an item to an existing stack only if some allowed rotation matches
    that stack's `(x_extent, z_extent)` exactly and the accumulated stack
-   height remains within the tallest bin height.
+   height fits the tallest bin that accepts that footprint.
 4. Otherwise, open a new stack using the item's flat footprint.
 5. Pack stack footprints into bins with the 2D `Auto` backend.
 6. Convert each placed stack into one or more `Placement3D` entries growing
    upward along y.
+7. When a bin type runs out, rebuild only the stacks that no longer fit any
+   available bin. The boxes can split into shorter stacks or use other allowed
+   rotations. Boxes that cannot fit the remaining stock go to `unplaced`.
 
 ### Known limitation
 
