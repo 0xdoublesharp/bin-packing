@@ -25,6 +25,8 @@ share a version. See the linked release notes for compatibility details.
 
 ### Fixed
 
+- Replace withdrawn lockfile versions of Serde and pin-project-lite with
+  Serde 1.0.230 and pin-project-lite 0.2.19.
 - Enforce irregular-part spacing and containment at contact boundaries.
 - Reject invalid rotation masks and unsafe numeric inputs. Respect inventory
   limits and blade gaps when constructing and checking layouts.
