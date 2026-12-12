@@ -8,6 +8,7 @@
 //! backend.
 
 mod auto;
+mod blocks;
 mod bounds;
 mod column;
 mod common;
@@ -28,6 +29,7 @@ pub mod optimization;
 pub(crate) mod patterns;
 mod slabs;
 mod sorted;
+mod spaces;
 mod wall;
 
 pub use model::{

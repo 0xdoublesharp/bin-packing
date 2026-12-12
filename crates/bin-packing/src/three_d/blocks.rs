@@ -1,0 +1,2215 @@
+//! Recover slicing subtrees from pairs of boxes with matching faces.
+//!
+//! Uses shape-multiset quotienting (eliminating copy-permutation symmetry),
+//! exact S3 group-action rotation closure for rotatable composite blocks,
+//! scarce-face best-first joining, and slack-tolerant multiset exact cover.
+//! Each join fills its bounding box exactly. Packing composite blocks is a
+//! monotone restriction, so a miss or poor layout says nothing about optimality.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use super::common::{build_solution, surface_area_u64, volume_u64};
+use super::extreme_points::{ExtremePointsScoring, solve_with_scoring_on_items};
+use super::model::ItemInstance3D;
+use super::{
+    Placement3D, Rotation3D, RotationMask3D, SolverMetrics3D, ThreeDOptions, ThreeDProblem,
+    ThreeDSolution,
+};
+
+const MAX_BOXES: usize = 512;
+const MAX_PAIRS: usize = 32_768;
+const MAX_ROUNDS: usize = 16;
+const MAX_NODES: usize = 6_144;
+const MAX_PROBES: usize = 65_536;
+const MAX_COVER_BINS: usize = 64;
+const MAX_FACE_PARTNERS_FIXED: usize = 128;
+const MAX_FACE_PARTNERS_ROT: usize = 64;
+
+const ALL_ROTATIONS: [Rotation3D; 6] = [
+    Rotation3D::Xyz,
+    Rotation3D::Xzy,
+    Rotation3D::Yxz,
+    Rotation3D::Yzx,
+    Rotation3D::Zxy,
+    Rotation3D::Zyx,
+];
+
+/// Axis permutation `[a, b, c]` such that `r.apply(v[0], v[1], v[2]) == (v[a], v[b], v[c])`.
+pub(crate) fn perm(r: Rotation3D) -> [usize; 3] {
+    match r {
+        Rotation3D::Xyz => [0, 1, 2],
+        Rotation3D::Xzy => [0, 2, 1],
+        Rotation3D::Yxz => [1, 0, 2],
+        Rotation3D::Yzx => [1, 2, 0],
+        Rotation3D::Zxy => [2, 0, 1],
+        Rotation3D::Zyx => [2, 1, 0],
+    }
+}
+
+fn from_perm(p: [usize; 3]) -> Rotation3D {
+    match p {
+        [0, 1, 2] => Rotation3D::Xyz,
+        [0, 2, 1] => Rotation3D::Xzy,
+        [1, 0, 2] => Rotation3D::Yxz,
+        [1, 2, 0] => Rotation3D::Yzx,
+        [2, 0, 1] => Rotation3D::Zxy,
+        _ => Rotation3D::Zyx,
+    }
+}
+
+/// Group multiplication in S3: `compose(outer, inner).apply(v) == outer.apply(inner.apply(v))`.
+pub(crate) fn compose(outer: Rotation3D, inner: Rotation3D) -> Rotation3D {
+    let po = perm(outer);
+    let pi = perm(inner);
+    from_perm([pi[po[0]], pi[po[1]], pi[po[2]]])
+}
+
+/// Group inverse in S3: `compose(inv(r), r) == Xyz`.
+pub(crate) fn inv(r: Rotation3D) -> Rotation3D {
+    match r {
+        Rotation3D::Yzx => Rotation3D::Zxy,
+        Rotation3D::Zxy => Rotation3D::Yzx,
+        other => other,
+    }
+}
+
+fn apply_size(r: Rotation3D, s: [u32; 3]) -> [u32; 3] {
+    let (w, h, d) = r.apply(s[0], s[1], s[2]);
+    [w, h, d]
+}
+
+/// Exact S3 rotation subset stored as a 6-bit u8 mask internally for O(1) group algebra.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct RotSet(u8);
+
+impl RotSet {
+    const ALL: Self = Self(0b0011_1111);
+
+    fn from_mask(m: RotationMask3D) -> Self {
+        let mut bits = 0u8;
+        for r in m.iter() {
+            bits |= 1 << r.bit();
+        }
+        Self(bits)
+    }
+
+    fn contains(self, r: Rotation3D) -> bool {
+        self.0 & (1 << r.bit()) != 0
+    }
+
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    fn iter(self) -> impl Iterator<Item = Rotation3D> {
+        ALL_ROTATIONS.into_iter().filter(move |&r| self.contains(r))
+    }
+
+    /// All outer rotations `h` such that `compose(h, base)` lies in `self`.
+    fn right_shift(self, base: Rotation3D) -> Self {
+        let mut bits = 0u8;
+        for h in ALL_ROTATIONS {
+            if self.contains(compose(h, base)) {
+                bits |= 1 << h.bit();
+            }
+        }
+        Self(bits)
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    fn count(self) -> u32 {
+        self.0.count_ones()
+    }
+}
+
+fn sorted3(mut s: [u32; 3]) -> [u32; 3] {
+    if s[0] > s[1] {
+        s.swap(0, 1);
+    }
+    if s[1] > s[2] {
+        s.swap(1, 2);
+    }
+    if s[0] > s[1] {
+        s.swap(0, 1);
+    }
+    s
+}
+
+/// Maximum third dimension `t` such that `sorted([t, u, v]) <= bs` (with `u <= v` and `bs` sorted).
+fn max_thick_s3(u: u32, v: u32, bs: [u32; 3]) -> Option<u32> {
+    if u > bs[1] || v > bs[2] {
+        None
+    } else if u <= bs[0] && v <= bs[1] {
+        Some(bs[2])
+    } else if u <= bs[0] {
+        Some(bs[1])
+    } else {
+        Some(bs[0])
+    }
+}
+
+/// Rotate `size` so axis `ax` becomes axis `0` (the join axis) and the other two
+/// dimensions are ordered `u <= v`. Returns `(thick, u, v, g)`.
+fn orient_face_s3(size: [u32; 3], ax: usize) -> (u32, u32, u32, Rotation3D) {
+    let a1 = (ax + 1) % 3;
+    let a2 = (ax + 2) % 3;
+    if size[a1] <= size[a2] {
+        (size[ax], size[a1], size[a2], from_perm([ax, a1, a2]))
+    } else {
+        (size[ax], size[a2], size[a1], from_perm([ax, a2, a1]))
+    }
+}
+
+fn face(size: [u32; 3], axis: usize) -> (usize, u32, u32) {
+    (axis, size[(axis + 1) % 3], size[(axis + 2) % 3])
+}
+
+fn fits_bin(size: [u32; 3], bin: [u32; 3]) -> bool {
+    size[0] <= bin[0] && size[1] <= bin[1] && size[2] <= bin[2]
+}
+
+fn fitting_rotation(size: [u32; 3], allowed: RotSet, bin: [u32; 3]) -> Option<Rotation3D> {
+    if allowed.contains(Rotation3D::Xyz) && fits_bin(size, bin) {
+        return Some(Rotation3D::Xyz);
+    }
+    allowed.iter().find(|&r| fits_bin(apply_size(r, size), bin))
+}
+
+/// Fast O(shapes) count of how many boxes participate in at least one valid fitting
+/// matching-face join. Used to skip face-block search on unstructured orders.
+fn face_match_count(
+    shapes: &[ShapeInfo],
+    bin: [u32; 3],
+    s3_mode: bool,
+    use_rotations: bool,
+) -> usize {
+    let bs = sorted3(bin);
+    // Map face_key -> (smallest_thick, first_shape_idx, second_smallest_thick)
+    let mut bucket: BTreeMap<(usize, u32, u32), (u32, usize, u32)> = BTreeMap::new();
+    let mut matched = vec![false; shapes.len()];
+    for (si, sh) in shapes.iter().enumerate() {
+        let copies = sh.items.len();
+        if s3_mode {
+            let mut seen_f = [(0u32, 0u32, 0u32); 3];
+            let mut nf = 0usize;
+            for ax in 0..3 {
+                let (thick, u, v, _) = orient_face_s3(sh.size, ax);
+                let Some(max_t) = max_thick_s3(u, v, bs) else { continue };
+                if thick >= max_t || seen_f[..nf].contains(&(u, v, thick)) {
+                    continue;
+                }
+                seen_f[nf] = (u, v, thick);
+                nf += 1;
+                if copies >= 2 && thick.saturating_mul(2) <= max_t {
+                    matched[si] = true;
+                }
+                let e = bucket.entry((0, u, v)).or_insert((u32::MAX, usize::MAX, u32::MAX));
+                if e.0 != u32::MAX && e.0.saturating_add(thick) <= max_t {
+                    matched[si] = true;
+                    if e.1 < shapes.len() {
+                        matched[e.1] = true;
+                    }
+                }
+                if thick < e.0 {
+                    e.2 = e.0;
+                    e.0 = thick;
+                    e.1 = si;
+                } else if thick < e.2 {
+                    e.2 = thick;
+                }
+            }
+        } else {
+            let rots: Vec<Rotation3D> =
+                if use_rotations { sh.allowed.iter().collect() } else { vec![Rotation3D::Xyz] };
+            let mut seen_f: Vec<(usize, u32, u32, u32)> = Vec::new();
+            for g in rots {
+                let s = apply_size(g, sh.size);
+                if !fits_bin(s, bin) {
+                    continue;
+                }
+                for axis in 0..3 {
+                    if s[axis] >= bin[axis] {
+                        continue;
+                    }
+                    let (_, u, v) = face(s, axis);
+                    let fkey = (axis, u, v, s[axis]);
+                    if seen_f.contains(&fkey) {
+                        continue;
+                    }
+                    seen_f.push(fkey);
+                    if copies >= 2 && s[axis].saturating_mul(2) <= bin[axis] {
+                        matched[si] = true;
+                    }
+                    let e = bucket.entry((axis, u, v)).or_insert((u32::MAX, usize::MAX, u32::MAX));
+                    if e.0 != u32::MAX && e.0.saturating_add(s[axis]) <= bin[axis] {
+                        matched[si] = true;
+                        if e.1 < shapes.len() {
+                            matched[e.1] = true;
+                        }
+                    }
+                    if s[axis] < e.0 {
+                        e.2 = e.0;
+                        e.0 = s[axis];
+                        e.1 = si;
+                    } else if s[axis] < e.2 {
+                        e.2 = s[axis];
+                    }
+                }
+            }
+        }
+    }
+    shapes.iter().enumerate().filter(|&(i, _)| matched[i]).map(|(_, s)| s.items.len()).sum()
+}
+
+/// Sparse sorted multiset of `(shape_id, count)`.
+type Counts = Vec<(u16, u16)>;
+
+/// Merge two sparse count multisets if their sum stays within `supply`.
+fn add_counts(a: &[(u16, u16)], b: &[(u16, u16)], supply: &[u16]) -> Option<Counts> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let (sa, ca) = a[i];
+        let (sb, cb) = b[j];
+        if sa == sb {
+            let sum = ca.checked_add(cb)?;
+            if sum > supply[sa as usize] {
+                return None;
+            }
+            out.push((sa, sum));
+            i += 1;
+            j += 1;
+        } else if sa < sb {
+            out.push((sa, ca));
+            i += 1;
+        } else {
+            out.push((sb, cb));
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    Some(out)
+}
+
+#[derive(Clone)]
+struct Block {
+    size: [u32; 3],
+    allowed: RotSet,
+    counts: Counts,
+    volume: u64,
+    leaves: u16,
+    source: Source,
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Shape(u16),
+    Split {
+        left: usize,
+        g_left: Rotation3D,
+        right: usize,
+        g_right: Rotation3D,
+        axis: usize,
+        left_span: u32,
+    },
+}
+
+struct ShapeInfo {
+    size: [u32; 3],
+    allowed: RotSet,
+    /// Original `(demand_index, base_rotation)` identities belonging to this shape class.
+    items: Vec<(usize, Rotation3D)>,
+}
+
+/// Build shape equivalence classes from the problem demands.
+/// Each demand row chooses a canonical fitting rotation (`Xyz` preferred) and
+/// retains its exact S3 right-shifted legal outer-rotation set.
+fn build_shapes(problem: &ThreeDProblem, bin: [u32; 3]) -> Option<(Vec<ShapeInfo>, usize)> {
+    let mut n = 0usize;
+    let mut index: BTreeMap<([u32; 3], RotSet), usize> = BTreeMap::new();
+    let mut shapes: Vec<ShapeInfo> = Vec::new();
+    for (i, d) in problem.demands.iter().enumerate() {
+        n = n.checked_add(d.quantity)?;
+        if n > MAX_BOXES {
+            return None;
+        }
+        let raw_set = RotSet::from_mask(d.allowed_rotations);
+        let raw_size = [d.width, d.height, d.depth];
+        let base_rot = fitting_rotation(raw_size, raw_set, bin)?;
+        let size = apply_size(base_rot, raw_size);
+        let allowed = raw_set.right_shift(base_rot);
+        debug_assert!(allowed.contains(Rotation3D::Xyz));
+        let key = (size, allowed);
+        let shape_id = match index.get(&key) {
+            Some(&id) => id,
+            None => {
+                let id = shapes.len();
+                index.insert(key, id);
+                shapes.push(ShapeInfo { size, allowed, items: Vec::new() });
+                id
+            }
+        };
+        shapes[shape_id].items.extend(std::iter::repeat_n((i, base_rot), d.quantity));
+    }
+    Some((shapes, n))
+}
+
+/// Exact-and-maximal 1D slab partition of a homogeneous face bucket `(axis, u, v)`.
+/// Handles both exact bin spans (`== capacity`) and widened bins (`<= capacity`).
+fn slab_pack_bucket(
+    group: &[(u32, usize, Rotation3D)],
+    blocks: &[Block],
+    supply: &[u16],
+    capacity: u32,
+    exact_only: bool,
+) -> Vec<Vec<(usize, Rotation3D)>> {
+    // Fast thickest-first greedy pass over all copies in this bucket when they cover all items.
+    let mut out = Vec::new();
+    let mut avail: Vec<(u32, usize, Rotation3D, u16)> = Vec::new();
+    let mut rem = supply.to_vec();
+    let mut sorted = group.to_vec();
+    sorted.sort_unstable_by_key(|&(w, id, _)| (Reverse(w), id));
+
+    for &(w, id, g) in &sorted {
+        // Maximum copies of block `id` available in `rem`.
+        let max_c = blocks[id].counts.iter().map(|&(s, c)| rem[s as usize] / c).min().unwrap_or(0);
+        if max_c > 0 {
+            avail.push((w, id, g, max_c));
+        }
+    }
+
+    // Greedily assemble tight slabs (thickest-first) without exceeding `supply`.
+    let mut start_idx = 0usize;
+    while start_idx < avail.len() {
+        let (aw, aid, ag, _) = avail[start_idx];
+        let can_anchor = blocks[aid].counts.iter().all(|&(s, c)| rem[s as usize] >= c);
+        if !can_anchor || aw > capacity {
+            start_idx += 1;
+            continue;
+        }
+        let mut row: Vec<(usize, Rotation3D)> = Vec::new();
+        for &(s, c) in &blocks[aid].counts {
+            rem[s as usize] -= c;
+        }
+        let mut room = capacity - aw;
+        row.push((aid, ag));
+        for &(w, id, g, _) in &avail[start_idx..] {
+            if room == 0 {
+                break;
+            }
+            while w <= room {
+                let can = blocks[id].counts.iter().all(|&(s, c)| rem[s as usize] >= c);
+                if !can {
+                    break;
+                }
+                for &(s, c) in &blocks[id].counts {
+                    rem[s as usize] -= c;
+                }
+                room -= w;
+                row.push((id, g));
+                if room == 0 {
+                    break;
+                }
+            }
+        }
+        if (!exact_only || room == 0) && row.len() >= 2 {
+            out.push(row);
+        } else {
+            for &(id, _) in &row {
+                for &(s, c) in &blocks[id].counts {
+                    rem[s as usize] += c;
+                }
+            }
+            start_idx += 1;
+        }
+    }
+    out
+}
+
+struct CoverCtx<'a> {
+    candidates: &'a [(usize, Rotation3D)],
+    by_shape: &'a [Vec<usize>],
+    target: usize,
+    max_cand_vol: u64,
+    max_cand_leaves: usize,
+}
+
+struct MultisetForest {
+    blocks: Vec<Block>,
+    supply: Vec<u16>,
+    /// Map `(canonical_size, counts) -> (block_id, RotSet)` to deduplicate shape-equivalent subtrees.
+    seen: BTreeMap<([u32; 3], Counts), (usize, RotSet)>,
+    budget: usize,
+    s3_mode: bool,
+}
+
+impl MultisetForest {
+    fn new(shapes: &[ShapeInfo], budget: usize, s3_mode: bool) -> Self {
+        let mut blocks = Vec::with_capacity(shapes.len() * 4);
+        let mut supply = Vec::with_capacity(shapes.len());
+        let mut seen = BTreeMap::new();
+        for (id, sh) in shapes.iter().enumerate() {
+            let counts = vec![(id as u16, 1u16)];
+            let vol = volume_u64(sh.size[0], sh.size[1], sh.size[2]);
+            let canon_size = if s3_mode { sorted3(sh.size) } else { sh.size };
+            seen.insert((canon_size, counts.clone()), (id, sh.allowed));
+            blocks.push(Block {
+                size: sh.size,
+                allowed: sh.allowed,
+                counts,
+                volume: vol,
+                leaves: 1,
+                source: Source::Shape(id as u16),
+            });
+            supply.push(sh.items.len() as u16);
+        }
+        Self { blocks, supply, seen, budget, s3_mode }
+    }
+
+    fn try_join_inner(
+        &mut self,
+        pair: JoinPair,
+        bin: [u32; 3],
+        allow_existing: bool,
+    ) -> Option<(usize, bool)> {
+        let JoinPair { left, g_left, right, g_right, axis } = pair;
+        if self.budget == 0 || self.blocks.len() >= MAX_NODES {
+            return None;
+        }
+        self.budget -= 1;
+        let sl = apply_size(g_left, self.blocks[left].size);
+        let sr = apply_size(g_right, self.blocks[right].size);
+        if sl[(axis + 1) % 3] != sr[(axis + 1) % 3] || sl[(axis + 2) % 3] != sr[(axis + 2) % 3] {
+            return None;
+        }
+        let mut size = sl;
+        size[axis] = size[axis].checked_add(sr[axis])?;
+        let allowed = if self.s3_mode {
+            RotSet::ALL
+        } else {
+            self.blocks[left]
+                .allowed
+                .right_shift(g_left)
+                .intersect(self.blocks[right].allowed.right_shift(g_right))
+        };
+        if allowed.is_empty() || fitting_rotation(size, allowed, bin).is_none() {
+            return None;
+        }
+        let counts =
+            add_counts(&self.blocks[left].counts, &self.blocks[right].counts, &self.supply)?;
+        let canon_size = if self.s3_mode { sorted3(size) } else { size };
+        let key = (canon_size, counts.clone());
+        if let Some(&(old_id, old_rot)) = self.seen.get(&key)
+            && (old_rot.0 & allowed.0) == allowed.0
+        {
+            return allow_existing.then_some((old_id, false));
+        }
+        let id = self.blocks.len();
+        let vol = volume_u64(size[0], size[1], size[2]);
+        let leaves = self.blocks[left].leaves.saturating_add(self.blocks[right].leaves);
+        self.seen.insert(key, (id, allowed));
+        self.blocks.push(Block {
+            size,
+            allowed,
+            counts,
+            volume: vol,
+            leaves,
+            source: Source::Split { left, g_left, right, g_right, axis, left_span: sl[axis] },
+        });
+        Some((id, true))
+    }
+
+    fn try_join(
+        &mut self,
+        left: usize,
+        g_left: Rotation3D,
+        right: usize,
+        g_right: Rotation3D,
+        axis: usize,
+        bin: [u32; 3],
+    ) -> Option<usize> {
+        self.try_join_inner(JoinPair { left, g_left, right, g_right, axis }, bin, false)
+            .map(|(id, _)| id)
+    }
+
+    /// Level-order (BFS) block merging with shape-multiset quotienting, S3 orbit
+    /// canonicalization (when all boxes allow all 6 rotations), and slab completion.
+    fn explore(&mut self, bin: [u32; 3], use_rotations: bool) -> Vec<(usize, Rotation3D)> {
+        let bs = sorted3(bin);
+        let mut faces: BTreeMap<FaceKey, Vec<SlabEntry>> = BTreeMap::new();
+        let mut queue: VecDeque<usize> = (0..self.blocks.len()).collect();
+        let mut extended = vec![false; MAX_NODES];
+        let mut exact_roots: Vec<(usize, Rotation3D)> = Vec::new();
+        let mut exact_seen: BTreeSet<usize> = BTreeSet::new();
+
+        while let Some(id) = queue.pop_front() {
+            if self.budget == 0 || self.blocks.len() >= MAX_NODES {
+                break;
+            }
+            let b_size = self.blocks[id].size;
+            let b_allowed = self.blocks[id].allowed;
+            if self.s3_mode {
+                if sorted3(b_size) == bs
+                    && let Some(rot) = fitting_rotation(b_size, b_allowed, bin)
+                {
+                    if exact_seen.insert(id) {
+                        exact_roots.push((id, rot));
+                    }
+                    continue;
+                }
+            } else if let Some(rot) = b_allowed.iter().find(|&r| apply_size(r, b_size) == bin) {
+                if exact_seen.insert(id) {
+                    exact_roots.push((id, rot));
+                }
+                continue;
+            }
+
+            let mut my_faces: Vec<(usize, u32, u32, u32, u32, Rotation3D)> = Vec::new();
+            if self.s3_mode {
+                for ax in 0..3 {
+                    let (thick, u, v, g) = orient_face_s3(b_size, ax);
+                    let Some(max_t) = max_thick_s3(u, v, bs) else { continue };
+                    if thick >= max_t {
+                        continue;
+                    }
+                    if !my_faces
+                        .iter()
+                        .any(|&(_, fu, fv, ft, _, _)| fu == u && fv == v && ft == thick)
+                    {
+                        my_faces.push((0, u, v, thick, max_t, g));
+                    }
+                }
+            } else {
+                let rots: Vec<Rotation3D> =
+                    if use_rotations { b_allowed.iter().collect() } else { vec![Rotation3D::Xyz] };
+                for g in rots {
+                    let s = apply_size(g, b_size);
+                    if !fits_bin(s, bin) {
+                        continue;
+                    }
+                    for axis in 0..3 {
+                        if s[axis] >= bin[axis] {
+                            continue;
+                        }
+                        let (_, u, v) = face(s, axis);
+                        if !my_faces.iter().any(|&(a, fu, fv, thick, _, _)| {
+                            a == axis && fu == u && fv == v && thick == s[axis]
+                        }) {
+                            my_faces.push((axis, u, v, s[axis], bin[axis], g));
+                        }
+                    }
+                }
+            }
+
+            for (axis, u, v, thick, max_t, g) in my_faces {
+                if self.budget == 0 || self.blocks.len() >= MAX_NODES {
+                    break;
+                }
+                let key = (axis, u, v);
+                // Defer full-bin-face slabs directly to the 1D slab packer / subset-sum
+                // so crowded slab faces never saturate MAX_NODES during pairwise BFS.
+                let is_full_bin_face = if self.s3_mode {
+                    (u, v) == (bs[0], bs[1]) || (u, v) == (bs[0], bs[2]) || (u, v) == (bs[1], bs[2])
+                } else {
+                    key == face(bin, axis)
+                };
+                if is_full_bin_face {
+                    let bucket = faces.entry(key).or_default();
+                    if bucket.len() < 256 {
+                        bucket.push((thick, id, g));
+                    }
+                    continue;
+                }
+                let limit = max_t - thick;
+                let max_partners =
+                    if use_rotations { MAX_FACE_PARTNERS_ROT } else { MAX_FACE_PARTNERS_FIXED };
+                // Pair against existing blocks in this face bucket (including self if supply >= 2!).
+                let partners: Vec<(u32, usize, Rotation3D)> = faces
+                    .get(&key)
+                    .map(|bucket| {
+                        let mut cands: Vec<_> =
+                            bucket.iter().copied().filter(|&(ow, _, _)| ow <= limit).collect();
+                        if cands.len() > max_partners {
+                            cands.sort_unstable_by_key(|&(ow, oid, _)| {
+                                (ow != limit, Reverse(ow), oid)
+                            });
+                            cands.truncate(max_partners);
+                        }
+                        cands
+                    })
+                    .unwrap_or_default();
+
+                let bucket = faces.entry(key).or_default();
+                let mut try_self = false;
+                if bucket.len() < 256 {
+                    if thick.saturating_mul(2) <= max_t {
+                        try_self = true;
+                    }
+                    bucket.push((thick, id, g));
+                }
+
+                for (_, other, g_other) in partners {
+                    if let Some(next) = self.try_join(id, g, other, g_other, axis, bin) {
+                        extended[id] = true;
+                        extended[other] = true;
+                        queue.push_back(next);
+                    }
+                }
+                if try_self && let Some(next) = self.try_join(id, g, id, g, axis, bin) {
+                    extended[id] = true;
+                    queue.push_back(next);
+                }
+            }
+        }
+
+        // Slab-pack any multi-block face buckets. Always process full-bin faces first
+        // so smaller-area full bin faces (e.g. H*D when W >> H, D) are never evicted by
+        // larger partial faces on another axis.
+        let is_full_face = |(axis, u, v): (usize, u32, u32)| -> bool {
+            if self.s3_mode {
+                (u, v) == (bs[0], bs[1]) || (u, v) == (bs[0], bs[2]) || (u, v) == (bs[1], bs[2])
+            } else {
+                (axis, u, v) == face(bin, axis)
+            }
+        };
+        let mut slab_buckets: Vec<SlabBucket> = faces
+            .into_iter()
+            .filter(|(_, bucket)| bucket.len() >= 2)
+            .map(|(k, bucket)| (!is_full_face(k), surface_area_u64(k.1, k.2), k, bucket))
+            .collect();
+        slab_buckets.sort_unstable_by_key(|&(not_full, area, k, _)| (not_full, Reverse(area), k));
+
+        for (_, _, (axis, u, v), bucket) in slab_buckets.into_iter().take(32) {
+            if self.budget == 0 || self.blocks.len() >= MAX_NODES {
+                break;
+            }
+            let cap = if self.s3_mode {
+                let Some(c) = max_thick_s3(u, v, bs) else { continue };
+                c
+            } else {
+                bin[axis]
+            };
+            // Run bounded 1D subset-sum FIRST on slab buckets (up to 256 slabs!) before
+            // non-exact greedy packing so `self.seen` never hides intermediate slabs that
+            // complete 3-slab or 4-slab exact bins.
+            let (_, bu, bv) = face(bin, axis);
+            let mut b_sorted = bucket.clone();
+            b_sorted.sort_unstable_by_key(|&(w, id, _)| (w, id));
+            if b_sorted.len() <= 256 {
+                let mut stack: Vec<(usize, usize, Rotation3D)> =
+                    b_sorted.iter().enumerate().map(|(j, &(_, id, g))| (j, id, g)).collect();
+                let mut slab_probes = self.budget.min(6_144);
+                let mut visited_partials: BTreeSet<(usize, usize)> = BTreeSet::new();
+                while let Some((start, id, g_id)) = stack.pop() {
+                    if slab_probes == 0 || self.blocks.len() >= MAX_NODES {
+                        break;
+                    }
+                    let cur_s = apply_size(g_id, self.blocks[id].size);
+                    let room = cap.saturating_sub(cur_s[axis]);
+                    if room == 0 {
+                        let is_exact =
+                            if self.s3_mode { sorted3(cur_s) == bs } else { cur_s == bin };
+                        if is_exact
+                            && let Some(rot) =
+                                fitting_rotation(self.blocks[id].size, self.blocks[id].allowed, bin)
+                            && exact_seen.insert(id)
+                        {
+                            exact_roots.push((id, rot));
+                        }
+                        continue;
+                    }
+                    let rest = &b_sorted[start..];
+                    let short = rest.partition_point(|&(w, _, _)| w <= room / 2);
+                    for (j, &(_, other, g_other)) in rest[..short].iter().enumerate() {
+                        if slab_probes == 0 {
+                            break;
+                        }
+                        if other == id
+                            && self.blocks[id]
+                                .counts
+                                .iter()
+                                .any(|&(s, c)| c.saturating_mul(2) > self.supply[s as usize])
+                        {
+                            continue;
+                        }
+                        slab_probes -= 1;
+                        if let Some((next, _)) = self.try_join_inner(
+                            JoinPair {
+                                left: id,
+                                g_left: g_id,
+                                right: other,
+                                g_right: g_other,
+                                axis,
+                            },
+                            bin,
+                            true,
+                        ) {
+                            extended[id] = true;
+                            extended[other] = true;
+                            let next_start = start + j;
+                            if visited_partials.insert((next_start, next)) {
+                                stack.push((next_start, next, Rotation3D::Xyz));
+                            }
+                        }
+                    }
+                    let matching = rest.partition_point(|&(w, _, _)| w < room);
+                    for &(w, other, g_other) in &rest[matching..] {
+                        if w != room || slab_probes == 0 {
+                            break;
+                        }
+                        if other == id
+                            && self.blocks[id]
+                                .counts
+                                .iter()
+                                .any(|&(s, c)| c.saturating_mul(2) > self.supply[s as usize])
+                        {
+                            continue;
+                        }
+                        slab_probes -= 1;
+                        if let Some((next, _)) = self.try_join_inner(
+                            JoinPair {
+                                left: id,
+                                g_left: g_id,
+                                right: other,
+                                g_right: g_other,
+                                axis,
+                            },
+                            bin,
+                            true,
+                        ) {
+                            extended[id] = true;
+                            extended[other] = true;
+                            let nsz = self.blocks[next].size;
+                            let is_exact = if self.s3_mode {
+                                sorted3(nsz) == bs
+                            } else {
+                                nsz == bin
+                                    || (cur_s[(axis + 1) % 3], cur_s[(axis + 2) % 3]) == (bu, bv)
+                            };
+                            if is_exact
+                                && let Some(rot) =
+                                    fitting_rotation(nsz, self.blocks[next].allowed, bin)
+                                && exact_seen.insert(next)
+                            {
+                                exact_roots.push((next, rot));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Greedy thickest-first slab assembly (exact then maximal for widened bins).
+            for exact_only in [true, false] {
+                let rows = slab_pack_bucket(&bucket, &self.blocks, &self.supply, cap, exact_only);
+                for row in rows {
+                    if row.len() < 2 {
+                        continue;
+                    }
+                    let mut root = row[0].0;
+                    let mut g_root = row[0].1;
+                    let mut ok = true;
+                    for &(other, g_other) in &row[1..] {
+                        if let Some((next, _)) = self.try_join_inner(
+                            JoinPair {
+                                left: root,
+                                g_left: g_root,
+                                right: other,
+                                g_right: g_other,
+                                axis,
+                            },
+                            bin,
+                            true,
+                        ) {
+                            extended[root] = true;
+                            extended[other] = true;
+                            root = next;
+                            g_root = Rotation3D::Xyz;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && exact_only {
+                        let sz = self.blocks[root].size;
+                        let is_exact = if self.s3_mode { sorted3(sz) == bs } else { sz == bin };
+                        if is_exact
+                            && let Some(rot) = fitting_rotation(sz, self.blocks[root].allowed, bin)
+                            && exact_seen.insert(root)
+                        {
+                            exact_roots.push((root, rot));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Collect all candidate bin roots: exact-bin fills first, then maximal/high-fill sub-bin
+        // blocks (essential for widened bins & slack problems!).
+        let mut candidates = exact_roots;
+        for (id, b) in self.blocks.iter().enumerate() {
+            if exact_seen.contains(&id) {
+                continue;
+            }
+            if let Some(rot) = fitting_rotation(b.size, b.allowed, bin) {
+                let s = apply_size(rot, b.size);
+                if s == bin {
+                    exact_seen.insert(id);
+                    candidates.push((id, rot));
+                }
+            }
+        }
+        // If exact fills alone might not cover (e.g., widened bin or slack), include maximal blocks.
+        let mut maximal: Vec<(usize, Rotation3D)> = Vec::new();
+        for (id, b) in self.blocks.iter().enumerate() {
+            if exact_seen.contains(&id) {
+                continue;
+            }
+            if !extended[id]
+                && let Some(rot) = fitting_rotation(b.size, b.allowed, bin)
+            {
+                maximal.push((id, rot));
+            }
+        }
+        // Sort maximal candidates descending by volume (fullest sub-bins first!).
+        maximal.sort_unstable_by_key(|&(id, _)| (Reverse(self.blocks[id].volume), id));
+        candidates.extend(maximal);
+        candidates
+    }
+
+    /// Multiset exact cover: find `<= ctx.target` candidate blocks whose shape counts
+    /// sum to `supply` exactly. Branches on the scarcest uncovered shape class.
+    fn cover(
+        &mut self,
+        ctx: &CoverCtx<'_>,
+        rem: &mut [u16],
+        rem_vol: u64,
+        rem_leaves: usize,
+        chosen: &mut Vec<(usize, Rotation3D)>,
+    ) -> bool {
+        if rem_vol == 0 {
+            return true;
+        }
+        let bins_left = ctx.target.saturating_sub(chosen.len());
+        if bins_left == 0
+            || rem_vol > ctx.max_cand_vol.saturating_mul(bins_left as u64)
+            || rem_leaves > ctx.max_cand_leaves.saturating_mul(bins_left)
+        {
+            return false;
+        }
+
+        // Choose the uncovered shape with the fewest currently-feasible candidates (MRV).
+        let mut best_shape: Option<(usize, usize)> = None;
+        for (s, &need) in rem.iter().enumerate() {
+            if need == 0 {
+                continue;
+            }
+            if self.budget == 0 {
+                return false;
+            }
+            let scan_cost = ctx.by_shape[s].len().max(1);
+            self.budget = self.budget.saturating_sub(scan_cost);
+            let mut feasible = 0usize;
+            for &ci in &ctx.by_shape[s] {
+                let blk = &self.blocks[ctx.candidates[ci].0];
+                if blk.counts.iter().all(|&(sh, cnt)| rem[sh as usize] >= cnt) {
+                    feasible += 1;
+                }
+            }
+            if feasible == 0 {
+                return false;
+            }
+            if best_shape.is_none_or(|(best_f, _)| feasible < best_f) {
+                best_shape = Some((feasible, s));
+                if feasible == 1 {
+                    break;
+                }
+            }
+        }
+        let Some((_, pivot)) = best_shape else {
+            return true;
+        };
+
+        for &ci in &ctx.by_shape[pivot] {
+            if self.budget == 0 {
+                return false;
+            }
+            self.budget -= 1;
+            let (bid, rot) = ctx.candidates[ci];
+            let blk = &self.blocks[bid];
+            if !blk.counts.iter().all(|&(sh, cnt)| rem[sh as usize] >= cnt) {
+                continue;
+            }
+            let bvol = blk.volume;
+            let bleaves = blk.leaves as usize;
+            let counts = blk.counts.clone();
+            for &(sh, cnt) in &counts {
+                rem[sh as usize] -= cnt;
+            }
+            chosen.push((bid, rot));
+            if self.cover(ctx, rem, rem_vol - bvol, rem_leaves - bleaves, chosen) {
+                return true;
+            }
+            chosen.pop();
+            for &(sh, cnt) in &counts {
+                rem[sh as usize] += cnt;
+            }
+        }
+        false
+    }
+}
+
+/// Replay a block tree under outer S3 rotation `outer_rot` at `origin`, popping
+/// exact demand identities from `queues`.
+fn expand_multiset(
+    problem: &ThreeDProblem,
+    blocks: &[Block],
+    queues: &mut [Vec<(usize, Rotation3D)>],
+    root: usize,
+    origin: [u32; 3],
+    outer_rot: Rotation3D,
+    output: &mut Vec<Placement3D>,
+) -> Option<()> {
+    let mut stack = vec![(root, origin, outer_rot)];
+    while let Some((id, origin, h)) = stack.pop() {
+        let block = &blocks[id];
+        match block.source {
+            Source::Shape(shape_id) => {
+                let (demand_idx, base_rot) = queues[shape_id as usize].pop()?;
+                let d = &problem.demands[demand_idx];
+                let rotation = compose(h, base_rot);
+                if !d.allowed_rotations.contains(rotation) {
+                    return None;
+                }
+                let (width, height, depth) = rotation.apply(d.width, d.height, d.depth);
+                output.push(Placement3D {
+                    name: d.name.clone(),
+                    x: origin[0],
+                    y: origin[1],
+                    z: origin[2],
+                    width,
+                    height,
+                    depth,
+                    rotation,
+                });
+            }
+            Source::Split { left, g_left, right, g_right, axis, left_span } => {
+                let bin_axis = perm(inv(h))[axis];
+                let mut right_origin = origin;
+                right_origin[bin_axis] = right_origin[bin_axis].checked_add(left_span)?;
+                stack.push((right, right_origin, compose(h, g_right)));
+                stack.push((left, origin, compose(h, g_left)));
+            }
+        }
+    }
+    Some(())
+}
+
+/// Expand a meta-forest root into `(leaf_root_id, origin, composed_rotation)` triples.
+fn expand_meta_leaves(
+    blocks: &[Block],
+    queues: &mut [Vec<(usize, Rotation3D)>],
+    root: usize,
+    origin: [u32; 3],
+    outer_rot: Rotation3D,
+    out: &mut Vec<(usize, [u32; 3], Rotation3D)>,
+) -> Option<()> {
+    let mut stack = vec![(root, origin, outer_rot)];
+    while let Some((id, origin, h)) = stack.pop() {
+        let block = &blocks[id];
+        match block.source {
+            Source::Shape(shape_id) => {
+                let (leaf_root_id, base_rot) = queues[shape_id as usize].pop()?;
+                out.push((leaf_root_id, origin, compose(h, base_rot)));
+            }
+            Source::Split { left, g_left, right, g_right, axis, left_span } => {
+                let bin_axis = perm(inv(h))[axis];
+                let mut right_origin = origin;
+                right_origin[bin_axis] = right_origin[bin_axis].checked_add(left_span)?;
+                stack.push((right, right_origin, compose(h, g_right)));
+                stack.push((left, origin, compose(h, g_left)));
+            }
+        }
+    }
+    Some(())
+}
+
+/// Core multiset cover search over `shapes`, returning `(forest_blocks, chosen_roots, explored)`.
+fn search_multiset_cover(
+    shapes: &[ShapeInfo],
+    bin: [u32; 3],
+    min_bins: usize,
+    max_bins: usize,
+    use_rotations: bool,
+    s3_mode: bool,
+    probe_budget: usize,
+) -> Option<MultisetCover> {
+    if min_bins > max_bins || max_bins == 0 || min_bins > MAX_COVER_BINS || probe_budget == 0 {
+        return None;
+    }
+    let total_leaves: usize = shapes.iter().map(|s| s.items.len()).sum();
+    let total_vol: u64 = shapes
+        .iter()
+        .map(|s| volume_u64(s.size[0], s.size[1], s.size[2]).saturating_mul(s.items.len() as u64))
+        .sum();
+    let bin_vol = volume_u64(bin[0], bin[1], bin[2]);
+    let mut forest = MultisetForest::new(shapes, probe_budget, s3_mode);
+    let mut candidates = forest.explore(bin, use_rotations);
+    if candidates.is_empty() {
+        return None;
+    }
+    // If no merges happened and individual boxes exceed max_bins, no cover exists.
+    if forest.blocks.len() == shapes.len() && total_leaves > max_bins {
+        return None;
+    }
+
+    // Check if exact-bin roots alone cover every shape class; if so, try them first.
+    let exact_end = candidates
+        .iter()
+        .position(|&(id, rot)| apply_size(rot, forest.blocks[id].size) != bin)
+        .unwrap_or(candidates.len());
+    // Also add non-maximal blocks with high fill (>= 75% of average bin load) to handle
+    // cases where one spurious join extended a genuine bin block.
+    let avg_load = total_vol / min_bins.max(1) as u64;
+    let high_thresh = avg_load.saturating_mul(3) / 4;
+    let existing: BTreeSet<usize> = candidates.iter().map(|&(id, _)| id).collect();
+    let mut extra_high: Vec<(usize, Rotation3D)> = Vec::new();
+    for (id, b) in forest.blocks.iter().enumerate() {
+        if !existing.contains(&id)
+            && b.volume >= high_thresh
+            && let Some(rot) = fitting_rotation(b.size, b.allowed, bin)
+        {
+            extra_high.push((id, rot));
+        }
+    }
+    extra_high.sort_unstable_by_key(|&(id, _)| (Reverse(forest.blocks[id].volume), id));
+    candidates.extend(extra_high);
+    candidates.truncate(2048);
+    let exact_end = exact_end.min(candidates.len());
+
+    let max_cand_vol =
+        candidates.iter().map(|&(id, _)| forest.blocks[id].volume).max().unwrap_or(0);
+    let max_cand_leaves =
+        candidates.iter().map(|&(id, _)| forest.blocks[id].leaves as usize).max().unwrap_or(0);
+
+    let build_index = |cands: &[(usize, Rotation3D)], blocks: &[Block], num_shapes: usize| {
+        let mut by_shape = vec![Vec::new(); num_shapes];
+        for (ci, &(bid, _)) in cands.iter().enumerate() {
+            for &(sh, _) in &blocks[bid].counts {
+                by_shape[sh as usize].push(ci);
+            }
+        }
+        for list in &mut by_shape {
+            list.sort_unstable_by_key(|&ci| (Reverse(blocks[cands[ci].0].volume), ci));
+        }
+        by_shape
+    };
+
+    let target_cap = max_bins.min(MAX_COVER_BINS);
+    let mut chosen: Option<Vec<(usize, Rotation3D)>> = None;
+
+    // Pass 1: exact-bin roots only (when total volume is an exact multiple of bin volume).
+    if total_vol == bin_vol.saturating_mul(min_bins as u64) && exact_end > 0 {
+        let exact_cands = &candidates[..exact_end];
+        let exact_max_leaves =
+            exact_cands.iter().map(|&(id, _)| forest.blocks[id].leaves as usize).max().unwrap_or(0);
+        if exact_max_leaves.saturating_mul(min_bins) >= total_leaves {
+            let by_shape = build_index(exact_cands, &forest.blocks, shapes.len());
+            let mut rem = forest.supply.clone();
+            let mut roots = Vec::with_capacity(min_bins);
+            let ctx = CoverCtx {
+                candidates: exact_cands,
+                by_shape: &by_shape,
+                target: min_bins,
+                max_cand_vol: bin_vol,
+                max_cand_leaves: exact_max_leaves,
+            };
+            if forest.cover(&ctx, &mut rem, total_vol, total_leaves, &mut roots) {
+                chosen = Some(roots);
+            }
+        }
+    }
+
+    // Pass 2: generalized cover with exact + maximal + high-fill blocks (widened bins & slack).
+    if chosen.is_none() && forest.budget > 0 {
+        let hi = target_cap.min(min_bins + 3);
+        if max_cand_leaves.saturating_mul(hi) >= total_leaves
+            && max_cand_vol.saturating_mul(hi as u64) >= total_vol
+        {
+            let by_shape = build_index(&candidates, &forest.blocks, shapes.len());
+            if by_shape.iter().all(|list| !list.is_empty()) {
+                for target in min_bins..=hi {
+                    if forest.budget == 0 {
+                        break;
+                    }
+                    if max_cand_leaves.saturating_mul(target) < total_leaves
+                        || max_cand_vol.saturating_mul(target as u64) < total_vol
+                    {
+                        continue;
+                    }
+                    let mut rem = forest.supply.clone();
+                    let mut roots = Vec::with_capacity(target);
+                    let step_cap = forest.budget.min(MAX_PROBES / 3);
+                    let saved = forest.budget - step_cap;
+                    forest.budget = step_cap;
+                    let ctx = CoverCtx {
+                        candidates: &candidates,
+                        by_shape: &by_shape,
+                        target,
+                        max_cand_vol,
+                        max_cand_leaves,
+                    };
+                    let ok = forest.cover(&ctx, &mut rem, total_vol, total_leaves, &mut roots);
+                    forest.budget += saved;
+                    if ok {
+                        chosen = Some(roots);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let roots = chosen?;
+    let explored = probe_budget.saturating_sub(forest.budget);
+    Some((forest.blocks, roots, explored))
+}
+
+/// Run multiset block recovery directly over the raw shape classes.
+fn recover_multiset(
+    problem: &ThreeDProblem,
+    shapes: &[ShapeInfo],
+    mode: RecoveryMode,
+    probe_budget: usize,
+) -> Option<ThreeDSolution> {
+    let RecoveryMode { bin, min_bins, max_bins, use_rotations, s3_mode } = mode;
+    let (blocks, roots, explored) = search_multiset_cover(
+        shapes,
+        bin,
+        min_bins,
+        max_bins,
+        use_rotations,
+        s3_mode,
+        probe_budget,
+    )?;
+    let mut queues: Vec<Vec<(usize, Rotation3D)>> =
+        shapes.iter().map(|s| s.items.clone()).collect();
+    let mut layouts = Vec::with_capacity(roots.len());
+    for (root, rot) in roots {
+        let mut output = Vec::new();
+        expand_multiset(problem, &blocks, &mut queues, root, [0; 3], rot, &mut output)?;
+        layouts.push((0, output));
+    }
+    if queues.iter().any(|q| !q.is_empty()) {
+        return None;
+    }
+    let metrics = SolverMetrics3D {
+        iterations: 1,
+        explored_states: explored,
+        notes: vec![if use_rotations {
+            "exact cover of S3-rotatable slicing blocks".into()
+        } else {
+            "exact cover of slicing blocks".into()
+        }],
+        ..Default::default()
+    };
+    build_solution("face_blocks", &problem.bins, layouts, Vec::new(), metrics, true).ok()
+}
+
+struct RecoveryMode {
+    bin: [u32; 3],
+    min_bins: usize,
+    max_bins: usize,
+    use_rotations: bool,
+    s3_mode: bool,
+}
+
+/// Hierarchical two-level block recovery: peel already-exact bins from compressed `roots`,
+/// then run `search_multiset_cover` on the much smaller residual composite blocks.
+fn recover_on_compressed(
+    problem: &ThreeDProblem,
+    shapes: &[ShapeInfo],
+    leaf_blocks: &[Block],
+    roots: &[usize],
+    mode: RecoveryMode,
+) -> Option<ThreeDSolution> {
+    let RecoveryMode { bin, min_bins, max_bins, use_rotations, s3_mode } = mode;
+    let bs = sorted3(bin);
+    let mut done_bins: Vec<(usize, Rotation3D)> = Vec::new();
+    let mut rem_roots: Vec<usize> = Vec::new();
+    for &r in roots {
+        let b = &leaf_blocks[r];
+        let is_exact = if s3_mode { sorted3(b.size) == bs } else { b.size == bin };
+        if is_exact && let Some(rot) = fitting_rotation(b.size, b.allowed, bin) {
+            done_bins.push((r, rot));
+        } else {
+            rem_roots.push(r);
+        }
+    }
+    if rem_roots.is_empty() {
+        return direct_roots_solution(
+            problem,
+            shapes,
+            DirectRoots {
+                blocks: leaf_blocks,
+                roots,
+                bin,
+                max_bins,
+                explored: roots.len(),
+                note: "exact peeled slicing blocks",
+            },
+        );
+    }
+    if done_bins.len() >= max_bins {
+        return None;
+    }
+    let rem_min = min_bins.saturating_sub(done_bins.len()).max(1);
+    let rem_max = max_bins - done_bins.len();
+    // Build synthetic ShapeInfo over the remaining composite roots.
+    let mut index: BTreeMap<([u32; 3], RotSet), usize> = BTreeMap::new();
+    let mut meta_shapes: Vec<ShapeInfo> = Vec::new();
+    for &r in &rem_roots {
+        let b = &leaf_blocks[r];
+        let base_rot = fitting_rotation(b.size, b.allowed, bin)?;
+        let msize = apply_size(base_rot, b.size);
+        let mallowed = b.allowed.right_shift(base_rot);
+        let key = (msize, mallowed);
+        let sid = match index.get(&key) {
+            Some(&id) => id,
+            None => {
+                let id = meta_shapes.len();
+                index.insert(key, id);
+                meta_shapes.push(ShapeInfo { size: msize, allowed: mallowed, items: Vec::new() });
+                id
+            }
+        };
+        meta_shapes[sid].items.push((r, base_rot));
+    }
+    let (meta_blocks, meta_roots, explored) = search_multiset_cover(
+        &meta_shapes,
+        bin,
+        rem_min,
+        rem_max,
+        use_rotations,
+        s3_mode,
+        MAX_PROBES,
+    )?;
+
+    let mut leaf_queues: Vec<Vec<(usize, Rotation3D)>> =
+        shapes.iter().map(|s| s.items.clone()).collect();
+    let mut meta_queues: Vec<Vec<(usize, Rotation3D)>> =
+        meta_shapes.iter().map(|s| s.items.clone()).collect();
+    let mut layouts = Vec::with_capacity(done_bins.len() + meta_roots.len());
+    for (r, rot) in done_bins {
+        let mut output = Vec::new();
+        expand_multiset(problem, leaf_blocks, &mut leaf_queues, r, [0; 3], rot, &mut output)?;
+        layouts.push((0, output));
+    }
+    for (mroot, mrot) in meta_roots {
+        let mut sub_roots = Vec::new();
+        expand_meta_leaves(&meta_blocks, &mut meta_queues, mroot, [0; 3], mrot, &mut sub_roots)?;
+        let mut output = Vec::new();
+        for (lroot, origin, h_leaf) in sub_roots {
+            expand_multiset(
+                problem,
+                leaf_blocks,
+                &mut leaf_queues,
+                lroot,
+                origin,
+                h_leaf,
+                &mut output,
+            )?;
+        }
+        layouts.push((0, output));
+    }
+    if leaf_queues.iter().any(|q| !q.is_empty()) || meta_queues.iter().any(|q| !q.is_empty()) {
+        return None;
+    }
+    let metrics = SolverMetrics3D {
+        iterations: 1,
+        explored_states: explored,
+        notes: vec!["hierarchical compressed-block exact cover".into()],
+        ..Default::default()
+    };
+    build_solution("face_blocks", &problem.bins, layouts, Vec::new(), metrics, true).ok()
+}
+
+// Greedy scarce-face compression (canonical, general-rotation, and S3-orbit modes).
+struct Join {
+    not_exact_bin: bool,
+    not_unique_face: bool,
+    isolated: bool,
+    partial: bool,
+    frequency: usize,
+    area: Reverse<u64>,
+    span: Reverse<u32>,
+    i: usize,
+    j: usize,
+    axis: usize,
+    g_left: Rotation3D,
+    g_right: Rotation3D,
+    left_span: u32,
+    merged: [u32; 3],
+}
+
+fn build_leaf_blocks(shapes: &[ShapeInfo], n: usize) -> Vec<Block> {
+    let mut leaf_blocks = Vec::with_capacity(2 * n);
+    for (shape_id, sh) in shapes.iter().enumerate() {
+        let vol = volume_u64(sh.size[0], sh.size[1], sh.size[2]);
+        for _ in 0..sh.items.len() {
+            leaf_blocks.push(Block {
+                size: sh.size,
+                allowed: sh.allowed,
+                counts: Vec::new(),
+                volume: vol,
+                leaves: 1,
+                source: Source::Shape(shape_id as u16),
+            });
+        }
+    }
+    leaf_blocks
+}
+
+fn compress(
+    blocks: &mut Vec<Block>,
+    bin: [u32; 3],
+    use_rotations: bool,
+    s3_mode: bool,
+    conservative: bool,
+    budget: &mut usize,
+) -> Option<Vec<usize>> {
+    let bs = sorted3(bin);
+    let mut roots: Vec<_> = (0..blocks.len()).collect();
+    for _ in 0..MAX_ROUNDS {
+        let mut faces: BTreeMap<FaceKey, Vec<CompressFaceEntry>> = BTreeMap::new();
+        for (i, &root) in roots.iter().enumerate() {
+            let size = blocks[root].size;
+            let allowed = blocks[root].allowed;
+            if s3_mode {
+                if sorted3(size) == bs {
+                    continue;
+                }
+                let mut seen_f = [(0u32, 0u32, 0u32); 3];
+                let mut nf = 0usize;
+                for ax in 0..3 {
+                    let (thick, u, v, g) = orient_face_s3(size, ax);
+                    let Some(max_t) = max_thick_s3(u, v, bs) else { continue };
+                    if thick >= max_t || seen_f[..nf].contains(&(u, v, thick)) {
+                        continue;
+                    }
+                    seen_f[nf] = (u, v, thick);
+                    nf += 1;
+                    faces.entry((0, u, v)).or_default().push((i, thick, g));
+                }
+            } else if use_rotations {
+                if allowed.iter().any(|r| apply_size(r, size) == bin) {
+                    continue;
+                }
+                let mut seen_f: Vec<(usize, u32, u32, u32)> = Vec::new();
+                for g in allowed.iter() {
+                    let s = apply_size(g, size);
+                    if !fits_bin(s, bin) {
+                        continue;
+                    }
+                    for axis in 0..3 {
+                        if s[axis] >= bin[axis] {
+                            continue;
+                        }
+                        let (_, u, v) = face(s, axis);
+                        let fkey = (axis, u, v, s[axis]);
+                        if seen_f.contains(&fkey) {
+                            continue;
+                        }
+                        seen_f.push(fkey);
+                        faces.entry((axis, u, v)).or_default().push((i, s[axis], g));
+                    }
+                }
+            } else {
+                if size == bin {
+                    continue;
+                }
+                for axis in 0..3 {
+                    if size[axis] < bin[axis] {
+                        faces.entry(face(size, axis)).or_default().push((
+                            i,
+                            size[axis],
+                            Rotation3D::Xyz,
+                        ));
+                    }
+                }
+            }
+        }
+        let mut joins = Vec::new();
+        for (&(axis, u, v), ids) in &faces {
+            if ids.len() < 2 || (conservative && ids.len() > 2) {
+                continue;
+            }
+            let max_t = if s3_mode {
+                let Some(m) = max_thick_s3(u, v, bs) else { continue };
+                m
+            } else {
+                bin[axis]
+            };
+            // Bound pair inspection for crowded identical-face buckets so repeated shapes stay O(n log n).
+            let mut sorted_ids = ids.clone();
+            if sorted_ids.len() > 32 {
+                sorted_ids.sort_unstable_by_key(|&(idx, thick, _)| (Reverse(thick), idx));
+            }
+            let window = if sorted_ids.len() > 32 { 16 } else { sorted_ids.len() };
+            for a in 0..sorted_ids.len() {
+                let (i, ti, gi) = sorted_ids[a];
+                let end = (a + 1 + window).min(sorted_ids.len());
+                for &(j, tj, gj) in &sorted_ids[(a + 1)..end] {
+                    if i == j {
+                        continue;
+                    }
+                    if *budget == 0 {
+                        return None;
+                    }
+                    *budget -= 1;
+                    let sum = ti.saturating_add(tj);
+                    if sum > max_t {
+                        continue;
+                    }
+                    let merged = if s3_mode {
+                        [sum, u, v]
+                    } else {
+                        let mut m = apply_size(gi, blocks[roots[i]].size);
+                        m[axis] = sum;
+                        m
+                    };
+                    let exact_bin = if s3_mode { sorted3(merged) == bs } else { merged == bin };
+                    let next = if s3_mode {
+                        (0..3).any(|ax| {
+                            let (mt, mu, mv, _) = orient_face_s3(merged, ax);
+                            (mu, mv) != (u, v)
+                                && max_thick_s3(mu, mv, bs).is_some_and(|lim| mt < lim)
+                                && faces.contains_key(&(0, mu, mv))
+                        })
+                    } else {
+                        (0..3).any(|a2| {
+                            a2 != axis
+                                && merged[a2] < bin[a2]
+                                && faces.contains_key(&face(merged, a2))
+                        })
+                    };
+                    joins.push(Join {
+                        not_exact_bin: !exact_bin,
+                        not_unique_face: ids.len() > 2,
+                        isolated: !next && sum < max_t,
+                        partial: sum < max_t,
+                        frequency: ids.len(),
+                        area: Reverse(surface_area_u64(u, v)),
+                        span: Reverse(sum),
+                        i,
+                        j,
+                        axis,
+                        g_left: gi,
+                        g_right: gj,
+                        left_span: ti,
+                        merged,
+                    });
+                }
+            }
+        }
+        if joins.is_empty() {
+            break;
+        }
+        joins.sort_unstable_by_key(|j| {
+            (
+                j.not_exact_bin,
+                j.not_unique_face,
+                j.isolated,
+                j.partial,
+                j.frequency,
+                j.area,
+                j.span,
+                j.i,
+                j.j,
+                j.axis,
+                j.g_left.bit(),
+                j.g_right.bit(),
+            )
+        });
+        let mut paired = vec![false; roots.len()];
+        let start = blocks.len();
+        for Join { i, j, axis, g_left, g_right, left_span, merged, .. } in joins {
+            if paired[i] || paired[j] {
+                continue;
+            }
+            let (left, right) = (roots[i], roots[j]);
+            let allowed = if s3_mode {
+                RotSet::ALL
+            } else {
+                blocks[left]
+                    .allowed
+                    .right_shift(g_left)
+                    .intersect(blocks[right].allowed.right_shift(g_right))
+            };
+            if allowed.is_empty() || fitting_rotation(merged, allowed, bin).is_none() {
+                continue;
+            }
+            paired[i] = true;
+            paired[j] = true;
+            let vol = volume_u64(merged[0], merged[1], merged[2]);
+            blocks.push(Block {
+                size: merged,
+                allowed,
+                counts: Vec::new(),
+                volume: vol,
+                leaves: blocks[left].leaves.saturating_add(blocks[right].leaves),
+                source: Source::Split { left, g_left, right, g_right, axis, left_span },
+            });
+        }
+        if blocks.len() == start {
+            break;
+        }
+        roots = roots
+            .into_iter()
+            .zip(paired)
+            .filter_map(|(id, used)| (!used).then_some(id))
+            .chain(start..blocks.len())
+            .collect();
+    }
+    Some(roots)
+}
+
+type FaceKey = (usize, u32, u32);
+type SlabEntry = (u32, usize, Rotation3D);
+type SlabBucket = (bool, u64, FaceKey, Vec<SlabEntry>);
+type CompressFaceEntry = (usize, u32, Rotation3D);
+type MultisetCover = (Vec<Block>, Vec<(usize, Rotation3D)>, usize);
+
+#[derive(Clone, Copy)]
+struct JoinPair {
+    left: usize,
+    g_left: Rotation3D,
+    right: usize,
+    g_right: Rotation3D,
+    axis: usize,
+}
+
+struct DirectRoots<'a> {
+    blocks: &'a [Block],
+    roots: &'a [usize],
+    bin: [u32; 3],
+    max_bins: usize,
+    explored: usize,
+    note: &'a str,
+}
+
+/// If every root block fits directly into one bin and `roots.len() <= max_bins`,
+/// assemble a valid 1-block-per-bin guillotine solution directly.
+fn direct_roots_solution(
+    problem: &ThreeDProblem,
+    shapes: &[ShapeInfo],
+    spec: DirectRoots<'_>,
+) -> Option<ThreeDSolution> {
+    let DirectRoots { blocks, roots, bin, max_bins, explored, note } = spec;
+    if roots.is_empty() || roots.len() > max_bins {
+        return None;
+    }
+    let mut root_rots = Vec::with_capacity(roots.len());
+    for &r in roots {
+        let rot = fitting_rotation(blocks[r].size, blocks[r].allowed, bin)?;
+        root_rots.push((r, rot));
+    }
+    let mut queues: Vec<Vec<(usize, Rotation3D)>> =
+        shapes.iter().map(|s| s.items.clone()).collect();
+    let mut layouts = Vec::with_capacity(roots.len());
+    for (r, rot) in root_rots {
+        let mut output = Vec::new();
+        expand_multiset(problem, blocks, &mut queues, r, [0; 3], rot, &mut output)?;
+        layouts.push((0, output));
+    }
+    if queues.iter().any(|q| !q.is_empty()) {
+        return None;
+    }
+    let metrics = SolverMetrics3D {
+        iterations: 1,
+        explored_states: explored,
+        notes: vec![note.into()],
+        ..Default::default()
+    };
+    build_solution("face_blocks", &problem.bins, layouts, Vec::new(), metrics, true).ok()
+}
+
+/// Return only a complete challenger that strictly improves the incumbent.
+pub(super) fn candidate(
+    problem: &ThreeDProblem,
+    options: &ThreeDOptions,
+    incumbent: Option<&ThreeDSolution>,
+) -> Option<ThreeDSolution> {
+    let [bin] = problem.bins.as_slice() else { return None };
+    if !(2..=MAX_BOXES).contains(&problem.demands.len()) {
+        return None;
+    }
+    let size = [bin.width, bin.height, bin.depth];
+    let (shapes, n) = build_shapes(problem, size)?;
+    if !(2..=MAX_BOXES).contains(&n) {
+        return None;
+    }
+
+    let total_vol: u64 = shapes
+        .iter()
+        .map(|s| volume_u64(s.size[0], s.size[1], s.size[2]).saturating_mul(s.items.len() as u64))
+        .sum();
+    let capacity = volume_u64(bin.width, bin.height, bin.depth);
+    let min_bins = total_vol.div_ceil(capacity) as usize;
+    let exact_vol = total_vol.is_multiple_of(capacity);
+    let mut max_bins = bin.quantity.unwrap_or(n).min(n);
+    if let Some(old) = incumbent.filter(|s| s.unplaced.is_empty()) {
+        max_bins = max_bins.min(old.bin_count.saturating_sub(1));
+    }
+    let has_rotations = shapes.iter().any(|s| s.allowed.count() > 1);
+    let all_rot_free = shapes.iter().all(|s| s.allowed == RotSet::ALL);
+
+    let mut best_recovered: Option<ThreeDSolution> = None;
+    let mut saved_canon: Option<(Vec<Block>, Vec<usize>, usize)> = None;
+    let mut saved_rot: Option<(Vec<Block>, Vec<usize>, usize)> = None;
+
+    let mut accept = |s: ThreeDSolution, max_bins: &mut usize| -> bool {
+        let optimal = s.bin_count == min_bins;
+        *max_bins = (*max_bins).min(s.bin_count.saturating_sub(1));
+        if best_recovered.as_ref().is_none_or(|old| s.is_better_than(old)) {
+            best_recovered = Some(s);
+        }
+        optimal
+    };
+
+    // 1. Canonical-orientation hierarchical pipeline:
+    //    (a) O(n log n) scarce-face greedy compression (+ direct bin assembly),
+    //    (b) exact-bin peeling + MultisetForest cover on compressed residual blocks,
+    //    (c) conservative unique-face compression + MultisetForest cover,
+    //    (d) raw MultisetForest cover (only if face-match density gate passes).
+    let canon_matched = face_match_count(&shapes, size, false, false);
+    let mut canon_compressed_well = false;
+    if canon_matched >= 2 {
+        let mut leaf_blocks = build_leaf_blocks(&shapes, n);
+        let mut budget = MAX_PAIRS;
+        if let Some(roots) = compress(&mut leaf_blocks, size, false, false, false, &mut budget) {
+            let explored = MAX_PAIRS - budget;
+            canon_compressed_well = roots.len() * 4 <= n * 3;
+            if min_bins <= max_bins {
+                if let Some(s) = direct_roots_solution(
+                    problem,
+                    &shapes,
+                    DirectRoots {
+                        blocks: &leaf_blocks,
+                        roots: &roots,
+                        bin: size,
+                        max_bins,
+                        explored,
+                        note: "scarce-face greedy slicing recovery",
+                    },
+                ) && accept(s, &mut max_bins)
+                {
+                    return best_recovered
+                        .filter(|s| incumbent.is_none_or(|old| s.is_better_than(old)));
+                }
+                if roots.len() < n
+                    && (canon_compressed_well || roots.len() <= max_bins.saturating_mul(2) + 16)
+                    && roots.len() <= max_bins + 96
+                    && let Some(s) = recover_on_compressed(
+                        problem,
+                        &shapes,
+                        &leaf_blocks,
+                        &roots,
+                        RecoveryMode {
+                            bin: size,
+                            min_bins,
+                            max_bins,
+                            use_rotations: false,
+                            s3_mode: false,
+                        },
+                    )
+                    && accept(s, &mut max_bins)
+                {
+                    return best_recovered
+                        .filter(|s| incumbent.is_none_or(|old| s.is_better_than(old)));
+                }
+            }
+            if canon_compressed_well {
+                saved_canon = Some((leaf_blocks, roots, explored));
+            }
+        }
+
+        // Conservative unique-face compression + hierarchical MultisetForest (avoids
+        // ambiguous greedy merges on large 16-bin tilings like 3-tile-320 and held-320).
+        if min_bins <= max_bins && (exact_vol || canon_compressed_well) {
+            let mut cons_blocks = build_leaf_blocks(&shapes, n);
+            let mut budget = MAX_PAIRS;
+            if let Some(roots) = compress(&mut cons_blocks, size, false, false, true, &mut budget)
+                && roots.len() < n
+                && (roots.len() * 4 <= n * 3 || roots.len() <= max_bins.saturating_mul(2) + 16)
+                && roots.len() <= max_bins + 128
+                && let Some(s) = recover_on_compressed(
+                    problem,
+                    &shapes,
+                    &cons_blocks,
+                    &roots,
+                    RecoveryMode {
+                        bin: size,
+                        min_bins,
+                        max_bins,
+                        use_rotations: false,
+                        s3_mode: false,
+                    },
+                )
+                && accept(s, &mut max_bins)
+            {
+                return best_recovered
+                    .filter(|s| incumbent.is_none_or(|old| s.is_better_than(old)));
+            }
+        }
+
+        let canon_strong = exact_vol || canon_compressed_well;
+        let canon_dense = canon_strong
+            || (shapes.len() > 8 && shapes.len() <= 16 && canon_matched * 2 >= n)
+            || canon_matched * 4 >= n * 3;
+        if min_bins <= max_bins
+            && canon_dense
+            && let Some(s) = recover_multiset(
+                problem,
+                &shapes,
+                RecoveryMode {
+                    bin: size,
+                    min_bins,
+                    max_bins,
+                    use_rotations: false,
+                    s3_mode: false,
+                },
+                if canon_strong { MAX_PROBES } else { MAX_PROBES / 16 },
+            )
+            && accept(s, &mut max_bins)
+        {
+            return best_recovered.filter(|s| incumbent.is_none_or(|old| s.is_better_than(old)));
+        }
+    }
+
+    // 2. Rotation-aware hierarchical pipeline (S3-orbit mode when all boxes allow all 6
+    //    rotations, or exact allowed-rotation mode for UPRIGHT / mixed rotation masks).
+    if has_rotations && min_bins <= max_bins {
+        let rot_matched = face_match_count(&shapes, size, all_rot_free, true);
+        let rot_dense = exact_vol
+            || canon_compressed_well
+            || (shapes.len() <= 16 && rot_matched * 2 >= n)
+            || rot_matched * 4 >= n * 3;
+        if rot_matched >= 2 && rot_dense {
+            let mut leaf_blocks = build_leaf_blocks(&shapes, n);
+            let mut budget = MAX_PAIRS;
+            let mut rot_compressed_well = false;
+            if let Some(roots) =
+                compress(&mut leaf_blocks, size, true, all_rot_free, false, &mut budget)
+            {
+                let explored = MAX_PAIRS - budget;
+                rot_compressed_well =
+                    roots.len() * 2 <= n || (exact_vol && roots.len() * 4 <= n * 3);
+                if let Some(s) = direct_roots_solution(
+                    problem,
+                    &shapes,
+                    DirectRoots {
+                        blocks: &leaf_blocks,
+                        roots: &roots,
+                        bin: size,
+                        max_bins,
+                        explored,
+                        note: "rotation-aware scarce-face slicing recovery",
+                    },
+                ) && accept(s, &mut max_bins)
+                {
+                    return best_recovered
+                        .filter(|s| incumbent.is_none_or(|old| s.is_better_than(old)));
+                }
+                if roots.len() < n
+                    && (rot_compressed_well || roots.len() <= max_bins.saturating_mul(2) + 16)
+                    && roots.len() <= max_bins + 96
+                    && min_bins <= max_bins
+                    && let Some(s) = recover_on_compressed(
+                        problem,
+                        &shapes,
+                        &leaf_blocks,
+                        &roots,
+                        RecoveryMode {
+                            bin: size,
+                            min_bins,
+                            max_bins,
+                            use_rotations: true,
+                            s3_mode: all_rot_free,
+                        },
+                    )
+                    && accept(s, &mut max_bins)
+                {
+                    return best_recovered
+                        .filter(|s| incumbent.is_none_or(|old| s.is_better_than(old)));
+                }
+                if rot_compressed_well {
+                    saved_rot = Some((leaf_blocks, roots, explored));
+                }
+            }
+            if min_bins <= max_bins && (exact_vol || rot_compressed_well) {
+                let mut cons_blocks = build_leaf_blocks(&shapes, n);
+                let mut budget = MAX_PAIRS;
+                if let Some(roots) =
+                    compress(&mut cons_blocks, size, true, all_rot_free, true, &mut budget)
+                    && roots.len() < n
+                    && roots.len() <= max_bins + 128
+                    && let Some(s) = recover_on_compressed(
+                        problem,
+                        &shapes,
+                        &cons_blocks,
+                        &roots,
+                        RecoveryMode {
+                            bin: size,
+                            min_bins,
+                            max_bins,
+                            use_rotations: true,
+                            s3_mode: all_rot_free,
+                        },
+                    )
+                    && accept(s, &mut max_bins)
+                {
+                    return best_recovered
+                        .filter(|s| incumbent.is_none_or(|old| s.is_better_than(old)));
+                }
+            }
+            if min_bins <= max_bins
+                && (exact_vol || rot_compressed_well || (shapes.len() > 8 && shapes.len() <= 16))
+                && shapes.len() <= 256
+                && let Some(s) = recover_multiset(
+                    problem,
+                    &shapes,
+                    RecoveryMode {
+                        bin: size,
+                        min_bins,
+                        max_bins,
+                        use_rotations: true,
+                        s3_mode: all_rot_free,
+                    },
+                    if exact_vol || rot_compressed_well { MAX_PROBES } else { MAX_PROBES / 16 },
+                )
+                && accept(s, &mut max_bins)
+            {
+                return best_recovered
+                    .filter(|s| incumbent.is_none_or(|old| s.is_better_than(old)));
+            }
+        }
+    }
+
+    if let Some(s) = best_recovered {
+        return incumbent.is_none_or(|old| s.is_better_than(old)).then_some(s);
+    }
+
+    if options.guillotine_required {
+        return None;
+    }
+
+    // 3. Greedy matching-face compression + Extreme Points fallback for partial/slack orders.
+    let pack_compressed = |leaf_blocks: &Vec<Block>, roots: &[usize], explored: usize| {
+        let mut items = Vec::with_capacity(roots.len());
+        for (id, &root) in roots.iter().enumerate() {
+            let [width, height, depth] = leaf_blocks[root].size;
+            let allowed_rotations = RotationMask3D::from_bits(leaf_blocks[root].allowed.0);
+            items.push(ItemInstance3D {
+                demand_index: id,
+                name: id.to_string(),
+                width,
+                height,
+                depth,
+                allowed_rotations,
+            });
+        }
+        items.sort_by_key(|p| Reverse(volume_u64(p.width, p.height, p.depth)));
+        let mut solution = solve_with_scoring_on_items(
+            problem,
+            items,
+            options,
+            ExtremePointsScoring::VolumeFitResidual,
+            "face_blocks",
+        )
+        .ok()?;
+        if !solution.unplaced.is_empty() || incumbent.is_some_and(|s| !solution.is_better_than(s)) {
+            return None;
+        }
+        solution.guillotine = solution.layouts.iter().all(|layout| layout.placements.len() == 1);
+        solution.metrics.explored_states = explored;
+        let mut queues: Vec<Vec<(usize, Rotation3D)>> =
+            shapes.iter().map(|s| s.items.clone()).collect();
+        let mut seen = vec![false; roots.len()];
+        for layout in &mut solution.layouts {
+            let mut output = Vec::new();
+            for p in &layout.placements {
+                let id = p.name.parse::<usize>().ok()?;
+                if std::mem::replace(seen.get_mut(id)?, true) {
+                    return None;
+                }
+                expand_multiset(
+                    problem,
+                    leaf_blocks,
+                    &mut queues,
+                    roots[id],
+                    [p.x, p.y, p.z],
+                    p.rotation,
+                    &mut output,
+                )?;
+            }
+            layout.placements = output;
+        }
+        (seen.into_iter().all(|placed| placed) && queues.iter().all(Vec::is_empty))
+            .then_some(solution)
+    };
+
+    let mut ep_best: Option<ThreeDSolution> = None;
+    for saved in [saved_canon, saved_rot].into_iter().flatten() {
+        if let Some(sol) = pack_compressed(&saved.0, &saved.1, saved.2)
+            && ep_best.as_ref().is_none_or(|old| sol.is_better_than(old))
+        {
+            ep_best = Some(sol);
+        }
+    }
+    ep_best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::three_d::{
+        Bin3D, BoxDemand3D, auto::solve_auto, common::placements_overlap,
+        extreme_points::solve_extreme_points,
+    };
+
+    fn problem(sizes: &[[u32; 3]]) -> ThreeDProblem {
+        ThreeDProblem {
+            bins: vec![Bin3D {
+                name: "stock".into(),
+                width: 10,
+                height: 10,
+                depth: 9,
+                quantity: None,
+                cost: 1.0,
+            }],
+            demands: sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &[width, height, depth])| BoxDemand3D {
+                    name: i.to_string(),
+                    width,
+                    height,
+                    depth,
+                    allowed_rotations: RotationMask3D::XYZ,
+                    quantity: 1,
+                })
+                .collect(),
+        }
+    }
+
+    fn verify_layout(p: &ThreeDProblem, s: &ThreeDSolution) {
+        let bin = &p.bins[0];
+        let mut expected = vec![0usize; p.demands.len()];
+        for (i, d) in p.demands.iter().enumerate() {
+            expected[i] = d.quantity;
+        }
+        for layout in &s.layouts {
+            for (i, item) in layout.placements.iter().enumerate() {
+                let id = item.name.parse::<usize>().expect("demand index");
+                let d = &p.demands[id];
+                assert!(expected[id] > 0);
+                expected[id] -= 1;
+                assert!(d.allowed_rotations.contains(item.rotation));
+                assert_eq!(
+                    item.rotation.apply(d.width, d.height, d.depth),
+                    (item.width, item.height, item.depth)
+                );
+                assert!(
+                    item.x + item.width <= bin.width
+                        && item.y + item.height <= bin.height
+                        && item.z + item.depth <= bin.depth
+                );
+                assert!(layout.placements[..i].iter().all(|q| !placements_overlap(item, q)));
+            }
+        }
+        assert!(expected.into_iter().all(|q| q == 0));
+    }
+
+    #[test]
+    fn s3_group_action_composition_and_inverse_laws_hold() {
+        let sample = [3u32, 5, 7];
+        for a in ALL_ROTATIONS {
+            assert_eq!(compose(a, inv(a)), Rotation3D::Xyz);
+            assert_eq!(compose(inv(a), a), Rotation3D::Xyz);
+            for b in ALL_ROTATIONS {
+                assert_eq!(apply_size(compose(a, b), sample), apply_size(a, apply_size(b, sample)));
+            }
+        }
+    }
+
+    #[test]
+    fn widened_bin_and_rotatable_tiling_preserve_optimal_recovery() {
+        let mut sizes = vec![[6, 6, 9], [7, 4, 9], [3, 4, 9]];
+        sizes.extend([[2, 6, 3]; 6]);
+        // Widened bin: 11x11x9 instead of 10x10x9, still packs into 1 bin!
+        let mut p_wide = problem(&sizes);
+        p_wide.bins[0].width = 11;
+        p_wide.bins[0].height = 11;
+        let s_wide = candidate(&p_wide, &ThreeDOptions::default(), None).expect("widened recovery");
+        assert_eq!(s_wide.bin_count, 1);
+        verify_layout(&p_wide, &s_wide);
+
+        // Rotatable AND pre-rotated items with ALL rotations enabled!
+        let mut p_rot = problem(&sizes);
+        for (idx, d) in p_rot.demands.iter_mut().enumerate() {
+            d.allowed_rotations = RotationMask3D::ALL;
+            if idx % 2 == 1 {
+                (d.width, d.height, d.depth) = (d.height, d.depth, d.width);
+            }
+        }
+        let s_rot = candidate(&p_rot, &ThreeDOptions::default(), None).expect("rotatable recovery");
+        assert_eq!(s_rot.bin_count, 1);
+        verify_layout(&p_rot, &s_rot);
+    }
+
+    #[test]
+    fn full_face_slabs_can_fill_bins_before_enumerating_all_subsets() {
+        let sizes: Vec<_> = (1..=24).map(|width| [width, 10, 9]).collect();
+        let mut p = problem(&sizes);
+        p.bins[0].width = 100;
+        let opts = ThreeDOptions { guillotine_required: true, ..Default::default() };
+        let s = candidate(&p, &opts, None).expect("three complete slab partitions");
+        assert_eq!((s.bin_count, s.total_waste_volume), (3, 0));
+        verify_layout(&p, &s);
+        assert!(s.guillotine);
+    }
+
+    #[test]
+    fn full_cover_keeps_slab_alternatives_and_checks_disjointness() {
+        let mut p = problem(&[[6, 10, 9], [3, 10, 9], [1, 10, 9]]);
+        for d in &mut p.demands {
+            d.quantity = 2;
+        }
+        p.bins[0].quantity = Some(2);
+        let opts = ThreeDOptions { guillotine_required: true, ..Default::default() };
+        let s = candidate(&p, &opts, None).expect("two exact slab covers");
+        assert!(s.guillotine && !s.exact && s.unplaced.is_empty());
+        assert_eq!((s.bin_count, s.total_waste_volume), (2, 0));
+        verify_layout(&p, &s);
+        assert!(candidate(&p, &opts, Some(&s)).is_none());
+        p.bins[0].quantity = Some(1);
+        assert!(candidate(&p, &opts, None).is_none());
+
+        let p = problem(&[6, 5, 3, 2, 2, 2].map(|w| [w, 10, 9]));
+        let s = candidate(&p, &opts, None).expect("subset fallback");
+        assert_eq!((s.bin_count, s.total_waste_volume), (2, 0));
+        verify_layout(&p, &s);
+
+        let mut impossible = problem(&[1, 2, 2, 7, 9, 9].map(|w| [w, 10, 9]));
+        impossible.bins[0].quantity = Some(3);
+        assert!(candidate(&impossible, &opts, None).is_none());
+    }
+
+    #[test]
+    fn cover_preserves_identity_across_many_bins_and_different_cut_axes() {
+        let mut sizes = vec![[10, 10, 9]; MAX_COVER_BINS - 1];
+        sizes.extend([[4, 8, 9], [4, 2, 9], [6, 10, 5], [6, 10, 4]]);
+        let mut p = problem(&sizes);
+        let rotated = &mut p.demands[MAX_COVER_BINS - 1];
+        (rotated.width, rotated.height, rotated.depth) = (8, 9, 4);
+        rotated.allowed_rotations = RotationMask3D::ZXY;
+        let opts = ThreeDOptions { guillotine_required: true, ..Default::default() };
+        let s = candidate(&p, &opts, None).expect("every copy covered once");
+        assert_eq!((s.bin_count, s.total_waste_volume), (MAX_COVER_BINS, 0));
+        verify_layout(&p, &s);
+    }
+
+    #[test]
+    fn multiset_quotient_handles_64_identical_unit_cubes_cleanly() {
+        let mut p = problem(&[[1, 1, 1]; 64]);
+        let bin = &mut p.bins[0];
+        (bin.width, bin.height, bin.depth) = (4, 4, 4);
+        let s = candidate(&p, &Default::default(), None).expect("exact cube recovery");
+        assert_eq!((s.bin_count, s.layouts[0].placements.len()), (1, 64));
+        assert_eq!(s.total_waste_volume, 0);
+        verify_layout(&p, &s);
+    }
+
+    #[test]
+    fn auto_recovers_a_tiling_when_extreme_points_fragments_it() {
+        let mut sizes = vec![[6, 6, 9], [7, 4, 9], [3, 4, 9]];
+        sizes.extend([[2, 6, 3]; 6]);
+        let p = problem(&sizes);
+        let opts = ThreeDOptions::default();
+        assert_eq!(solve_extreme_points(&p, &opts).expect("ordinary EP").bin_count, 2);
+        let s = solve_auto(&p, &opts).expect("joined solution");
+        assert_eq!(s.algorithm, "face_blocks");
+        assert!(s.exact && s.guillotine && s.unplaced.is_empty());
+        assert_eq!((s.bin_count, s.lower_bound, s.total_waste_volume), (1, Some(1.0), 0));
+        verify_layout(&p, &s);
+    }
+
+    #[test]
+    fn fixed_rotations_quantities_duplicate_labels_and_strict_ties() {
+        let mut p = problem(&[[8, 9, 5], [1, 1, 1]]);
+        p.demands[0].allowed_rotations = RotationMask3D::ZXY;
+        p.demands[0].quantity = 2;
+        p.demands[1].name = "0".into();
+        p.bins[0].quantity = Some(1);
+        let opts = ThreeDOptions::default();
+        let s = candidate(&p, &opts, None).expect("one pair and one singleton");
+        assert!(!s.guillotine && !s.exact && s.unplaced.is_empty());
+        assert_eq!((s.bin_count, s.layouts[0].used_volume), (1, 721));
+        assert_eq!(s.layouts[0].placements.len(), 3);
+        assert!(candidate(&p, &opts, Some(&s)).is_none());
+        let guillotine = ThreeDOptions { guillotine_required: true, ..Default::default() };
+        assert!(candidate(&p, &guillotine, None).is_none());
+        p.demands[1].height = 10;
+        assert!(candidate(&p, &opts, None).is_none(), "cannot exceed inventory");
+    }
+
+    #[test]
+    fn exact_root_truncation_never_panics_in_public_auto() {
+        // 26 distinct 1x6x5 demands with distinct rotation masks generate C(26, 3) = 2,600
+        // exact-bin roots (> 2,048 candidate truncation limit). Slicing exact_end must clamp.
+        let mut demands: Vec<BoxDemand3D> = (0u8..26)
+            .map(|i| BoxDemand3D {
+                name: i.to_string(),
+                width: 1,
+                height: 6,
+                depth: 5,
+                quantity: 1,
+                allowed_rotations: RotationMask3D::from_bits(1 + 2 * i),
+            })
+            .collect();
+        demands.push(BoxDemand3D {
+            name: "26".into(),
+            width: 3,
+            height: 2,
+            depth: 5,
+            quantity: 1,
+            allowed_rotations: RotationMask3D::XYZ,
+        });
+        let mut p = ThreeDProblem {
+            bins: vec![Bin3D {
+                name: "bin".into(),
+                width: 3,
+                height: 6,
+                depth: 5,
+                cost: 1.0,
+                quantity: Some(9),
+            }],
+            demands,
+        };
+        // 9 bins is geometrically infeasible (last bin cannot hold two 1x6x5 slabs plus 3x2x5),
+        // yet total volume equals 9 bins so Pass 1 executes exact_end slicing without panicking.
+        let capped = solve_auto(&p, &ThreeDOptions::default()).expect("capped auto must not panic");
+        assert!(capped.bin_count <= 9);
+        // With uncapped inventory, Pass 1 still triggers exact_end truncation and Auto packs all 27 boxes.
+        p.bins[0].quantity = None;
+        let sol = solve_auto(&p, &ThreeDOptions::default()).expect("uncapped auto must not panic");
+        assert!(sol.unplaced.is_empty());
+        assert_eq!(sol.bin_count, 10);
+        verify_layout(&p, &sol);
+    }
+}

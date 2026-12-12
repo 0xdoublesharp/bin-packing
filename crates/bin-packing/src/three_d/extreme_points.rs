@@ -12,7 +12,7 @@
 //! tasks (sorted FFD/BFD by volume, multi-start, GRASP, local search)
 //! consume to drive the same placement logic from different outer loops.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use super::common::{build_solution, check_bin_count_cap, surface_area_u64, volume_u64};
 use super::model::{
@@ -68,15 +68,22 @@ fn point(p: &Placement3D) -> u128 {
     pack(p.x, p.y, p.z, C - p.x - p.width, C - p.y - p.height, C - p.z - p.depth)
 }
 
-// O(n) scan of contiguous 16-byte keys, with no per-probe allocation.
-fn fits(points: &[u128], bin: &Bin3D, [x, y, z]: [u32; 3], [w, h, d]: [u32; 3]) -> bool {
+fn collision_limit(bin: &Bin3D, [x, y, z]: [u32; 3], [w, h, d]: [u32; 3]) -> Option<u128> {
     let (right, top, back) = (x.saturating_add(w), y.saturating_add(h), z.saturating_add(d));
     if right > bin.width || top > bin.height || back > bin.depth {
-        return false;
+        return None;
     }
-    let limit = GUARDS | pack(right - 1, top - 1, back - 1, C - x - 1, C - y - 1, C - z - 1);
-    points.iter().all(|&key| (limit - key) & GUARDS != GUARDS)
+    Some(GUARDS | pack(right - 1, top - 1, back - 1, C - x - 1, C - y - 1, C - z - 1))
 }
+
+fn overlaps(key: u128, limit: u128) -> bool {
+    (limit - key) & GUARDS == GUARDS
+}
+
+// Each anchor remembers the index of one obstacle from an earlier collision.
+// Recheck the *current* key at that index on every visit. After backtracking
+// the index may be absent or may refer to an entirely different placement.
+type Anchors = BTreeMap<(u32, u32, u32), Option<usize>>;
 
 /// Snapshot of one open bin during Extreme Points placement.
 ///
@@ -86,7 +93,7 @@ pub(super) struct BinState {
     pub(super) bin_index: usize,
     pub(super) placements: Vec<Placement3D>,
     points: Vec<u128>,
-    eps: BTreeSet<(u32, u32, u32)>,
+    eps: Anchors,
     used_volume: u64,
     extreme_points_generated: usize,
 }
@@ -97,7 +104,7 @@ impl BinState {
             bin_index,
             placements: Vec::new(),
             points: Vec::new(),
-            eps: BTreeSet::from([(0, 0, 0)]),
+            eps: Anchors::from([((0, 0, 0), None)]),
             used_volume: 0,
             extreme_points_generated: 1,
         }
@@ -114,10 +121,10 @@ impl BinState {
         debug_assert_eq!(removed_key, Some(point(&p)));
         for anchor in &change.inserted[..change.count] {
             let removed = self.eps.remove(anchor);
-            debug_assert!(removed);
+            debug_assert!(removed.is_some());
         }
-        let restored = self.eps.insert((p.y, p.x, p.z));
-        debug_assert!(restored);
+        let previous = self.eps.insert((p.y, p.x, p.z), None);
+        debug_assert!(previous.is_none());
         self.extreme_points_generated -= change.count;
         self.used_volume -= volume_u64(p.width, p.height, p.depth);
     }
@@ -141,10 +148,10 @@ pub(super) fn try_place_into_bin(
     Some(install(state, bin, item, chosen))
 }
 
-/// Search without mutating any state, so comparing multiple bins requires
-/// no cloning. Volume is invariant under rotation and translation in a bin.
+/// Search without committing a placement. Only collision hints are updated.
+/// Each hint costs O(1) to test before the O(placements) collision scan.
 fn find_candidate(
-    state: &BinState,
+    state: &mut BinState,
     bin: &Bin3D,
     item: &ItemInstance3D,
     scoring: ExtremePointsScoring,
@@ -154,9 +161,32 @@ fn find_candidate(
         return None;
     }
     let mut best: Option<Candidate> = None;
-    for &(ep_y, ep_x, ep_z) in &state.eps {
+    let shortest = item.width.min(item.height).min(item.depth);
+    for (&(ep_y, ep_x, ep_z), blocker) in &mut state.eps {
+        // Every rotation contains the anchored cube of side `shortest`.
+        // A wall or a single obstacle crossing it rules out all rotations.
+        let origin = [ep_x, ep_y, ep_z];
+        let Some(cube) = collision_limit(bin, origin, [shortest; 3]) else {
+            continue;
+        };
+        let mut obstacle = blocker.and_then(|index| state.points.get(index)).copied();
+        if obstacle.is_some_and(|key| overlaps(key, cube)) {
+            continue;
+        }
         for (rotation, w, h, d) in item.orientations() {
-            if !fits(&state.points, bin, [ep_x, ep_y, ep_z], [w, h, d]) {
+            let Some(limit) = collision_limit(bin, origin, [w, h, d]) else {
+                continue;
+            };
+            if obstacle.is_some_and(|key| overlaps(key, limit)) {
+                continue;
+            }
+            if let Some(index) = state.points.iter().position(|&key| overlaps(key, limit)) {
+                *blocker = Some(index);
+                let key = state.points[index];
+                if overlaps(key, cube) {
+                    break;
+                }
+                obstacle = Some(key);
                 continue;
             }
             let score = score_candidate(
@@ -205,7 +235,7 @@ fn install(
         rotation: chosen.rotation,
     };
     let consumed = state.eps.remove(&(chosen.ep_y, chosen.ep_x, chosen.ep_z));
-    debug_assert!(consumed);
+    debug_assert!(consumed.is_some());
     let change = project_extreme_points(&placement, &state.placements, bin, &mut state.eps);
     state.extreme_points_generated = state.extreme_points_generated.saturating_add(change.count);
     state.used_volume += volume_u64(chosen.w, chosen.h, chosen.d);
@@ -438,7 +468,7 @@ fn place_item_multi_bin(
     // Best-fit compares remaining volume, since bin sizes can differ. Both
     // policies keep the first open bin on a tie.
     let mut best: Option<(usize, Candidate)> = None;
-    for (index, state) in states.iter().enumerate() {
+    for (index, state) in states.iter_mut().enumerate() {
         let bin = &problem.bins[state.bin_index];
         if let Some(candidate) = find_candidate(state, bin, item, scoring) {
             if best.is_none_or(|(_, current)| candidate.score < current.score) {
@@ -767,7 +797,7 @@ fn merged_interval_len(active: &[(u32, u32)], scratch: &mut Vec<(u32, u32)>) -> 
 
 /// Project the three raw new corners generated by placing `placement` and
 /// insert them into `eps`. Returns the new extreme points generated
-/// (i.e., actually inserted — duplicates are dropped by the `BTreeSet`).
+/// (i.e., actually inserted — duplicates retain their collision hints).
 ///
 /// **Projection rule.** Given the placement's far corner
 /// `(px+w, py+h, pz+d)`, the three "raw" corners are
@@ -782,7 +812,7 @@ fn project_extreme_points(
     placement: &Placement3D,
     placements: &[Placement3D],
     bin: &Bin3D,
-    eps: &mut BTreeSet<(u32, u32, u32)>,
+    eps: &mut Anchors,
 ) -> PlacementChange {
     let px = placement.x;
     let py = placement.y;
@@ -792,8 +822,13 @@ fn project_extreme_points(
     let d = placement.depth;
 
     let mut generated = PlacementChange::default();
-    let mut insert_if_in_bin = |eps: &mut BTreeSet<(u32, u32, u32)>, x: u32, y: u32, z: u32| {
-        if x < bin.width && y < bin.height && z < bin.depth && eps.insert((y, x, z)) {
+    let mut insert_if_in_bin = |eps: &mut Anchors, x: u32, y: u32, z: u32| {
+        if x < bin.width
+            && y < bin.height
+            && z < bin.depth
+            && let Entry::Vacant(slot) = eps.entry((y, x, z))
+        {
+            slot.insert(None);
             generated.inserted[generated.count] = (y, x, z);
             generated.count += 1;
         }
@@ -947,13 +982,56 @@ mod tests {
             for p in &boxes {
                 for q in &boxes {
                     assert_eq!(
-                        fits(&[point(p)], &bin, [q.x, q.y, q.z], [q.width, q.height, q.depth]),
-                        !crate::three_d::common::placements_overlap(p, q)
+                        overlaps(
+                            point(p),
+                            collision_limit(&bin, [q.x, q.y, q.z], [q.width, q.height, q.depth])
+                                .expect("in bounds")
+                        ),
+                        crate::three_d::common::placements_overlap(p, q)
                     );
                 }
             }
         }
-        assert!(!fits(&[], &bin, [0, 0, C], [1, 1, 1]));
+        assert!(collision_limit(&bin, [0, 0, C], [1, 1, 1]).is_none());
+    }
+
+    #[test]
+    fn collision_hint_survives_smaller_rotations_and_backtracking() {
+        let bin = Bin3D { width: 6, height: 6, depth: 3, ..problem_one_box().bins.remove(0) };
+        let item = |width, height| ItemInstance3D {
+            demand_index: 0,
+            name: String::new(),
+            width,
+            height,
+            depth: 3,
+            allowed_rotations: RotationMask3D::XYZ,
+        };
+        let mut state = BinState::new(0);
+        let rule = ExtremePointsScoring::VolumeFitResidual;
+        let base = try_place_into_bin(&mut state, &bin, &item(2, 1), rule).expect("base");
+        let tall = try_place_into_bin(&mut state, &bin, &item(3, 2), rule).expect("tall step");
+        let probe = item(5, 3);
+        // The step at x=2 intersects the probe's 3x3x3 cube at (0,1,0).
+        for _ in 0..2 {
+            let choice = find_candidate(&mut state, &bin, &probe, rule).expect("above step");
+            assert_eq!((choice.ep_x, choice.ep_y, choice.ep_z), (0, 2, 0));
+            assert_eq!(state.eps[&(1, 0, 0)], Some(1));
+        }
+        // A narrower rotation touches the step without overlapping.
+        let narrow = ItemInstance3D { allowed_rotations: RotationMask3D::ALL, ..item(5, 2) };
+        let choice = find_candidate(&mut state, &bin, &narrow, rule).expect("beside step");
+        assert_eq!((choice.ep_x, choice.ep_y, choice.ep_z), (0, 1, 0));
+        assert_eq!(choice.rotation, Rotation3D::Yxz);
+
+        state.undo(tall);
+        // The hint first points past the end, then to a shorter replacement.
+        let choice = find_candidate(&mut state, &bin, &probe, rule).expect("step removed");
+        assert_eq!((choice.ep_x, choice.ep_y, choice.ep_z), (0, 1, 0));
+        let short = try_place_into_bin(&mut state, &bin, &item(3, 1), rule).expect("short step");
+        let choice = find_candidate(&mut state, &bin, &probe, rule).expect("above short step");
+        assert_eq!((choice.ep_x, choice.ep_y, choice.ep_z), (0, 1, 0));
+        state.undo(short);
+        state.undo(base);
     }
 
     #[test]
@@ -987,7 +1065,7 @@ mod tests {
         assert_eq!(state.used_volume, 64);
         state.undo(first);
         assert!(state.points.is_empty());
-        assert_eq!(state.eps, BTreeSet::from([(0, 0, 0)]));
+        assert_eq!(state.eps, Anchors::from([((0, 0, 0), None)]));
         assert_eq!(state.used_volume, 0);
         assert_eq!(state.extreme_points_generated, 1);
         let mut repeated = problem;

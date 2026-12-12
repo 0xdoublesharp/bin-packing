@@ -221,6 +221,11 @@ impl RotationMask3D {
     /// Empty mask. Rejected at validation time.
     pub const NONE: Self = Self(0);
 
+    /// Construct a mask from its raw 6-bit representation.
+    pub(crate) const fn from_bits(bits: u8) -> Self {
+        Self(bits & 0b0011_1111)
+    }
+
     /// Whether this mask contains the given rotation.
     pub fn contains(self, rotation: Rotation3D) -> bool {
         (self.0 & (1 << rotation.bit())) != 0
@@ -353,8 +358,8 @@ pub struct ThreeDSolution {
     /// Comes from a single-stock capacity proof or the conservative
     /// scales in `branch_and_bound`.
     pub lower_bound: Option<f64>,
-    /// Whether the layouts are guillotine-compatible. Set by `regular_grid`, `mixed_slabs`,
-    /// `guillotine_3d*`, and `layer_building_guillotine`.
+    /// True when the solver guarantees that every layout can be separated
+    /// by recursive through-cuts. False leaves cut compatibility unknown.
     pub guillotine: bool,
     /// Number of bins consumed.
     pub bin_count: usize,

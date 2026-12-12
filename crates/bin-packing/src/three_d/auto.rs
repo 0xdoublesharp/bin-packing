@@ -1,21 +1,14 @@
-//! Auto-strategy for 3D bin packing.
+//! Select a 3D layout, stopping early when a complete single-stock
+//! packing reaches a proven minimum bin count.
 //!
-//! Checks grids, mixed slabs and slicing patterns for repeated boxes. A single-stock count
-//! proof can stop the sweep early. Otherwise rank the full ensemble under
-//! [`ThreeDSolution::is_better_than`].
+//! Try regular grids and mixed slabs first. The portfolio considers slicing
+//! patterns and matching faces in permitted orientations. For through-cuts,
+//! it restricts the sweep to guillotine-compatible candidates. Otherwise
+//! it can also run multi-start and local search when multistart runs are enabled.
 //!
-//! **Tier 1 — fast sweep**: six deterministic construction
-//! heuristics are run (in parallel when the `parallel` feature is
-//! enabled) and the best result is kept.
-//!
-//! **Tier 2 — meta sweep** (when `options.multistart_runs > 0`): the
-//! `MultiStart` and `LocalSearch` meta-strategies are added to the
-//! candidate pool.
-//!
-//! If every candidate call errors, the last error is propagated. Otherwise
-//! the best non-erroring result is returned with the winning leaf
-//! algorithm preserved and a diagnostic note added to
-//! `solution.metrics.notes`.
+//! Rank eligible layouts with [`ThreeDSolution::is_better_than`]. A bounded
+//! repair can improve the result if the count remains unproven. Preserve the
+//! winning algorithm and record the search in the solution's diagnostic notes.
 
 use super::common::{build_solution, check_bin_count_cap, volume_u64};
 use super::model::{
@@ -99,7 +92,7 @@ fn solve_portfolio<const HYBRID: bool>(
     let mut stronger = None;
     let mut certify = |s: &mut ThreeDSolution| {
         if lower == 0 || !s.unplaced.is_empty() {
-            return;
+            return lower;
         }
         let count = s.bin_count as u64;
         let bound = if HYBRID && count > lower {
@@ -110,6 +103,7 @@ fn solve_portfolio<const HYBRID: bool>(
         };
         s.exact = count == bound;
         s.lower_bound = Some(bound as f64);
+        bound
     };
     let mut best = None;
     let mut last_error = None;
@@ -147,13 +141,68 @@ fn solve_portfolio<const HYBRID: bool>(
             best = Some(s);
         }
     }
-    for result in run_candidates(remaining, problem, options) {
-        match result {
-            Ok(sol) if eligible(&sol) && best.as_ref().is_none_or(|b| sol.is_better_than(b)) => {
-                best = Some(sol);
+    // Block joins preserve volume. Only a complete packing that meets
+    // the independent bound can stop the ordinary constructors early.
+    let blocks = super::blocks::candidate(problem, options, best.as_ref());
+    if let Some(mut s) = blocks {
+        tried += 1;
+        certify(&mut s);
+        if s.exact {
+            s.metrics.notes.push(format!(
+                "auto: tried {} algorithms, face_blocks reached the bin count bound {}",
+                tried - remaining.len(),
+                s.bin_count
+            ));
+            return Ok(s);
+        }
+        best = Some(s);
+    }
+    // When running sequentially on a single-stock order (`lower > 0`), any complete
+    // packing that hits the proven bound also fixes total_waste_volume and total_cost,
+    // so no later candidate can improve upon it under `ThreeDSolution::is_better_than`.
+    let sequential_early = {
+        #[cfg(feature = "parallel")]
+        {
+            lower > 0 && !crate::parallel::use_parallel()
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            lower > 0
+        }
+    };
+    if sequential_early {
+        let mut ran = tried - remaining.len();
+        for &solver in remaining {
+            ran += 1;
+            match solver(problem, options) {
+                Ok(mut sol) if eligible(&sol) => {
+                    if best.as_ref().is_none_or(|b| sol.is_better_than(b)) {
+                        if sol.unplaced.is_empty() {
+                            certify(&mut sol);
+                        }
+                        let done = sol.exact && sol.unplaced.is_empty();
+                        best = Some(sol);
+                        if done {
+                            tried = ran;
+                            break;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => last_error = Some(e),
             }
-            Ok(_) => {}
-            Err(e) => last_error = Some(e),
+        }
+    } else {
+        for result in run_candidates(remaining, problem, options) {
+            match result {
+                Ok(sol)
+                    if eligible(&sol) && best.as_ref().is_none_or(|b| sol.is_better_than(b)) =>
+                {
+                    best = Some(sol);
+                }
+                Ok(_) => {}
+                Err(e) => last_error = Some(e),
+            }
         }
     }
     let mut sol = best.ok_or_else(|| {
@@ -161,7 +210,19 @@ fn solve_portfolio<const HYBRID: bool>(
             crate::BinPackingError::Unsupported("auto: no compatible candidate succeeded".into())
         })
     })?;
-    certify(&mut sol);
+    let bound = certify(&mut sol);
+    if !sol.exact {
+        let challenger = if options.guillotine_required {
+            super::spaces::guillotine_candidate(problem, options, &sol, bound)
+        } else {
+            super::spaces::candidate(problem, options, &sol, bound)
+        };
+        if let Some(mut next) = challenger {
+            tried += 1;
+            certify(&mut next);
+            sol = next;
+        }
+    }
     let kind = if options.guillotine_required { "guillotine " } else { "" };
     sol.metrics
         .notes

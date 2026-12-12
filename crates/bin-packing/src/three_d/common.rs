@@ -113,12 +113,8 @@ pub(crate) fn check_bin_count_cap(current: usize) -> crate::Result<()> {
     Ok(())
 }
 
-// Ranking lives on `ThreeDSolution::is_better_than(&self, &Self) -> bool`
-// declared in `model.rs`. This matches the 1D and 2D pattern exactly: the
-// comparator takes no `guillotine_required` parameter. The
-// `guillotine_required` filter is enforced one tier up by
-// `auto.rs::solve_auto_guillotine`, which restricts its candidate set to
-// guillotine variants — exactly how `solve_auto_guillotine` works in 2D.
+// The portfolio in auto.rs filters on guillotine compatibility before
+// comparing the eligible layouts with ThreeDSolution::is_better_than.
 
 /// Widening volume helper. `debug_assert!` enforces the cap; release builds
 /// trust the public validator.
