@@ -1,12 +1,14 @@
 //! Indexed contact-anchor construction and bounded polygon-aware beam search.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::rc::Rc;
 
 use geo::{BoundingRect, CoordsIter, Validation};
 
 use super::geometry::{
-    PreparedShape, Role, actual_bounds, anchor_vertices, constraint, covered_by, overlaps,
-    prepare_shape, rectangle_center, transform,
+    PreparedShape, Role, actual_bounds, anchor_vertices, constraint, contact_bounds, covered_by,
+    overlaps, prepare_shape, rectangle_center, transform,
 };
 use super::{
     IrregularLayout, IrregularObjective, IrregularOptions, IrregularPlacement, IrregularProblem,
@@ -223,7 +225,8 @@ fn prepare(problem: &IrregularProblem, options: &IrregularOptions) -> Result<Pre
 #[derive(Clone)]
 struct Placed {
     placement: IrregularPlacement,
-    geometry: PreparedShape,
+    // Sibling beam states share all previously placed, immutable polygons.
+    geometry: Rc<PreparedShape>,
 }
 
 #[derive(Clone)]
@@ -367,6 +370,21 @@ fn push_anchor(anchors: &mut Vec<Point2D>, point: Point2D) {
     }
 }
 
+// Keep the four axial contacts exact. A trigonometric residual on the other
+// axis can put a nominally tangent circle outside the serialized boundary.
+fn circle_directions() -> impl Iterator<Item = (f64, f64)> {
+    (0..8).map(|index| match index {
+        0 => (1.0, 0.0),
+        2 => (0.0, 1.0),
+        4 => (-1.0, 0.0),
+        6 => (0.0, -1.0),
+        _ => {
+            let (sin, cos) = (f64::from(index) * std::f64::consts::FRAC_PI_4).sin_cos();
+            (cos, sin)
+        }
+    })
+}
+
 // Contact generation is O((P + D) * V²) for sampled vertex sets V<=68,
 // followed by sorting. Every acceptance predicate uses the full polygons.
 fn anchors(
@@ -377,8 +395,7 @@ fn anchors(
     boundary_spacing: f64,
 ) -> (Vec<Point2D>, bool) {
     let mut priority = Vec::new();
-    let bounds = actual_bounds(oriented);
-    let container = actual_bounds(&bin.geometry);
+    let (bounds, container) = contact_bounds(oriented, &bin.geometry);
     let width = bounds.width();
     let height = bounds.height();
     for x in [container.min().x + boundary_spacing, container.max().x - boundary_spacing - width] {
@@ -400,8 +417,7 @@ fn anchors(
         if let Some(container) = bin.geometry.circle {
             let radius = container.radius - item.radius - boundary_spacing;
             if radius >= 0.0 {
-                for index in 0..8 {
-                    let (sin, cos) = (f64::from(index) * std::f64::consts::FRAC_PI_4).sin_cos();
+                for (cos, sin) in circle_directions() {
                     push_anchor(
                         &mut priority,
                         Point2D {
@@ -414,13 +430,12 @@ fn anchors(
         }
         for (other, gap) in existing
             .iter()
-            .map(|p| (&p.geometry, options.item_spacing))
+            .map(|p| (p.geometry.as_ref(), options.item_spacing))
             .chain(bin.defects.iter().map(|d| (d, options.defect_spacing)))
         {
             if let Some(other) = other.circle {
-                for index in 0..8 {
-                    let (sin, cos) = (f64::from(index) * std::f64::consts::FRAC_PI_4).sin_cos();
-                    let radius = item.radius + other.radius + gap;
+                let radius = item.radius + other.radius + gap;
+                for (cos, sin) in circle_directions() {
                     push_anchor(
                         &mut priority,
                         Point2D {
@@ -437,6 +452,7 @@ fn anchors(
     omitted |= bin_sampled;
     let mut contacts: Vec<_> = bin_vertices.into_iter().map(|p| (p, boundary_spacing)).collect();
     for other in existing {
+        let (bounds, other_bounds) = contact_bounds(oriented, &other.geometry);
         let (vertices, sampled) = anchor_vertices(&other.geometry);
         omitted |= sampled;
         contacts.extend(vertices.into_iter().map(|p| (p, options.item_spacing)));
@@ -455,12 +471,11 @@ fn anchors(
                 }
             }
         }
-        let other_bounds = actual_bounds(&other.geometry);
         for (x, y) in [
             (other_bounds.max().x + options.item_spacing, other_bounds.min().y),
             (other_bounds.min().x, other_bounds.max().y + options.item_spacing),
-            (other_bounds.min().x - width - options.item_spacing, other_bounds.min().y),
-            (other_bounds.min().x, other_bounds.min().y - height - options.item_spacing),
+            (other_bounds.min().x - bounds.width() - options.item_spacing, other_bounds.min().y),
+            (other_bounds.min().x, other_bounds.min().y - bounds.height() - options.item_spacing),
         ] {
             push_anchor(&mut priority, Point2D { x: x - bounds.min().x, y: y - bounds.min().y });
         }
@@ -488,18 +503,30 @@ fn anchors(
             }
         }
     }
-    points.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
-    points.dedup();
-    priority.extend(points);
-    // Remove translations whose true bounds cannot possibly fit. This cheap
-    // filter does not decide polygon feasibility or discard hole interlocking.
-    priority.retain(|p| {
+    // Count raw proposals against the cap, but sort only plausible contacts.
+    let in_bounds = |p: &Point2D| {
         p.x + bounds.min().x >= container.min().x
             && p.y + bounds.min().y >= container.min().y
             && p.x + bounds.max().x <= container.max().x
             && p.y + bounds.max().y <= container.max().y
-    });
-    (priority, omitted)
+    };
+    points.retain(in_bounds);
+    points.sort_unstable_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
+    points.dedup();
+    // Priority anchors, bin corners, and vertex contacts can all describe
+    // the same move. Keep their first occurrence so duplicate probes cannot
+    // crowd distinct placements out of a bounded beam. Keep one extra move
+    // for truncation reporting, and treat signed zeros as identical.
+    let mut seen = HashSet::new();
+    let key = |v: f64| if v == 0.0 { 0 } else { v.to_bits() };
+    let translations = priority
+        .into_iter()
+        .filter(in_bounds)
+        .chain(points)
+        .filter(|p| seen.insert((key(p.x), key(p.y))))
+        .take(options.max_candidates_per_item + 1)
+        .collect();
+    (translations, omitted)
 }
 
 fn compare_candidates(
@@ -539,7 +566,10 @@ fn compare_candidates(
             let second_cost = cost(second, second_new) / second.capacity.max(1.0);
             first_cost.total_cmp(&second_cost).then_with(|| first_new.cmp(&second_new))
         }
-        _ => first_new.cmp(&second_new).then_with(|| second.capacity.total_cmp(&first.capacity)),
+        _ => first_new
+            .cmp(&second_new)
+            .then_with(|| second.capacity.total_cmp(&first.capacity))
+            .then_with(|| cost(first, first_new).total_cmp(&cost(second, second_new))),
     };
     material
         .then(position)
@@ -626,7 +656,7 @@ fn candidates(
                             rotation_degrees: oriented.angle,
                             mirrored: oriented.mirrored,
                         },
-                        geometry,
+                        geometry: Rc::new(geometry),
                     },
                 };
                 let insertion = retained.partition_point(|other| {
@@ -800,7 +830,7 @@ pub(super) fn solve(
         beam = next;
     }
     let result = finish(&problem, &prepared, options, best, work, construction.spent);
-    validate(&problem, &result)?;
+    validate_prepared(&problem, &prepared, &result)?;
     Ok(result)
 }
 
@@ -810,6 +840,14 @@ fn invalid(reason: &str) -> BinPackingError {
 
 pub(super) fn validate(problem: &IrregularProblem, solution: &IrregularSolution) -> Result<()> {
     let prepared = prepare(problem, &solution.options)?;
+    validate_prepared(problem, &prepared, solution)
+}
+
+fn validate_prepared(
+    problem: &IrregularProblem,
+    prepared: &PreparedProblem,
+    solution: &IrregularSolution,
+) -> Result<()> {
     if solution.algorithm != ALGORITHM
         || solution.unplaced_quantities.len() != problem.demands.len()
         || solution.layouts.len() > prepared.total_quantity
@@ -884,7 +922,7 @@ pub(super) fn validate(problem: &IrregularProblem, solution: &IrregularSolution)
             width = width.max(bounds.max().x - origin.x);
             height = height.max(bounds.max().y - origin.y);
             area += prepared.demands[placement.demand_index].material_area;
-            placed.push(Placed { placement: placement.clone(), geometry });
+            placed.push(Placed { placement: placement.clone(), geometry: Rc::new(geometry) });
         }
         if layout.used_area != area || layout.used_width != width || layout.used_height != height {
             return Err(invalid("layout area or extents disagree with source transforms"));

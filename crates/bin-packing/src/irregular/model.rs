@@ -151,7 +151,7 @@ pub struct IrregularProblem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum IrregularObjective {
-    /// Minimize unplaced copies, then bin count, material cost, and empty area.
+    /// Minimize unplaced copies, then bin count, material cost, and used extents.
     #[default]
     BinCount,
     /// Minimize unplaced copies, then material cost and bin count.

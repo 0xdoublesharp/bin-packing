@@ -232,6 +232,147 @@ mod tests {
     }
 
     #[test]
+    fn coincident_anchors_do_not_consume_distinct_candidate_slots() {
+        let problem = IrregularProblem {
+            bins: vec![IrregularBin { quantity: Some(1), ..bin(rectangle(2.0, 1.0)) }],
+            demands: vec![fixed_demand(rectangle(1.0, 1.0), 2)],
+        };
+        let options = IrregularOptions {
+            max_candidates_per_item: 2,
+            max_states: 0,
+            ..IrregularOptions::default()
+        };
+        let result = assert_valid(&problem, options);
+        assert!(result.feasible);
+        assert_eq!(result.construction_probes, 4);
+        assert_eq!(result.layouts[0].placements[1].x, 1.0);
+    }
+
+    #[test]
+    fn greedy_equal_capacity_stock_prefers_lower_cost() {
+        let problem = IrregularProblem {
+            bins: vec![
+                IrregularBin { cost: 2.0, ..bin(rectangle(1.0, 1.0)) },
+                bin(rectangle(1.0, 1.0)),
+            ],
+            demands: vec![fixed_demand(rectangle(1.0, 1.0), 1)],
+        };
+        let result = assert_valid(
+            &problem,
+            IrregularOptions { max_states: 0, ..IrregularOptions::default() },
+        );
+        assert_eq!(result.layouts[0].bin_index, 1);
+        assert_eq!(result.construction_probes, 2, "one distinct fit per stock");
+    }
+
+    #[test]
+    fn first_circle_anchor_uses_the_polygon_container_clearance() {
+        let problem = IrregularProblem {
+            bins: vec![bin(rectangle(3.0, 3.0))],
+            demands: vec![fixed_demand(circle(0.0, 0.0, 1.0), 1)],
+        };
+        let result = assert_valid(
+            &problem,
+            IrregularOptions {
+                max_candidates_per_item: 1,
+                max_states: 0,
+                ..IrregularOptions::default()
+            },
+        );
+        assert!(result.feasible);
+        let placement = &result.layouts[0].placements[0];
+        assert!(placement.x > 1.0 && placement.y > 1.0);
+    }
+
+    #[test]
+    fn decimal_rectangles_accept_the_requested_gap_but_no_more() {
+        let problem = IrregularProblem {
+            bins: vec![IrregularBin { quantity: Some(1), ..bin(rectangle(0.9, 0.4)) }],
+            demands: vec![fixed_demand(rectangle(0.4, 0.4), 2)],
+        };
+        let mut result = assert_valid(
+            &problem,
+            IrregularOptions { item_spacing: 0.1, ..IrregularOptions::default() },
+        );
+        assert!(result.feasible);
+        assert_eq!(result.layouts[0].placements[1].x, 0.5);
+        result.options.item_spacing = 0.1_f64.next_up();
+        assert!(validate_irregular(&problem, &result).is_err());
+        assert!(!assert_valid(&problem, result.options).feasible);
+
+        let problem = IrregularProblem {
+            bins: vec![bin(rectangle(0.6, 0.6))],
+            demands: vec![fixed_demand(rectangle(0.4, 0.4), 1)],
+        };
+        let mut result = assert_valid(
+            &problem,
+            IrregularOptions { bin_spacing: 0.1, ..IrregularOptions::default() },
+        );
+        assert!(result.feasible);
+        result.options.bin_spacing = 0.1_f64.next_up();
+        assert!(validate_irregular(&problem, &result).is_err());
+        assert!(!assert_valid(&problem, result.options).feasible);
+    }
+
+    #[test]
+    fn decimal_circle_clearances_fit_at_the_limit() {
+        for (outer, radius, item_spacing, offset) in
+            [(0.45, 0.2, 0.1, 0.25), (2.15, 1.0, 0.3, 1.15)]
+        {
+            let problem = IrregularProblem {
+                bins: vec![IrregularBin { quantity: Some(1), ..bin(circle(0.0, 0.0, outer)) }],
+                demands: vec![fixed_demand(circle(0.0, 0.0, radius), 2)],
+            };
+            let mut result = assert_valid(
+                &problem,
+                IrregularOptions { item_spacing, ..IrregularOptions::default() },
+            );
+            assert!(result.feasible);
+            let pair = &result.layouts[0].placements;
+            assert!(pair[0].x == 0.0 || pair[0].y == 0.0);
+            assert_eq!(pair[0].x.abs() + pair[0].y.abs(), offset);
+            assert_eq!((pair[0].x, pair[0].y), (-pair[1].x, -pair[1].y));
+            result.options.item_spacing += 1e-6;
+            assert!(validate_irregular(&problem, &result).is_err());
+        }
+        let problem = IrregularProblem {
+            bins: vec![bin(circle(0.0, 0.0, 0.5))],
+            demands: vec![fixed_demand(circle(0.0, 0.0, 0.4), 1)],
+        };
+        let mut result = assert_valid(
+            &problem,
+            IrregularOptions { bin_spacing: 0.1, ..IrregularOptions::default() },
+        );
+        assert!(result.feasible);
+        result.options.bin_spacing += 1e-6;
+        assert!(validate_irregular(&problem, &result).is_err());
+    }
+
+    #[test]
+    fn even_sub_ulp_spacing_prohibits_circle_tangency() {
+        let problem = IrregularProblem {
+            bins: vec![bin(circle(0.0, 0.0, 2.0))],
+            demands: vec![fixed_demand(circle(0.0, 0.0, 1.0), 2)],
+        };
+        let mut result = assert_valid(&problem, IrregularOptions::default());
+        assert!(result.feasible);
+        assert_eq!(result.layouts.len(), 1);
+        result.options.item_spacing = f64::EPSILON / 4.0;
+        assert!(validate_irregular(&problem, &result).is_err());
+        result.options.item_spacing = 0.0;
+        result.options.bin_spacing = f64::EPSILON / 4.0;
+        assert!(validate_irregular(&problem, &result).is_err());
+
+        let equal = IrregularProblem {
+            bins: vec![bin(circle(0.0, 0.0, 1.0))],
+            demands: vec![fixed_demand(circle(0.0, 0.0, 1.0), 1)],
+        };
+        let mut shifted = assert_valid(&equal, IrregularOptions::default());
+        shifted.layouts[0].placements[0].x = f64::EPSILON / 4.0;
+        assert!(validate_irregular(&equal, &shifted).is_err());
+    }
+
+    #[test]
     fn circles_use_exact_containment_and_tangency_when_both_shapes_are_circles() {
         let same = IrregularProblem {
             bins: vec![bin(circle(5.0, 5.0, 5.0))],

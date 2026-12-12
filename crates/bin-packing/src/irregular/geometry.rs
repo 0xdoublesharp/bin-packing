@@ -140,6 +140,41 @@ mod intersection_tests {
     }
 
     #[test]
+    fn rounding_cannot_hide_missing_clearance() {
+        let centered = |radius| Circle { center: point(0.0, 0.0), radius };
+        for (limit, occupied, gap) in [
+            (1.0, 1.0_f64.next_down(), f64::EPSILON),
+            (100.0, 99.0, 1.0 + 31.0 * f64::EPSILON),
+            (1.0, 1.0, f64::from_bits(1)),
+        ] {
+            assert!(!clears(limit, occupied, gap));
+            assert!(!circles_clear(centered(occupied), centered(limit), gap, true));
+        }
+        let shifted = Circle { center: point(1.5e-16, 0.0), radius: 1.0_f64.next_down() };
+        assert!(!circles_clear(shifted, centered(1.0), 0.0, true));
+        let far = Circle { center: point(100.0, 0.0), radius: 49.0 };
+        assert!(!circles_clear(centered(50.0), far, 1.0 + 31.0 * f64::EPSILON, false));
+        assert!(circles_clear(centered(50.0), far, 1.0, false));
+    }
+
+    #[test]
+    fn decimal_diagonal_tangency_uses_both_center_components() {
+        let displaced = Circle { center: point(0.3, 0.4), radius: 0.2 };
+        let other = Circle { center: point(0.0, 0.0), radius: 0.2 };
+        assert!(circles_clear(displaced, other, 0.1, false));
+        assert!(!circles_clear(displaced, other, 0.1_f64.next_up(), false));
+    }
+
+    #[test]
+    fn circle_area_is_independent_of_distance_from_origin() {
+        let area = |x| {
+            let contour = Contour2D::Circle { center: point(x, 0.0), radius: 0.1 };
+            flatten(&contour, 0.01, &mut 0).expect("valid circle").2
+        };
+        assert_eq!(area(900_000.0), area(0.0));
+    }
+
+    #[test]
     fn circular_and_linear_intersections_handle_separation_and_tangency() {
         let full = |x, radius| {
             arc(point(x + radius, 0.0), point(x + radius, 0.0), point(x, 0.0), false)
@@ -405,6 +440,10 @@ fn primitive_intersections(first: Primitive, second: Primitive) -> Vec<Point2D> 
 fn validate_primitives(primitives: &[Primitive]) -> Result<()> {
     for (index, &first) in primitives.iter().enumerate() {
         for (other_index, &second) in primitives.iter().enumerate().skip(index + 1) {
+            let mut intersections = primitive_intersections(first, second);
+            if intersections.is_empty() {
+                continue;
+            }
             let neighboring =
                 other_index == index + 1 || (index == 0 && other_index + 1 == primitives.len());
             let (a, b) = first.endpoints();
@@ -412,7 +451,6 @@ fn validate_primitives(primitives: &[Primitive]) -> Result<()> {
             let mut shared: Vec<_> = [a, b].into_iter().filter(|p| [c, d].contains(p)).collect();
             shared.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
             shared.dedup();
-            let mut intersections = primitive_intersections(first, second);
             intersections.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
             intersections.dedup();
             if intersections.len() > shared.len() {
@@ -524,7 +562,12 @@ fn flatten(
                     - (end.x - origin.x) * (start.y - origin.y);
             }
             Primitive::Arc { center, delta, .. } => {
-                let radius = distance(start, center);
+                // Recovering a declared radius from (center.x + r) - center.x
+                // loses precision when the source lies far from the origin.
+                let radius = match contour {
+                    Contour2D::Circle { radius, .. } => *radius,
+                    _ => distance(start, center),
+                };
                 for (angle, dx, dy) in [
                     (0.0, 1.0, 0.0),
                     (std::f64::consts::FRAC_PI_2, 0.0, 1.0),
@@ -548,16 +591,13 @@ fn flatten(
                     + radius * radius * delta;
             }
         }
+        // Bound the intermediate buffer too, even for a chain of long arcs.
+        if points.len() > MAX_RING_POINTS {
+            return Err(constraint("shape", "contour approximation exceeds 2048 vertices"));
+        }
     }
-    if points.len() < 3
-        || points.len() > MAX_RING_POINTS
-        || !area.is_finite()
-        || area.abs() <= 1e-14
-    {
-        return Err(constraint(
-            "shape",
-            "contour area is degenerate or approximation exceeds 2048 vertices",
-        ));
+    if points.len() < 3 || !area.is_finite() || area.abs() <= 1e-14 {
+        return Err(constraint("shape", "contour area is degenerate"));
     }
     for &point in &points {
         checked_point(point)?;
@@ -774,9 +814,132 @@ pub(super) fn actual_bounds(shape: &PreparedShape) -> Rect<f64> {
     }
 }
 
+/// Match the geometry used by the pair predicates. In mixed contacts the
+/// conservative envelope of a circle extends beyond its source radius.
+pub(super) fn contact_bounds(
+    first: &PreparedShape,
+    second: &PreparedShape,
+) -> (Rect<f64>, Rect<f64>) {
+    if first.circle.is_some() && second.circle.is_some() {
+        (actual_bounds(first), actual_bounds(second))
+    } else {
+        (first.bounds, second.bounds)
+    }
+}
+
+// Only near contact: compare the shortest round-trip decimal representations
+// on a common integer grid. In particular 0.5 - 0.4 is exactly 0.1 here.
+// Unsupported precision or overflow cannot establish clearance.
+fn decimal_grid<const N: usize>(values: [f64; N]) -> Option<[i128; N]> {
+    if values.iter().all(|v| v.fract() == 0.0) {
+        return Some(values.map(|v| v as i128));
+    }
+    let texts = values.map(|value| value.to_string());
+    let places = |text: &str| text.split_once('.').map_or(0, |(_, digits)| digits.len());
+    let scale = texts.iter().map(|text| places(text)).max()?;
+    let mut scaled = [0; N];
+    for (entry, text) in scaled.iter_mut().zip(texts) {
+        let shift = u32::try_from(scale - places(&text)).ok()?;
+        let digits = text.replace('.', "").parse::<i128>().ok()?;
+        *entry = digits.checked_mul(10_i128.checked_pow(shift)?)?;
+    }
+    Some(scaled)
+}
+
+fn clears(limit: f64, occupied: f64, spacing: f64) -> bool {
+    if spacing == 0.0 {
+        return limit >= occupied;
+    }
+    if limit <= occupied {
+        return false;
+    }
+    // Use the error window only to select arithmetic, never as extra room.
+    let delta = limit - occupied - spacing;
+    let scale = limit.abs() + occupied.abs() + spacing;
+    if delta.abs() > 8.0 * f64::EPSILON * scale
+        || (limit.fract() == 0.0 && occupied.fract() == 0.0 && spacing.fract() == 0.0)
+    {
+        return delta >= 0.0;
+    }
+    decimal_grid([limit, occupied, spacing]).is_some_and(|[end, start, gap]| {
+        start.checked_add(gap).is_some_and(|required| end >= required)
+    })
+}
+
+// For containment the allowed center distance is R - r - gap. For separate
+// discs the minimum distance is R + r + gap. Keep every term separate until
+// the near-contact comparison, including the original center coordinates.
+fn circles_clear(a: Circle, b: Circle, spacing: f64, inside: bool) -> bool {
+    let (p, q) = (a.center, b.center);
+    let distance = distance(p, q);
+    let delta = if inside {
+        b.radius - a.radius - spacing - distance
+    } else {
+        distance - a.radius - b.radius - spacing
+    };
+    let scale = p.x.abs() + p.y.abs() + q.x.abs() + q.y.abs() + a.radius + b.radius + spacing;
+    if delta.abs() > 16.0 * f64::EPSILON * scale {
+        return delta > 0.0;
+    }
+    let Some([ax, ay, bx, by, ra, rb, gap]) =
+        decimal_grid([p.x, p.y, q.x, q.y, a.radius, b.radius, spacing])
+    else {
+        return false;
+    };
+    let Some(margin) = ra.checked_add(gap) else {
+        return false;
+    };
+    let Some(reach) = (if inside { rb.checked_sub(margin) } else { rb.checked_add(margin) })
+        .and_then(|value| u128::try_from(value).ok())
+    else {
+        return false;
+    };
+    let (dx, dy) = (ax.abs_diff(bx), ay.abs_diff(by));
+    if dx == 0 || dy == 0 {
+        return if inside { dx.max(dy) <= reach } else { dx.max(dy) >= reach };
+    }
+    let squared = dx.checked_mul(dx).and_then(|xx| xx.checked_add(dy.checked_mul(dy)?));
+    squared.zip(reach.checked_mul(reach)).is_some_and(
+        |(d2, r2)| {
+            if inside { d2 <= r2 } else { d2 >= r2 }
+        },
+    )
+}
+
+// A validated polygon with four axis-aligned sides, no holes, and no other
+// components coincides with its envelope.
+fn is_rectangle(shape: &PreparedShape) -> bool {
+    let [polygon] = shape.geometry.0.as_slice() else {
+        return false;
+    };
+    let ring = &polygon.exterior().0;
+    polygon.interiors().is_empty()
+        && ring.len() == 5
+        && ring.windows(2).all(|edge| edge[0].x == edge[1].x || edge[0].y == edge[1].y)
+}
+
 pub(super) fn overlaps(first: &PreparedShape, second: &PreparedShape, spacing: f64) -> bool {
     if let (Some(a), Some(b)) = (first.circle, second.circle) {
-        return distance(a.center, b.center) < a.radius + b.radius + spacing;
+        return !circles_clear(a, b, spacing, false);
+    }
+    // A separating axis of the conservative envelopes proves clearance in
+    // O(1). Overlapping bounds still require full polygon and hole predicates.
+    let (a, b) = (first.bounds, second.bounds);
+    if clears(a.min().x, b.max().x, spacing)
+        || clears(b.min().x, a.max().x, spacing)
+        || clears(a.min().y, b.max().y, spacing)
+        || clears(b.min().y, a.max().y, spacing)
+    {
+        return false;
+    }
+    // If projections overlap on either axis, the other axis gives the exact
+    // rectangle distance. Avoid undoing its decimal comparison in geo.
+    if ((a.min().x <= b.max().x && b.min().x <= a.max().x)
+        || (a.min().y <= b.max().y && b.min().y <= a.max().y))
+        && is_rectangle(first)
+        && is_rectangle(second)
+    {
+        return true;
     }
     if first.geometry.relate(&second.geometry).get(CoordPos::Inside, CoordPos::Inside)
         == Dimensions::TwoDimensional
@@ -788,7 +951,14 @@ pub(super) fn overlaps(first: &PreparedShape, second: &PreparedShape, spacing: f
 
 pub(super) fn covered_by(item: &PreparedShape, bin: &PreparedShape, spacing: f64) -> bool {
     if let (Some(item), Some(bin)) = (item.circle, bin.circle) {
-        return distance(item.center, bin.center) + item.radius + spacing <= bin.radius;
+        return circles_clear(item, bin, spacing, true);
+    }
+    if is_rectangle(bin) {
+        let (a, b) = (item.bounds, bin.bounds);
+        return clears(a.min().x, b.min().x, spacing)
+            && clears(a.min().y, b.min().y, spacing)
+            && clears(b.max().x, a.max().x, spacing)
+            && clears(b.max().y, a.max().y, spacing);
     }
     bin.geometry.relate(&item.geometry).is_covers()
         && (spacing == 0.0 || Euclidean.distance(&bin.boundary, &item.geometry) >= spacing)

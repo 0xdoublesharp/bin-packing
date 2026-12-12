@@ -65,6 +65,16 @@ distance to defect material. Effective boundary clearance is the maximum of
 holes, and component boundaries. Contact at zero spacing is allowed, but material
 interior overlap is rejected.
 
+Clearance limits are inclusive. For example, two 0.4-wide rectangles fit
+side by side in a 0.9-wide bin with a 0.1 gap. Near a limit, circle pairs,
+separating envelope axes, and rectangular bin boundaries use the shortest
+round-trip decimal values of the computed coordinates, radii, and gaps.
+These comparisons use checked integer arithmetic on a common decimal scale.
+When the scaled values or squared distances exceed the available 128-bit
+range, the comparison cannot certify clearance. Rescale very fine geometry
+if this rules out a tight fit. Other polygon contacts, including holes and
+concave boundaries, use floating-point geometry predicates.
+
 ## Conservative curves
 
 Each source arc is sampled with maximum chord deviation of
@@ -78,7 +88,9 @@ need a smaller tolerance or rescaled coordinates.
 
 When both interacting shapes use a single `Circle` contour without holes, containment,
 spacing, and non-overlap use their original centers and radii analytically.
-Equal circles therefore fit exactly, and circle-to-circle tangency is allowed.
+Equal circles fit exactly when concentric and boundary spacing is zero.
+Positive spacing excludes tangency even if adding that spacing leaves the
+floating-point radius unchanged.
 Mixed circle/polygon or composite-shape predicates use conservative geometry.
 Reported circle bounds use the original radius; other bounds use the conservative
 envelope. Material area always refers to the original source geometry.
@@ -127,9 +139,9 @@ from baseline work, and both counters appear in the result.
 Each orientation/bin pair generates at most 16,384 raw vertex-contact proposals
 before sorting, in addition to explicit bin, hole, neighbor, and circle anchors.
 Contact enumeration samples at most 64 contour vertices, adds bound
-corners, and evaluates at most `max_candidates_per_item` translations for that
-pair. Full geometry, including every hole and component, remains in all
-acceptance predicates. `search_truncated` records omitted proposals, sampled
+corners, and evaluates at most `max_candidates_per_item` distinct translations
+for that pair. Repeated anchors share one probe. Every acceptance check
+accounts for all holes and components. `search_truncated` records omitted proposals, sampled
 vertices/angles, retained-state limits, or exhausted effort. Its absence is not
 an optimality certificate: contact-based translation enumeration itself is a
 heuristic. No result claims global optimality or proves general infeasibility.
