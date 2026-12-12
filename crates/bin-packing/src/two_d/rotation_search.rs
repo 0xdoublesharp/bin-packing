@@ -9,7 +9,7 @@ use rand::{RngCore, SeedableRng, rngs::SmallRng};
 
 use crate::Result;
 
-use super::maxrects::{self, MaxRectsStrategy};
+use super::maxrects::{self, ImprovementSearch, MaxRectsStrategy};
 use super::model::{ItemInstance2D, TwoDOptions, TwoDProblem, TwoDSolution};
 
 /// Identifies the distinct rotatable demand types. A demand type is rotatable
@@ -69,23 +69,56 @@ pub(super) fn solve_rotation_search(
     // Larger searches use the caller's sampled run budget.
     let exhaustive = k <= options.auto_rotation_search_max_types.min(16);
     let runs = if exhaustive { 1usize << k } else { options.multistart_runs.max(1) };
+    // Score whole subtrees with shared sheet geometry, then materialize
+    // just the winner using the same mask, labels and metrics as before.
+    let winner = exhaustive
+        .then(|| maxrects::winning_mask(problem, &rotatable, options.min_usable_side))
+        .flatten();
+    // A random mask can otherwise miss every complete layout, even
+    // with unlimited stock. Fix forced bits without shifting any other
+    // seeded choices. Keep the exhaustive mask indices and capped-stock
+    // shortage ranking unchanged.
+    let mut forced = Vec::new();
+    if !exhaustive
+        && let [sheet] = problem.sheets.as_slice()
+        && sheet.quantity.is_none_or(|q| q >= problem.demands.iter().map(|d| d.quantity).sum())
+    {
+        for (bit, &index) in rotatable.iter().enumerate() {
+            let d = &problem.demands[index];
+            let normal = d.width <= sheet.width && d.height <= sheet.height;
+            let rotated = d.height <= sheet.width && d.width <= sheet.height;
+            if normal != rotated {
+                forced.push((bit, rotated));
+            }
+        }
+    }
+    let trials = if winner.is_some() { 1 } else { runs };
     let base_seed = options.seed.unwrap_or(0x524F_5441_5445_5253);
     let mut best: Option<TwoDSolution> = None;
     let mut last_error = None;
 
     // Retain at most 32 completed candidates, instead of every assignment's
     // layouts. Ordered batches preserve deterministic tie and error selection.
-    for start in (0..runs).step_by(32) {
-        let count = (runs - start).min(32);
+    for start in (0..trials).step_by(32) {
+        let count = (trials - start).min(32);
         let results = crate::parallel::par_map_indexed(count, |offset| {
-            let run = start + offset;
-            let mask = if exhaustive {
+            let run = winner.unwrap_or(start + offset);
+            let mut mask = if exhaustive {
                 vec![run as u64]
             } else {
                 let mut rng =
                     SmallRng::seed_from_u64(crate::parallel::iteration_seed(base_seed, run));
                 (0..k.div_ceil(64)).map(|_| rng.next_u64()).collect()
             };
+            for &(bit, rotated) in &forced {
+                let word = &mut mask[bit / 64];
+                let flag = 1u64 << (bit % 64);
+                if rotated {
+                    *word |= flag;
+                } else {
+                    *word &= !flag;
+                }
+            }
             let mut items = apply_rotation_mask(problem, &rotatable, &mask);
             maxrects::sort_items_descending(&mut items);
             maxrects::pack_with_order(
@@ -123,6 +156,116 @@ pub(super) fn solve_rotation_search(
             )
         })),
     }
+}
+
+/// Incumbent-pruned rotation search used by `solve_auto` on large single-stock
+/// problems: skips completely if `incumbent_sheets <= lower_bound`, searches
+/// strictly for fewer sheets, and stops upon hitting `lower_bound`.
+pub(super) fn solve_rotation_search_for_auto(
+    problem: &TwoDProblem,
+    options: &TwoDOptions,
+    incumbent_sheets: usize,
+    lower_bound: usize,
+) -> Option<TwoDSolution> {
+    if incumbent_sheets <= lower_bound.max(1) {
+        return None;
+    }
+    let rotatable = rotatable_demand_indices(problem);
+    let k = rotatable.len();
+    if k == 0 {
+        return None;
+    }
+    let exhaustive = k <= options.auto_rotation_search_max_types.min(16);
+    if exhaustive {
+        match maxrects::winning_mask_improving(
+            problem,
+            &rotatable,
+            options.min_usable_side,
+            incumbent_sheets,
+            lower_bound,
+        ) {
+            ImprovementSearch::Found(run) => {
+                let mask = vec![run as u64];
+                let mut items = apply_rotation_mask(problem, &rotatable, &mask);
+                maxrects::sort_items_descending(&mut items);
+                let mut sol = maxrects::pack_with_order(
+                    problem,
+                    options,
+                    &items,
+                    "rotation_search",
+                    run + 1,
+                    MaxRectsStrategy::BestAreaFit,
+                )
+                .ok()?;
+                sol.metrics
+                    .notes
+                    .push(format!("incumbent-pruned rotation search over {k} rotatable types"));
+                return Some(sol);
+            }
+            ImprovementSearch::ProvedNone => return None,
+            ImprovementSearch::Unsupported => {}
+        }
+    }
+    let runs = if exhaustive { 1usize << k } else { options.multistart_runs.max(1) };
+    let mut forced = Vec::new();
+    if !exhaustive
+        && let [sheet] = problem.sheets.as_slice()
+        && sheet.quantity.is_none_or(|q| q >= problem.demands.iter().map(|d| d.quantity).sum())
+    {
+        for (bit, &index) in rotatable.iter().enumerate() {
+            let d = &problem.demands[index];
+            let normal = d.width <= sheet.width && d.height <= sheet.height;
+            let rotated = d.height <= sheet.width && d.width <= sheet.height;
+            if normal != rotated {
+                forced.push((bit, rotated));
+            }
+        }
+    }
+    let base_seed = options.seed.unwrap_or(0x524F_5441_5445_5253);
+    let mut best_sheets = incumbent_sheets;
+    let mut best_mask: Option<(usize, Vec<u64>)> = None;
+    for run in 0..runs {
+        let mut mask = if exhaustive {
+            vec![run as u64]
+        } else {
+            let mut rng = SmallRng::seed_from_u64(crate::parallel::iteration_seed(base_seed, run));
+            (0..k.div_ceil(64)).map(|_| rng.next_u64()).collect()
+        };
+        for &(bit, rotated) in &forced {
+            let word = &mut mask[bit / 64];
+            let flag = 1u64 << (bit % 64);
+            if rotated {
+                *word |= flag;
+            } else {
+                *word &= !flag;
+            }
+        }
+        let mut items = apply_rotation_mask(problem, &rotatable, &mask);
+        maxrects::sort_items_descending(&mut items);
+        if let Some(cnt) = maxrects::pack_count_only(problem, &items, best_sheets)
+            && cnt < best_sheets
+        {
+            best_sheets = cnt;
+            best_mask = Some((run, mask));
+            if best_sheets <= lower_bound.max(1) {
+                break;
+            }
+        }
+    }
+    let (run, mask) = best_mask?;
+    let mut items = apply_rotation_mask(problem, &rotatable, &mask);
+    maxrects::sort_items_descending(&mut items);
+    let mut sol = maxrects::pack_with_order(
+        problem,
+        options,
+        &items,
+        "rotation_search",
+        run + 1,
+        MaxRectsStrategy::BestAreaFit,
+    )
+    .ok()?;
+    sol.metrics.notes.push(format!("incumbent-pruned rotation search over {k} rotatable types"));
+    Some(sol)
 }
 
 /// Bounded mixed counts and orders. Count assignments constrain each individual
@@ -231,4 +374,213 @@ pub(super) fn solve_mixed_rotations(
     best.metrics.explored_states = baseline_states.saturating_add(trials);
     best.metrics.notes.push(format!("opt-in mixed rotations: {assignment_count} count assignments, {trials} packing/order trials, {rejected} rejected layouts; exhaustive count vectors={exhaustive_counts}; placement/order coverage is heuristic; baseline retained unless improved"));
     bounded_search::restore(&problem, &indexed, best)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::two_d::{RectDemand2D, Sheet2D};
+
+    #[test]
+    fn sampled_masks_force_fitting_orientation_across_words() {
+        let problem = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "sheet".into(),
+                width: 11,
+                height: 5,
+                kerf: 1,
+                edge_kerf_relief: true,
+                cost: 1.0,
+                quantity: None,
+            }],
+            demands: (0..129)
+                .map(|i| {
+                    let (width, height) = if i % 2 == 0 { (6, 5) } else { (5, 6) };
+                    RectDemand2D {
+                        width,
+                        height,
+                        can_rotate: true,
+                        name: i.to_string(),
+                        quantity: 1,
+                    }
+                })
+                .collect(),
+        };
+        let opts = TwoDOptions { multistart_runs: 1, ..Default::default() };
+        let s = solve_rotation_search(&problem, &opts).expect("one feasible trial");
+        assert!(s.unplaced.is_empty());
+        assert_eq!(s.sheet_count, 129);
+        assert!(
+            s.layouts.iter().flat_map(|l| &l.placements).all(|p| (p.width, p.height) == (6, 5))
+        );
+    }
+
+    #[test]
+    fn fallback_stops_at_the_bound_without_claiming_a_full_sample() {
+        // More than 32 rows bypass the shared mask tree. The first of the
+        // two possible orientations already packs all pieces on one sheet.
+        let problem = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "sheet".into(),
+                width: 34,
+                height: 1,
+                kerf: 0,
+                edge_kerf_relief: false,
+                cost: 1.0,
+                quantity: None,
+            }],
+            demands: (0..33)
+                .map(|i| RectDemand2D {
+                    name: i.to_string(),
+                    width: if i == 0 { 2 } else { 1 },
+                    height: 1,
+                    can_rotate: i == 0,
+                    quantity: 1,
+                })
+                .collect(),
+        };
+        let solution = solve_rotation_search_for_auto(&problem, &TwoDOptions::default(), 2, 1)
+            .expect("first orientation meets the count bound");
+        assert_eq!(solution.sheet_count, 1);
+        assert!(solution.unplaced.is_empty());
+        assert!(solution.metrics.notes.iter().all(|note| !note.contains("sampled")));
+    }
+
+    #[test]
+    fn cache_recycles_sheet_ids_across_branches() {
+        // All 4,096 assignments fit. The full tree has 8,191 nodes,
+        // exceeding the 4,096 cache watermark. Only the very last assignment
+        // fills a 24 x 1 strip and leaves a 24 x 24 reusable offcut.
+        let mut problem = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "stock".into(),
+                width: 24,
+                height: 25,
+                kerf: 0,
+                edge_kerf_relief: false,
+                quantity: None,
+                cost: 1.0,
+            }],
+            demands: (0..12)
+                .map(|i| RectDemand2D {
+                    name: i.to_string(),
+                    width: 1,
+                    height: 2,
+                    quantity: 1,
+                    can_rotate: true,
+                })
+                .collect(),
+        };
+        let bits = rotatable_demand_indices(&problem);
+        let options = TwoDOptions::default();
+        assert_eq!(maxrects::winning_mask(&problem, &bits, options.min_usable_side), Some(4095));
+        let cached = solve_rotation_search(&problem, &options).expect("cached sweep");
+        assert_eq!(cached.max_usable_drop_area, 576);
+        // Inventory forces the independent mask sweep without changing
+        // any placement, because no assignment needs a second sheet.
+        problem.sheets[0].quantity = Some(1);
+        assert!(maxrects::winning_mask(&problem, &bits, options.min_usable_side).is_none());
+        let reference = solve_rotation_search(&problem, &options).expect("full sweep");
+        assert_eq!(cached.layouts, reference.layouts);
+        assert_eq!(cached.metrics.iterations, reference.metrics.iterations);
+
+        // The first row fills two 3x3 grids and leaves one copy on a
+        // third sheet. Roll back eight parent edges before branching.
+        problem.sheets[0] = Sheet2D {
+            width: 13,
+            height: 13,
+            kerf: 1,
+            edge_kerf_relief: true,
+            quantity: None,
+            ..problem.sheets[0].clone()
+        };
+        problem.demands.push(RectDemand2D {
+            name: "grid".into(),
+            width: 4,
+            height: 4,
+            quantity: 19,
+            can_rotate: false,
+        });
+        let bits = rotatable_demand_indices(&problem);
+        assert!(maxrects::winning_mask(&problem, &bits, 0).is_some());
+        let batched = solve_rotation_search(&problem, &options).expect("cached partial sheet");
+        assert_eq!(batched.layouts[0].placements.len(), 9);
+        assert_eq!(batched.layouts[1].placements.len(), 9);
+        problem.sheets[0].quantity = Some(29);
+        assert!(maxrects::winning_mask(&problem, &bits, 0).is_none());
+        let ordinary = solve_rotation_search(&problem, &options).expect("independent trials");
+        assert_eq!(batched.layouts, ordinary.layouts);
+        assert_eq!(batched.metrics.iterations, ordinary.metrics.iterations);
+    }
+
+    #[test]
+    fn cached_prefixes_match_independent_masks_including_offcuts_and_ties() {
+        // Include transposed equal-area parts, fixed rows, duplicate names,
+        // a forced rotation and relief overhang. Bit order differs from area order.
+        for seed in 0..48 {
+            let mut problem = TwoDProblem {
+                sheets: vec![Sheet2D {
+                    name: "stock".into(),
+                    width: 19,
+                    height: 13,
+                    kerf: seed % 3,
+                    edge_kerf_relief: seed % 2 == 0,
+                    quantity: None,
+                    cost: 1.7,
+                }],
+                demands: [
+                    (5, 4),
+                    (4, 5),
+                    (7, 2),
+                    (9, 10),
+                    (3, 3),
+                    (2, 6 + seed % 11),
+                    (1 + seed % 8, 4 + seed % 6),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(j, (width, height))| RectDemand2D {
+                    name: format!("part-{}", j % 3),
+                    width,
+                    height,
+                    can_rotate: j != 2,
+                    quantity: 1 + (seed as usize + j) % 4,
+                })
+                .collect(),
+            };
+            let options = TwoDOptions { min_usable_side: seed % 7, ..Default::default() };
+            let bits = rotatable_demand_indices(&problem);
+            let mut best: Option<TwoDSolution> = None;
+            for mask in 0..(1usize << bits.len()) {
+                let mut items = apply_rotation_mask(&problem, &bits, &[mask as u64]);
+                maxrects::sort_items_descending(&mut items);
+                let solution = maxrects::pack_with_order(
+                    &problem,
+                    &options,
+                    &items,
+                    "rotation_search",
+                    mask + 1,
+                    MaxRectsStrategy::BestAreaFit,
+                )
+                .expect("mask");
+                if best.as_ref().is_none_or(|b| solution.is_better_than(b)) {
+                    best = Some(solution);
+                }
+            }
+            let expected = best.expect("winning mask");
+            assert_eq!(
+                maxrects::winning_mask(&problem, &bits, options.min_usable_side),
+                Some(expected.metrics.iterations - 1),
+                "seed {seed}"
+            );
+            let actual = solve_rotation_search(&problem, &options).expect("cached replay");
+            assert_eq!(actual.layouts, expected.layouts, "seed {seed}");
+            assert_eq!(actual.metrics.iterations, expected.metrics.iterations);
+            problem.sheets[0].quantity = Some(1);
+            assert!(maxrects::winning_mask(&problem, &bits, 0).is_none());
+            problem.sheets[0].quantity = None;
+            problem.sheets[0].cost = f64::MAX;
+            assert!(maxrects::winning_mask(&problem, &bits, 0).is_none());
+        }
+    }
 }

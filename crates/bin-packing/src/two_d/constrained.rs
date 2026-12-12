@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{ItemInstance2D, Rect, union_area};
+use super::model::{ItemInstance2D, Rect, gcd, union_area};
 use super::{Placement2D, SheetLayout2D, SolverMetrics2D, TwoDProblem, TwoDSolution};
 use crate::axis::{end_with_gap_at_most, fits_trimmed_axis};
 use crate::{BinPackingError, Result};
@@ -897,13 +897,6 @@ impl AllocationCollector<'_> {
             }
         }
     }
-}
-
-fn gcd(mut left: u32, mut right: u32) -> u32 {
-    while right != 0 {
-        (left, right) = (right, left % right);
-    }
-    left
 }
 
 fn canonical_quantum(problem: &ConstrainedProblem2D, stock: usize) -> u32 {

@@ -106,11 +106,27 @@ mod tests {
             let o = TwoDOptions { guillotine_required: true, seed: Some(13), ..Default::default() };
             let old = solve_auto_guillotine(&p, &o).expect("original ensemble");
             assert_eq!(old.sheet_count, 10);
+            let pattern = challenger(&p, &o, Some(&old)).expect("unit-depth pattern");
+            assert_eq!(pattern.algorithm, "slicing_patterns");
+            assert_eq!(pattern.sheet_count, 9);
+            validate_solution(&p, &pattern).expect("pattern geometry");
+            plan_cuts(&pattern, &Default::default()).expect("pattern cut plan");
             for required in [true, false] {
                 let new =
                     solve_2d(p.clone(), TwoDOptions { guillotine_required: required, ..o.clone() })
                         .expect("auto");
-                assert_eq!(new.algorithm, "slicing_patterns");
+                // The additional slicing search can win an unrestricted
+                // tie by consolidating the offcuts of the same nine sheets.
+                if !required && k < 2 {
+                    assert_eq!(new.algorithm, "adaptive_spaces_2d");
+                    assert_eq!(new.max_usable_drop_area, pattern.max_usable_drop_area);
+                    assert!(
+                        new.total_sum_sq_usable_drop_areas > pattern.total_sum_sq_usable_drop_areas
+                    );
+                } else {
+                    assert_eq!(new.algorithm, "slicing_patterns");
+                }
+                assert!(!pattern.is_better_than(&new));
                 assert!(new.guillotine && new.unplaced.is_empty());
                 assert_eq!(new.sheet_count, 9);
                 validate_solution(&p, &new).expect("orientation, inventory, kerf and geometry");

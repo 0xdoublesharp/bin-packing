@@ -4,14 +4,15 @@ use std::rc::Rc;
 use crate::Result;
 
 use super::model::{
-    ItemInstance2D, Placement2D, Rect, SolverMetrics2D, TwoDOptions, TwoDProblem, TwoDSolution,
-    projected_fresh_sheet_fit_count,
+    FreeBounds, ItemInstance2D, Placement2D, Rect, SolverMetrics2D, TwoDOptions, TwoDProblem,
+    TwoDSolution, projected_fresh_sheet_fit_count,
 };
 
 #[derive(Debug, Clone)]
 struct SheetState {
     stock_index: usize,
     free_rects: Vec<Rect>,
+    bounds: FreeBounds,
     placements: Vec<Placed>,
 }
 
@@ -30,6 +31,7 @@ struct BeamState {
     usage_counts: Vec<usize>,
     unplaced: Vec<usize>,
     score: Score,
+    first_possible_sheet: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -99,9 +101,11 @@ impl Proposal {
         let index = split.stock_or_free_index;
         if split.sheet_index == child.sheets.len() {
             child.usage_counts[index] = child.usage_counts[index].saturating_add(1);
+            let free_rects: Vec<_> = split.children.iter().flatten().copied().collect();
             child.sheets.push(Rc::new(SheetState {
                 stock_index: index,
-                free_rects: split.children.iter().flatten().copied().collect(),
+                bounds: FreeBounds::of(&free_rects),
+                free_rects,
                 placements: vec![split.placed],
             }));
         } else {
@@ -110,6 +114,7 @@ impl Proposal {
             let sheet = Rc::make_mut(&mut child.sheets[split.sheet_index]);
             sheet.free_rects.remove(index);
             sheet.free_rects.extend(split.children.iter().flatten().copied());
+            sheet.bounds = FreeBounds::of(&sheet.free_rects);
             sheet.placements.push(split.placed);
         }
     }
@@ -213,6 +218,48 @@ pub(super) fn solve_guillotine_min_area_split(
     )
 }
 
+pub(super) fn solve_guillotine_fast_llas(
+    problem: &TwoDProblem,
+    options: &TwoDOptions,
+) -> Result<TwoDSolution> {
+    let fast = TwoDOptions { beam_width: 1, ..options.clone() };
+    solve_with_strategy(
+        problem,
+        &fast,
+        GuillotineStrategy::BestAreaFit,
+        SplitHeuristic::LongerLeftoverAxis,
+        "guillotine_longer_leftover_axis",
+    )
+}
+
+pub(super) fn solve_guillotine_fast_bssf(
+    problem: &TwoDProblem,
+    options: &TwoDOptions,
+) -> Result<TwoDSolution> {
+    let fast = TwoDOptions { beam_width: 1, ..options.clone() };
+    solve_with_strategy(
+        problem,
+        &fast,
+        GuillotineStrategy::BestShortSideFit,
+        SplitHeuristic::BeamBoth,
+        "guillotine_best_short_side_fit",
+    )
+}
+
+pub(super) fn solve_guillotine_fast_max_area(
+    problem: &TwoDProblem,
+    options: &TwoDOptions,
+) -> Result<TwoDSolution> {
+    let fast = TwoDOptions { beam_width: 1, ..options.clone() };
+    solve_with_strategy(
+        problem,
+        &fast,
+        GuillotineStrategy::BestAreaFit,
+        SplitHeuristic::MaxAreaSplit,
+        "guillotine_max_area_split",
+    )
+}
+
 pub(super) fn solve_guillotine_max_area_split(
     problem: &TwoDProblem,
     options: &TwoDOptions,
@@ -252,21 +299,43 @@ fn solve_with_strategy(
     let iterations = items.len();
     let mut proposals = Vec::new();
     let mut uses = Vec::new();
-    let mut candidates = Vec::with_capacity(CANDIDATE_LIMIT);
+    let mut parent_had_reuse = Vec::new();
+    let cand_limit = if width == 1 && split_heuristic != SplitHeuristic::BeamBoth {
+        1
+    } else if width == 1 {
+        2
+    } else {
+        CANDIDATE_LIMIT
+    };
+    let mut candidates = Vec::with_capacity(cand_limit);
+    let mut previous_geom: Option<(u32, u32, bool, Option<bool>)> = None;
+    let mut fresh_proj_cache: Vec<[Option<usize>; 2]> = vec![[None; 2]; problem.sheets.len()];
+    let rule = (strategy, split_heuristic, cand_limit);
     for (item_index, item) in items.iter().enumerate() {
+        let geom = (item.width, item.height, item.can_rotate, item.fixed_rotation);
+        if previous_geom != Some(geom) {
+            for state in &mut beam {
+                state.first_possible_sheet = 0;
+            }
+            previous_geom = Some(geom);
+        }
+        fresh_proj_cache.fill([None; 2]);
         explored_states = explored_states.saturating_add(beam.len());
         proposals.clear();
+        parent_had_reuse.clear();
+        parent_had_reuse.resize(beam.len(), false);
         for (parent, state) in beam.iter().enumerate() {
             candidates.clear();
-            enumerate_candidates(
+            let had_reuse = enumerate_candidates(
                 problem,
                 state,
                 item,
-                strategy,
-                split_heuristic,
+                rule,
                 &items[item_index + 1..],
+                &mut fresh_proj_cache,
                 &mut candidates,
             );
+            parent_had_reuse[parent] = had_reuse;
             if candidates.is_empty() {
                 let score = Score { unplaced: state.score.unplaced + 1, ..state.score };
                 proposals.push(Proposal { parent, sequence: proposals.len(), score, split: None });
@@ -299,12 +368,19 @@ fn solve_with_strategy(
         for proposal in &proposals {
             let parent = proposal.parent;
             uses[parent] -= 1;
+            let parent_sheets = beam[parent].sheets.len();
+            let had_reuse = parent_had_reuse[parent];
             let mut child = if uses[parent] == 0 {
                 std::mem::take(&mut beam[parent])
             } else {
                 beam[parent].clone()
             };
+            let opened_fresh =
+                proposal.split.as_ref().is_some_and(|s| s.sheet_index == parent_sheets);
             proposal.apply(&mut child, item_index);
+            if opened_fresh && !had_reuse {
+                child.first_possible_sheet = parent_sheets;
+            }
             next.push(child);
         }
         beam = next;
@@ -373,12 +449,16 @@ fn enumerate_candidates(
     problem: &TwoDProblem,
     state: &BeamState,
     item: &ItemInstance2D,
-    strategy: GuillotineStrategy,
-    split_heuristic: SplitHeuristic,
+    rule: (GuillotineStrategy, SplitHeuristic, usize),
     remaining_items: &[ItemInstance2D],
+    fresh_proj_cache: &mut [[Option<usize>; 2]],
     candidates: &mut Vec<Candidate>,
-) {
-    for (sheet_index, sheet) in state.sheets.iter().enumerate() {
+) -> bool {
+    let (strategy, split_heuristic, cand_limit) = rule;
+    for (sheet_index, sheet) in state.sheets.iter().enumerate().skip(state.first_possible_sheet) {
+        if !sheet.bounds.permits(item) {
+            continue;
+        }
         for (free_index, free_rect) in sheet.free_rects.iter().enumerate() {
             for (width, height, rotated) in item.orientations_on(&problem.sheets[sheet.stock_index])
             {
@@ -397,6 +477,7 @@ fn enumerate_candidates(
                     .max(free_rect.height.saturating_sub(height));
                 push_split_candidates(
                     candidates,
+                    cand_limit,
                     strategy,
                     free_rect.width,
                     free_rect.height,
@@ -420,49 +501,60 @@ fn enumerate_candidates(
         }
     }
 
+    let had_reuse = !candidates.is_empty();
     // Reuse precedes every fresh-sheet candidate in compare_candidates.
-    if candidates.len() == CANDIDATE_LIMIT {
-        return;
+    if candidates.len() == cand_limit {
+        return had_reuse;
     }
+    let mut fresh_options: Vec<(usize, u32, u32, bool)> =
+        Vec::with_capacity(problem.sheets.len() * 2);
     for (stock_index, stock) in problem.sheets.iter().enumerate() {
         if stock.quantity.map(|quantity| state.usage_counts[stock_index] < quantity).unwrap_or(true)
         {
-            let (eff_w, eff_h) = crate::two_d::model::effective_bounds(stock);
             for (width, height, rotated) in item.orientations_on(stock) {
-                let waste =
-                    u64::from(eff_w) * u64::from(eff_h) - u64::from(width) * u64::from(height);
-                let short_side_fit = eff_w.saturating_sub(width).min(eff_h.saturating_sub(height));
-                let long_side_fit = eff_w.saturating_sub(width).max(eff_h.saturating_sub(height));
-                push_split_candidates(
-                    candidates,
-                    strategy,
-                    eff_w,
-                    eff_h,
-                    split_heuristic,
-                    Candidate {
-                        sheet_index: state.sheets.len(),
-                        stock_or_free_index: stock_index,
-                        width,
-                        height,
-                        rotated,
-                        split_axis: SplitAxis::Horizontal,
-                        opens_new_sheet: true,
-                        projected_fit_count: projected_fresh_sheet_fit_count(
-                            problem,
-                            stock,
-                            width,
-                            height,
-                            remaining_items,
-                        ),
-                        waste,
-                        short_side_fit,
-                        long_side_fit,
-                        incremental_cost: stock.cost,
-                    },
-                );
+                fresh_options.push((stock_index, width, height, rotated));
             }
         }
     }
+    let need_projection = fresh_options.len() > 1;
+    for (stock_index, width, height, rotated) in fresh_options {
+        let stock = &problem.sheets[stock_index];
+        let (eff_w, eff_h) = crate::two_d::model::effective_bounds(stock);
+        let waste = u64::from(eff_w) * u64::from(eff_h) - u64::from(width) * u64::from(height);
+        let short_side_fit = eff_w.saturating_sub(width).min(eff_h.saturating_sub(height));
+        let long_side_fit = eff_w.saturating_sub(width).max(eff_h.saturating_sub(height));
+        let projected_fit_count = if need_projection {
+            let slot = &mut fresh_proj_cache[stock_index][usize::from(rotated)];
+            *slot.get_or_insert_with(|| {
+                projected_fresh_sheet_fit_count(problem, stock, width, height, remaining_items)
+            })
+        } else {
+            0
+        };
+        push_split_candidates(
+            candidates,
+            cand_limit,
+            strategy,
+            eff_w,
+            eff_h,
+            split_heuristic,
+            Candidate {
+                sheet_index: state.sheets.len(),
+                stock_or_free_index: stock_index,
+                width,
+                height,
+                rotated,
+                split_axis: SplitAxis::Horizontal,
+                opens_new_sheet: true,
+                projected_fit_count,
+                waste,
+                short_side_fit,
+                long_side_fit,
+                incremental_cost: stock.cost,
+            },
+        );
+    }
+    had_reuse
 }
 
 // A stable six-best insertion costs constant space and time per offered
@@ -470,6 +562,7 @@ fn enumerate_candidates(
 // before vertical when both split directions are enabled.
 fn push_split_candidates(
     candidates: &mut Vec<Candidate>,
+    cand_limit: usize,
     strategy: GuillotineStrategy,
     free_width: u32,
     free_height: u32,
@@ -480,8 +573,8 @@ fn push_split_candidates(
         let candidate = Candidate { split_axis, ..base };
         let pos = candidates
             .partition_point(|old| !compare_candidates(strategy, old, &candidate).is_gt());
-        if pos < CANDIDATE_LIMIT {
-            candidates.truncate(CANDIDATE_LIMIT - 1);
+        if pos < cand_limit {
+            candidates.truncate(cand_limit - 1);
             candidates.insert(pos, candidate);
         }
     };

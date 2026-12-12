@@ -4,6 +4,7 @@
 
 use std::cmp::Reverse;
 
+use super::model::gcd;
 use super::{Placement2D, SolverMetrics2D, TwoDOptions, TwoDProblem, TwoDSolution, cut_plan};
 use crate::axis::area_u64;
 
@@ -70,13 +71,6 @@ impl Profile {
         }
         next
     }
-}
-
-fn gcd(mut a: u32, mut b: u32) -> u32 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
 }
 
 // Bit j represents a possible occupied length j on short axes, or a
@@ -437,6 +431,84 @@ fn candidate_with(
     // the tile at its last cell has material at most k cells up and left.
     let optimal = spare == 0 && (k == 0 || options.min_usable_side > k);
     Some((solution, optimal))
+}
+
+/// Try to pack a subset of demand rows (`rows`, length `2..=24`) onto a single
+/// sheet using exact contour projection (handling kerf, rotations, and optional
+/// guillotine validation). Used by 2-to-1 sheet consolidation in `adaptive_spaces`.
+pub(super) fn pack_one_sheet(
+    sheet: &super::Sheet2D,
+    demands: &[super::RectDemand2D],
+    rows: &[usize],
+    guillotine_required: bool,
+) -> Option<Vec<Placement2D>> {
+    if sheet.edge_kerf_relief || !(2..=MAX_PARTS).contains(&rows.len()) {
+        return None;
+    }
+    let k = sheet.kerf;
+    let width = sheet.width.checked_add(k)?;
+    let height = sheet.height.checked_add(k)?;
+    let capacity = area_u64(width, height);
+    let mut spare = capacity;
+    let mut pieces = Vec::with_capacity(rows.len());
+    let (mut gx, mut gy) = (0u32, 0u32);
+    for &row in rows {
+        let d = &demands[row];
+        let w = d.width.checked_add(k)?;
+        let h = d.height.checked_add(k)?;
+        spare = spare.checked_sub(area_u64(w, h))?;
+        let mut tiles = [Tile::default(); 2];
+        if w <= width && h <= height {
+            tiles[0] = Tile { w, h, rotated: false };
+        }
+        if d.can_rotate && w != h && h <= width && w <= height {
+            tiles[1] = Tile { w: h, h: w, rotated: true };
+        }
+        if tiles[0].w == 0 && tiles[1].w == 0 {
+            return None;
+        }
+        for t in tiles {
+            gx = gcd(gx, t.w);
+            gy = gcd(gy, t.h);
+        }
+        pieces.push(Piece { demand: row, tiles });
+    }
+    if gx == 0 || gy == 0 {
+        return None;
+    }
+    for piece in &mut pieces {
+        for t in &mut piece.tiles {
+            t.w /= gx;
+            t.h /= gy;
+        }
+    }
+    let (w, h) = (width / gx, height / gy);
+    let slack = area_u64(w, h).checked_sub((capacity - spare) / area_u64(gx, gy))?;
+    let mut builder =
+        Builder { pieces, path: Vec::with_capacity(rows.len()), height: h, probes: 0 };
+    if !builder.search(w, slack) {
+        return None;
+    }
+    let mut placements: Vec<_> = builder
+        .path
+        .into_iter()
+        .map(|(index, x, y, t)| Placement2D {
+            name: demands[builder.pieces[index].demand].name.clone(),
+            x: x.saturating_mul(gx),
+            y: y.saturating_mul(gy),
+            width: t.w.saturating_mul(gx),
+            height: t.h.saturating_mul(gy),
+            rotated: t.rotated,
+        })
+        .collect();
+    if guillotine_required && !cut_plan::is_slicing(&placements, width, height) {
+        return None;
+    }
+    for part in &mut placements {
+        part.width -= k;
+        part.height -= k;
+    }
+    Some(placements)
 }
 
 #[cfg(test)]

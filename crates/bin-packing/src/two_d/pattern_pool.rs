@@ -111,6 +111,11 @@ pub fn solve_2d_recombined(problem: TwoDProblem, options: TwoDOptions) -> Result
         .map(|(s, _)| s)
         .or_else(|| super::patterns::challenger(&indexed, &options, best_candidate(&candidates)));
     candidates.extend(extra);
+    if let Some(seed) = super::adaptive_spaces::fast_slicing_seed(&indexed, &options)
+        && (!options.guillotine_required || seed.guillotine)
+    {
+        candidates.push(seed);
+    }
     if candidates.is_empty() {
         return Err(last_error.unwrap_or_else(|| {
             BinPackingError::Unsupported("pattern recombination: no candidate succeeded".into())
@@ -900,7 +905,13 @@ mod tests {
             ..TwoDOptions::default()
         };
         let baseline = super::super::solve_2d(input.clone(), options.clone()).expect("baseline");
-        assert_eq!((baseline.algorithm.as_str(), baseline.sheet_count), ("slicing_patterns", 5));
+        assert!(
+            matches!(baseline.algorithm.as_str(), "slicing_patterns" | "slicing_tree")
+                && baseline.sheet_count == 5,
+            "expected optimal 5-sheet baseline via slicing solver, got ({}, {})",
+            baseline.algorithm,
+            baseline.sheet_count
+        );
         let with_patterns =
             solve_2d_recombined(input.clone(), options.clone()).expect("with slicing");
         assert!(!baseline.is_better_than(&with_patterns));

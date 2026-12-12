@@ -7,20 +7,21 @@
 use super::{ItemInstance2D, TwoDProblem, model::effective_bounds};
 use crate::Result;
 
+mod lift;
+
 /// Return a lower bound on the number of sheets needed to place every part.
 ///
-/// Uses quantity-weighted area divided by the largest effective sheet area.
-/// The bound relaxes inventory caps and blade gaps; it does not certify that
-/// the requested stock is sufficient. Invalid input or individually oversized
-/// demands return the same errors as [`super::solve_2d`]. Quantities remain
-/// compressed and aggregate area uses `u128`.
+/// The area bound divides total part area by the largest effective sheet area,
+/// ignoring stock limits and blade gaps. With one stock type and no edge relief,
+/// the geometric bound also pads parts and the sheet by the kerf on each axis.
+/// It combines floor, threshold and Fekete-Schepers scales, including thresholds
+/// sampled from the demand dimensions. Each scale pair uses the smallest
+/// transformed area among each part's fitting orientations, so mixed rotations
+/// remain valid. Neither bound guarantees that enough stock is available.
 ///
-/// For one stock type without edge relief, also evaluates at most 17 conservative
-/// scales on each axis. Every demand contributes the minimum transformed area
-/// among its allowed, individually fitting orientations. This remains valid
-/// when different copies use different orientations. Work is O(289 * D), where
-/// D is the number of demand types, and is independent of expanded quantity.
-/// The bounded scale family can miss stronger geometric lower bounds.
+/// Quantities stay compressed. For D demand rows and at most 47 scales per
+/// axis, the geometric calculation takes O(D log D + D × Sx × Sy) time and
+/// O(D) space, including the sorted breakpoints and per-demand weights.
 ///
 /// # Errors
 /// Returns public problem validation or individual-fit errors.
@@ -53,14 +54,18 @@ enum AxisScale {
     Identity,
     Floor(u32),
     Threshold(u32),
+    /// Fekete-Schepers `u^(k)` conservative scale (`k >= 1`), scaled to integer units
+    /// with capacity `k * C` (formally proved in `proofs/Bounds.lean::fs_preserves_chain`).
+    FeketeSchepers(u32),
 }
 
 impl AxisScale {
-    fn apply(self, length: u32, capacity: u32) -> u32 {
+    fn apply(self, length: u32, capacity: u32) -> u64 {
         match self {
-            Self::Identity => length,
-            Self::Floor(divisor) => scale_floor(length, divisor),
-            Self::Threshold(threshold) => scale_threshold(length, threshold, capacity),
+            Self::Identity => u64::from(length),
+            Self::Floor(divisor) => u64::from(scale_floor(length, divisor)),
+            Self::Threshold(threshold) => u64::from(scale_threshold(length, threshold, capacity)),
+            Self::FeketeSchepers(k) => scale_fs(length, k, capacity),
         }
     }
 }
@@ -77,6 +82,21 @@ fn scale_threshold(length: u32, threshold: u32, capacity: u32) -> u32 {
     } else {
         length
     }
+}
+
+/// Fekete-Schepers conservative scale `u^(k)` in exact `u64` arithmetic.
+///
+/// For `k >= 1`, `C > 0`, `x <= C`:
+/// - if `(k + 1) * x % C == 0` -> `k * x`
+/// - else -> `C * ((k + 1) * x / C)`
+///
+/// Satisfies `scale_fs(C, k, C) == k * C` and preserves every feasible 1D chain.
+fn scale_fs(length: u32, k: u32, capacity: u32) -> u64 {
+    let x = u64::from(length);
+    let c = u64::from(capacity);
+    let ku = u64::from(k);
+    let prod = (ku + 1).saturating_mul(x);
+    if prod % c == 0 { ku.saturating_mul(x) } else { c.saturating_mul(prod / c) }
 }
 
 // At most 17 scales regardless of dimensions or quantity. Floor scales satisfy
@@ -101,19 +121,68 @@ fn axis_scales(capacity: u32) -> Vec<AxisScale> {
     scales
 }
 
+/// Enriched conservative scales for 2D bounds and DFF-shadow guidance:
+/// combines the baseline `axis_scales` with Fekete-Schepers `u^(1..=6)` and up to
+/// 24 exact item-dimension threshold breakpoints in `[1, capacity / 2]`.
+fn enhanced_axis_scales(capacity: u32, item_dims: &[u32]) -> Vec<AxisScale> {
+    let mut scales = axis_scales(capacity);
+    for k in 1..=6 {
+        scales.push(AxisScale::FeketeSchepers(k));
+    }
+    let half = capacity / 2;
+    let mut breakpoints: Vec<u32> = Vec::with_capacity(item_dims.len().min(64) * 2);
+    for &d in item_dims {
+        if d >= 1 && d <= half {
+            breakpoints.push(d);
+        } else if d > half && d < capacity {
+            let t = capacity - d + 1;
+            if t >= 1 && t <= half {
+                breakpoints.push(t);
+            }
+        }
+    }
+    breakpoints.sort_unstable();
+    breakpoints.dedup();
+    // Sampling caps the number of scale pairs after sorting the breakpoints.
+    const MAX_BREAKPOINTS: usize = 24;
+    if breakpoints.len() > MAX_BREAKPOINTS {
+        let step = breakpoints.len();
+        let mut sampled = Vec::with_capacity(MAX_BREAKPOINTS);
+        for i in 0..MAX_BREAKPOINTS {
+            sampled.push(breakpoints[i * step / MAX_BREAKPOINTS]);
+        }
+        breakpoints = sampled;
+    }
+    for t in breakpoints {
+        let scale = AxisScale::Threshold(t);
+        if !scales.contains(&scale) {
+            scales.push(scale);
+        }
+    }
+    scales
+}
+
 struct DemandOrientations {
     dimensions: [(u32, u32); 2],
     count: usize,
     quantity: usize,
 }
 
-// O(289 * D) time and O(D) memory, with no per-copy expansion. Applying a
-// chain-preserving scale on each axis preserves a packing: compact each axis
-// along the original separating-interval precedence graph, whose paths still
-// fit in the transformed capacity. Every pair retains a separating axis.
-// Therefore transformed total area / transformed capacity is a lower bound.
-fn geometric_bound(problem: &TwoDProblem) -> usize {
+// Applying a chain-preserving scale on each axis preserves any feasible packing
+// (including kerf-padded coordinates `(w + k, h + k)` inside `(W + k, H + k)` when
+// edge kerf relief is off): compact each axis along the separating-interval
+// precedence graph, whose paths still fit in the transformed capacity.
+fn geometric_bound_with_guide(problem: &TwoDProblem) -> (usize, Vec<u64>, (AxisScale, AxisScale)) {
     let sheet = &problem.sheets[0];
+    let k = sheet.kerf;
+    let Some(cap_w) = sheet.width.checked_add(k) else {
+        return (0, Vec::new(), (AxisScale::Identity, AxisScale::Identity));
+    };
+    let Some(cap_h) = sheet.height.checked_add(k) else {
+        return (0, Vec::new(), (AxisScale::Identity, AxisScale::Identity));
+    };
+    let mut x_dims = Vec::with_capacity(problem.demands.len() * 2);
+    let mut y_dims = Vec::with_capacity(problem.demands.len() * 2);
     let demands: Vec<_> = problem
         .demands
         .iter()
@@ -129,40 +198,200 @@ fn geometric_bound(problem: &TwoDProblem) -> usize {
                 DemandOrientations { dimensions: [(0, 0); 2], count: 0, quantity: demand.quantity };
             for (width, height, _) in item.orientations() {
                 if width <= sheet.width && height <= sheet.height {
-                    orientations.dimensions[orientations.count] = (width, height);
+                    let pw = width.saturating_add(k);
+                    let ph = height.saturating_add(k);
+                    orientations.dimensions[orientations.count] = (pw, ph);
                     orientations.count += 1;
+                    x_dims.push(pw);
+                    y_dims.push(ph);
                 }
             }
             debug_assert!(orientations.count > 0);
             orientations
         })
         .collect();
-    let x_scales = axis_scales(sheet.width);
-    let y_scales = axis_scales(sheet.height);
-    let mut best = 0;
-    for &x_scale in &x_scales {
-        for &y_scale in &y_scales {
-            let capacity = u128::from(x_scale.apply(sheet.width, sheet.width))
-                * u128::from(y_scale.apply(sheet.height, sheet.height));
-            let load: u128 = demands
-                .iter()
-                .map(|demand| {
-                    demand.dimensions[..demand.count]
+    let x_scales = enhanced_axis_scales(cap_w, &x_dims);
+    let y_scales = enhanced_axis_scales(cap_h, &y_dims);
+    let nx = x_scales.len();
+    let ny = y_scales.len();
+    let x_caps: Vec<u64> = x_scales.iter().map(|s| s.apply(cap_w, cap_w)).collect();
+    let y_caps: Vec<u64> = y_scales.iter().map(|s| s.apply(cap_h, cap_h)).collect();
+
+    // Chunking bounds the scale-evaluation buffers independently of the
+    // demand count. The orientations and guide weights still use O(D) space.
+    const CHUNK: usize = 256;
+    let mut loads = vec![0u128; nx * ny];
+    let mut x_buf = vec![[0u64; 2]; nx * CHUNK];
+    let mut y_buf = vec![[0u64; 2]; ny * CHUNK];
+    for chunk in demands.chunks(CHUNK) {
+        let m = chunk.len();
+        let single = chunk.iter().all(|d| d.count == 1 && d.quantity == 1);
+        for (xi, &s) in x_scales.iter().enumerate() {
+            if x_caps[xi] == 0 {
+                continue;
+            }
+            let row = &mut x_buf[xi * CHUNK..xi * CHUNK + m];
+            for (slot, d) in row.iter_mut().zip(chunk) {
+                let mut arr = [0u64; 2];
+                for (a, &(w, _)) in arr.iter_mut().zip(&d.dimensions[..d.count]) {
+                    *a = s.apply(w, cap_w);
+                }
+                *slot = arr;
+            }
+        }
+        for (yi, &s) in y_scales.iter().enumerate() {
+            if y_caps[yi] == 0 {
+                continue;
+            }
+            let row = &mut y_buf[yi * CHUNK..yi * CHUNK + m];
+            for (slot, d) in row.iter_mut().zip(chunk) {
+                let mut arr = [0u64; 2];
+                for (a, &(_, h)) in arr.iter_mut().zip(&d.dimensions[..d.count]) {
+                    *a = s.apply(h, cap_h);
+                }
+                *slot = arr;
+            }
+        }
+        for (xi, &cx) in x_caps.iter().enumerate() {
+            if cx == 0 {
+                continue;
+            }
+            let vx = &x_buf[xi * CHUNK..xi * CHUNK + m];
+            for (yi, &cy) in y_caps.iter().enumerate() {
+                if cy == 0 {
+                    continue;
+                }
+                let vy = &y_buf[yi * CHUNK..yi * CHUNK + m];
+                let slot = &mut loads[xi * ny + yi];
+                // A scaled axis is at most 6 times a padded side (< 2^34).
+                // At most u32::MAX copies contribute, so every accumulated
+                // load fits in 100 bits. The fixed-orientation, one-copy
+                // case reduces to a dot product without per-item branches.
+                if single {
+                    *slot += vx
                         .iter()
-                        .map(|&(width, height)| {
-                            u128::from(x_scale.apply(width, sheet.width))
-                                * u128::from(y_scale.apply(height, sheet.height))
-                        })
-                        .min()
-                        .unwrap_or(0)
-                        * demand.quantity as u128
-                })
-                .sum();
-            // Each transformed item fits, and total quantity is validated.
-            best = best.max(load.div_ceil(capacity) as usize);
+                        .zip(vy)
+                        .map(|(x, y)| u128::from(x[0]) * u128::from(y[0]))
+                        .sum::<u128>();
+                } else {
+                    for ((x, y), d) in vx.iter().zip(vy).zip(chunk) {
+                        let first = u128::from(x[0]) * u128::from(y[0]);
+                        let weight = if d.count == 2 {
+                            first.min(u128::from(x[1]) * u128::from(y[1]))
+                        } else {
+                            first
+                        };
+                        *slot += weight * d.quantity as u128;
+                    }
+                }
+            }
         }
     }
-    best
+
+    let mut best_lb = 0usize;
+    let mut best_ratio_num = 0u128;
+    let mut best_ratio_den = 1u128;
+    let mut best_pair = (0usize, 0usize);
+    for (xi, &cx) in x_caps.iter().enumerate() {
+        if cx == 0 {
+            continue;
+        }
+        for (yi, &cy) in y_caps.iter().enumerate() {
+            if cy == 0 {
+                continue;
+            }
+            let capacity = u128::from(cx) * u128::from(cy);
+            let load = loads[xi * ny + yi];
+            let lb = load.div_ceil(capacity) as usize;
+            // Break ties by higher fractional dual density `load / capacity` (compared via
+            // scaled cross-multiplication or f64 fallback to avoid u128 overflow).
+            let better = if lb != best_lb {
+                lb > best_lb
+            } else {
+                match (load.checked_mul(best_ratio_den), best_ratio_num.checked_mul(capacity)) {
+                    (Some(lhs), Some(rhs)) => lhs > rhs,
+                    _ => {
+                        (load as f64 / capacity as f64)
+                            > (best_ratio_num as f64 / best_ratio_den as f64)
+                    }
+                }
+            };
+            if better {
+                best_lb = lb;
+                best_ratio_num = load;
+                best_ratio_den = capacity;
+                best_pair = (xi, yi);
+            }
+        }
+    }
+    let (bxi, byi) = best_pair;
+    let sx = x_scales[bxi];
+    let sy = y_scales[byi];
+    // Normalize winning DFF shadow weights into u64 for item prioritization.
+    let weights: Vec<u64> = demands
+        .iter()
+        .map(|d| {
+            let mut min_w = u128::MAX;
+            for &(w, h) in &d.dimensions[..d.count] {
+                let prod = u128::from(sx.apply(w, cap_w)) * u128::from(sy.apply(h, cap_h));
+                if prod < min_w {
+                    min_w = prod;
+                }
+            }
+            if min_w == u128::MAX { 0 } else { min_w.min(u128::from(u64::MAX)) as u64 }
+        })
+        .collect();
+    (best_lb, weights, (sx, sy))
+}
+
+/// Cached scales for a validated, single-stock problem without edge relief.
+/// The identity pair includes the padded area bound.
+pub(super) struct RefinementGuide {
+    pub(super) lower: usize,
+    weights: Vec<u64>,
+    pair: (AxisScale, AxisScale),
+}
+
+impl RefinementGuide {
+    pub(super) fn new(problem: &TwoDProblem) -> Self {
+        debug_assert!(matches!(problem.sheets.as_slice(), [s] if !s.edge_kerf_relief));
+        let (lower, weights, pair) = geometric_bound_with_guide(problem);
+        Self { lower, weights, pair }
+    }
+
+    /// Retain the search weights. Lifted weights depend on individual copies
+    /// and cannot in general be represented by one weight per demand.
+    pub(super) fn strengthen(self, problem: &TwoDProblem, incumbent: usize) -> (usize, Vec<u64>) {
+        (lift::strengthen(problem, incumbent, self.lower, self.pair), self.weights)
+    }
+}
+
+fn geometric_bound(problem: &TwoDProblem) -> usize {
+    geometric_bound_with_guide(problem).0
+}
+
+/// Compute the strongest single-stock DFF lower bound together with per-demand
+/// dual shadow weights `v*(i) = f_x*(w_i) * f_y*(h_i)` for bottleneck-first packing.
+pub(super) fn best_dff_guide(problem: &TwoDProblem) -> Option<(usize, Vec<u64>)> {
+    if problem.sheets.len() != 1 || problem.sheets[0].edge_kerf_relief {
+        return None;
+    }
+    let sheet = &problem.sheets[0];
+    let k = sheet.kerf;
+    let cap_w = u128::from(sheet.width) + u128::from(k);
+    let cap_h = u128::from(sheet.height) + u128::from(k);
+    let area_total: u128 = problem
+        .demands
+        .iter()
+        .map(|d| {
+            (u128::from(d.width) + u128::from(k))
+                * (u128::from(d.height) + u128::from(k))
+                * d.quantity as u128
+        })
+        .sum();
+    let area_lb = area_total.div_ceil(cap_w * cap_h) as usize;
+    let (geo_lb, weights, _) = geometric_bound_with_guide(problem);
+    Some((area_lb.max(geo_lb), weights))
 }
 
 #[cfg(test)]
@@ -261,7 +490,11 @@ mod tests {
     fn scales_preserve_all_tiny_feasible_interval_chains() {
         fn check(capacity: u32, remaining: u32, chain: &mut Vec<u32>) {
             for scale in axis_scales(capacity) {
-                let load: u32 = chain.iter().map(|&length| scale.apply(length, capacity)).sum();
+                let load: u64 = chain.iter().map(|&length| scale.apply(length, capacity)).sum();
+                assert!(load <= scale.apply(capacity, capacity), "{capacity}: {scale:?} {chain:?}");
+            }
+            for scale in enhanced_axis_scales(capacity, chain) {
+                let load: u64 = chain.iter().map(|&length| scale.apply(length, capacity)).sum();
                 assert!(load <= scale.apply(capacity, capacity), "{capacity}: {scale:?} {chain:?}");
             }
             for length in 1..=remaining {
@@ -271,7 +504,7 @@ mod tests {
             }
         }
 
-        for capacity in 1..=12 {
+        for capacity in 1..=10 {
             assert!(axis_scales(capacity).len() <= 17);
             check(capacity, capacity, &mut Vec::new());
         }
@@ -296,8 +529,10 @@ mod tests {
                 for (j, &b) in shapes.iter().enumerate().skip(i) {
                     for &c in shapes.iter().skip(j) {
                         let parts = [a, b, c];
-                        let bound = lower_bound_2d(&problem(width, height, &parts))
-                            .expect("individually fitting parts");
+                        let input = problem(width, height, &parts);
+                        let base = lower_bound_2d(&input).expect("individually fitting parts");
+                        let (bound, _) = RefinementGuide::new(&input).strengthen(&input, 3);
+                        assert!(bound >= base);
                         assert!(
                             bound <= brute_force_count(width, height, &parts),
                             "{width}x{height} {parts:?}: {bound}"

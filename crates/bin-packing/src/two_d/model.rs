@@ -7,6 +7,14 @@ use serde::{Deserialize, Serialize};
 use crate::axis::{area_u64, effective_axis_bound};
 use crate::{BinPackingError, Result};
 
+/// Common unit for reducing a discrete length search without rounding.
+pub(super) fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
 /// Algorithm selector for [`solve_2d`](super::solve_2d).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -328,8 +336,13 @@ pub(super) fn projected_fresh_sheet_fit_count(
 
     let mut shelves = vec![ShelfProjection { y: 0, height: first_height, used_width: first_width }];
     let mut count = 1_usize;
+    let mut last_failed: Option<(u32, u32, bool, Option<bool>)> = None;
 
     for item in remaining_items {
+        let geom = (item.width, item.height, item.can_rotate, item.fixed_rotation);
+        if last_failed == Some(geom) {
+            continue;
+        }
         let existing = shelves
             .iter()
             .enumerate()
@@ -358,6 +371,7 @@ pub(super) fn projected_fresh_sheet_fit_count(
             let gap = if shelf.used_width == 0 { 0 } else { sheet.kerf };
             shelf.used_width = shelf.used_width.saturating_add(gap).saturating_add(width);
             count = count.saturating_add(1);
+            last_failed = None;
             continue;
         }
 
@@ -380,6 +394,9 @@ pub(super) fn projected_fresh_sheet_fit_count(
         if let Some((width, height, _, _)) = new_shelf {
             shelves.push(ShelfProjection { y, height, used_width: width });
             count = count.saturating_add(1);
+            last_failed = None;
+        } else {
+            last_failed = Some(geom);
         }
     }
 
@@ -399,6 +416,52 @@ pub(crate) struct Rect {
     pub(crate) y: u32,
     pub(crate) width: u32,
     pub(crate) height: u32,
+}
+
+/// Necessary conditions for either orientation to fit a free rectangle.
+/// Maxima may come from different rectangles. Only use a failed test to
+/// rule out a sheet. Rebuild in O(F) after changing its F free rectangles.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct FreeBounds {
+    pub(super) area: u64,
+    pub(super) short: u32,
+    pub(super) long: u32,
+    pub(super) max_w: u32,
+    pub(super) max_h: u32,
+}
+
+impl FreeBounds {
+    pub(super) fn of(rects: &[Rect]) -> Self {
+        let mut bounds = Self::default();
+        for &r in rects {
+            bounds.area = bounds.area.max(r.area());
+            bounds.short = bounds.short.max(r.width.min(r.height));
+            bounds.long = bounds.long.max(r.width.max(r.height));
+            bounds.max_w = bounds.max_w.max(r.width);
+            bounds.max_h = bounds.max_h.max(r.height);
+        }
+        bounds
+    }
+
+    #[inline]
+    pub(super) fn permits_oriented(self, width: u32, height: u32) -> bool {
+        width <= self.max_w
+            && height <= self.max_h
+            && u64::from(width) * u64::from(height) <= self.area
+    }
+
+    pub(super) fn permits(self, item: &ItemInstance2D) -> bool {
+        match item.fixed_rotation {
+            Some(false) => self.permits_oriented(item.width, item.height),
+            Some(true) => self.permits_oriented(item.height, item.width),
+            None if !item.can_rotate => self.permits_oriented(item.width, item.height),
+            None => {
+                item.width.min(item.height) <= self.short
+                    && item.width.max(item.height) <= self.long
+                    && u64::from(item.width) * u64::from(item.height) <= self.area
+            }
+        }
+    }
 }
 
 impl TwoDProblem {
@@ -827,7 +890,7 @@ impl TwoDSolution {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct OrderedFloat(pub f64);
+pub(super) struct OrderedFloat(pub f64);
 
 impl Eq for OrderedFloat {}
 

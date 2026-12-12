@@ -4,6 +4,7 @@
 //! NFDH/FFDH/BFDH algorithms plus a multistart meta-strategy.
 
 pub mod adaptive;
+mod adaptive_spaces;
 mod bounded_search;
 mod bounds;
 pub mod constrained;
@@ -24,6 +25,8 @@ pub mod saw_plan;
 mod shelf;
 mod skyline;
 pub mod staged;
+mod strips;
+mod tiling;
 
 pub use model::{
     Placement2D, RectDemand2D, Sheet2D, SheetLayout2D, SolverMetrics2D, TwoDAlgorithm, TwoDOptions,
@@ -152,22 +155,81 @@ fn run_candidates_2d(
     candidates.iter().map(|solver| solver(problem, options)).collect()
 }
 
+fn is_fast_single_stock(problem: &TwoDProblem) -> bool {
+    matches!(problem.sheets.as_slice(), [sheet] if !sheet.edge_kerf_relief)
+        && problem.demands.iter().map(|d| d.quantity).sum::<usize>() > 16
+}
+
 fn solve_auto(problem: TwoDProblem, options: TwoDOptions) -> Result<TwoDSolution> {
     let shortcut = structural_candidate(&problem, &options);
     if let Some((solution, true)) = shortcut {
         return Ok(solution);
     }
-    let ensemble = if options.guillotine_required {
-        solve_auto_guillotine(&problem, &options)
+    let fast_single = is_fast_single_stock(&problem);
+    // Reuse the maximizing dual scales and weights throughout the search.
+    let guide = bounds::best_dff_guide(&problem);
+    let lower = guide.as_ref().map_or(0, |g| g.0);
+    let mut ensemble = if options.guillotine_required {
+        if fast_single {
+            solve_auto_guillotine_fast(&problem, &options, lower)
+        } else {
+            solve_auto_guillotine(&problem, &options)
+        }
+    } else if fast_single {
+        solve_auto_unrestricted_fast(&problem, &options, lower)
     } else {
         solve_auto_unrestricted(&problem, &options)
     };
-    // A regular or contour witness already settles sheet count. Otherwise
-    // the shared slicing engine may close a count gap or rescue a shortage.
-    if shortcut.is_none()
-        && let Some(s) = patterns::challenger(&problem, &options, ensemble.as_ref().ok())
+    let already_optimal = fast_single
+        && ensemble.as_ref().is_ok_and(|s| s.unplaced.is_empty() && s.sheet_count <= lower);
+    // A regular or contour witness (or a fast seed already at the proven lower
+    // bound) already settles sheet count. Otherwise the shared slicing engine,
+    // strip knapsack, and lazy slicing-tree / SWAR R&R challenger close the gap.
+    if shortcut.is_none() && !already_optimal {
+        if let Some(s) = patterns::challenger(&problem, &options, ensemble.as_ref().ok()) {
+            ensemble = Ok(s);
+        }
+        let hit_lb = fast_single
+            && ensemble.as_ref().is_ok_and(|s| s.unplaced.is_empty() && s.sheet_count <= lower);
+        if !hit_lb && let Some(s) = strips::challenger(&problem, &options, ensemble.as_ref().ok()) {
+            ensemble = Ok(s);
+        }
+        let hit_lb = fast_single
+            && ensemble.as_ref().is_ok_and(|s| s.unplaced.is_empty() && s.sheet_count <= lower);
+        if !hit_lb
+            && let Some(guide) = &guide
+            && let Some(s) =
+                adaptive_spaces::challenger(&problem, &options, ensemble.as_ref().ok(), guide)
+        {
+            ensemble = Ok(s);
+        }
+    }
+    // A slicing layout is legal even when through-cuts are optional. For
+    // small, still-open orders let that neighborhood compete on its own
+    // seed. Never discard a better unrestricted result.
+    if fast_single
+        && !options.guillotine_required
+        && shortcut.is_none()
+        && ensemble.as_ref().is_ok_and(|s| {
+            // In a crowded sheet, rebuilding a whole cutting tree costs
+            // more than it saves. Limit the target to eight parts per sheet.
+            let parts = problem.demands.iter().map(|d| d.quantity).sum::<usize>();
+            parts <= 128
+                && s.unplaced.is_empty()
+                && s.sheet_count > lower
+                && parts.div_ceil(8) < s.sheet_count
+        })
+        && let Some(guide) = &guide
     {
-        return Ok(s);
+        let slicing = TwoDOptions { guillotine_required: true, ..options.clone() };
+        if let Ok(mut saw) = solve_auto_guillotine_fast(&problem, &slicing, lower) {
+            if let Some(s) = adaptive_spaces::challenger(&problem, &slicing, Some(&saw), guide) {
+                saw = s;
+            }
+            if ensemble.as_ref().is_ok_and(|best| saw.is_better_than(best)) {
+                ensemble = Ok(saw);
+            }
+        }
     }
     match (ensemble, shortcut) {
         (Ok(best), Some((other, _))) if other.is_better_than(&best) => Ok(other),
@@ -176,7 +238,115 @@ fn solve_auto(problem: TwoDProblem, options: TwoDOptions) -> Result<TwoDSolution
     }
 }
 
-// Both shortcuts return complete minimum-count layouts. Only skip the
+/// Fast single-stock unrestricted cascade: runs the 4 SWAR MaxRects strategies
+/// with deferred drop evaluation, fast BFDH + multi-order constructive slicing
+/// tree, and (only when still above `lower`) incumbent-pruned rotation search.
+fn solve_auto_unrestricted_fast(
+    problem: &TwoDProblem,
+    options: &TwoDOptions,
+    lower: usize,
+) -> Result<TwoDSolution> {
+    let mut best = maxrects::solve_fast_maxrects_ensemble(problem, options)?;
+    if best.unplaced.is_empty() && best.sheet_count <= lower {
+        return Ok(best);
+    }
+    let count: usize = problem.demands.iter().map(|d| d.quantity).sum();
+    if count <= 256 {
+        if let Some(s) = adaptive_spaces::fast_slicing_seed(problem, options)
+            && s.is_better_than(&best)
+        {
+            best = s;
+            if best.unplaced.is_empty() && best.sheet_count <= lower {
+                return Ok(best);
+            }
+        }
+        if let Ok(s) = shelf::solve_bfdh(problem, options)
+            && s.is_better_than(&best)
+        {
+            best = s;
+            if best.unplaced.is_empty() && best.sheet_count <= lower {
+                return Ok(best);
+            }
+        }
+    }
+    if best.unplaced.is_empty()
+        && best.sheet_count > lower
+        && maxrects::has_multistart_geometric_ties(problem)
+        && let Some(s) =
+            maxrects::solve_multistart_for_auto(problem, options, best.sheet_count, lower)
+        && s.is_better_than(&best)
+    {
+        best = s;
+        if best.unplaced.is_empty() && best.sheet_count <= lower {
+            return Ok(best);
+        }
+    }
+    if best.unplaced.is_empty()
+        && best.sheet_count > lower
+        && problem.demands.iter().any(|d| d.can_rotate && d.width != d.height)
+        && let Some(s) = rotation_search::solve_rotation_search_for_auto(
+            problem,
+            options,
+            best.sheet_count,
+            lower,
+        )
+        && s.is_better_than(&best)
+    {
+        best = s;
+    }
+    Ok(best)
+}
+
+/// Fast single-stock guillotine cascade: replaces the 7 beam-width-8 legacy
+/// guillotine searches with multi-order constructive Lazy Slicing Trees, fast
+/// BFDH/FFDH shelves, and two single-pass (`beam_width = 1`) guillotine rules.
+fn solve_auto_guillotine_fast(
+    problem: &TwoDProblem,
+    options: &TwoDOptions,
+    lower: usize,
+) -> Result<TwoDSolution> {
+    let mut best: Option<TwoDSolution> =
+        adaptive_spaces::fast_slicing_seed(problem, options).filter(|s| s.guillotine);
+    if let Some(ref b) = best
+        && b.unplaced.is_empty()
+        && b.sheet_count <= lower
+    {
+        return Ok(b.clone());
+    }
+    let fast_candidates: [SolverFn2D; 5] = [
+        shelf::solve_bfdh,
+        shelf::solve_ffdh,
+        guillotine::solve_guillotine_fast_llas,
+        guillotine::solve_guillotine_fast_max_area,
+        guillotine::solve_guillotine_fast_bssf,
+    ];
+    let mut last_error = None;
+    for solver in fast_candidates {
+        match solver(problem, options) {
+            Ok(sol) if sol.guillotine => {
+                if best.as_ref().is_none_or(|b| sol.is_better_than(b)) {
+                    let hit = sol.unplaced.is_empty() && sol.sheet_count <= lower;
+                    best = Some(sol);
+                    if hit {
+                        break;
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => last_error = Some(e),
+        }
+    }
+    match best {
+        Some(sol) => Ok(sol),
+        None => Err(last_error.unwrap_or_else(|| {
+            crate::BinPackingError::Unsupported(
+                "auto: no guillotine-compatible candidate succeeded".to_string(),
+            )
+        })),
+    }
+}
+
+// These shortcuts return complete minimum-count layouts. Only skip the
 // ensemble when the remaining ranking keys are also settled. An optional
 // candidate with unrepresentable aggregate totals cannot displace a valid one.
 fn structural_candidate(
@@ -186,11 +356,16 @@ fn structural_candidate(
     if let Ok(Some(result)) = regular::candidate(problem, options) {
         return Some(result);
     }
-    contour::candidate(problem, options)
+    contour::candidate(problem, options).or_else(|| {
+        tiling::candidate(problem, options).map(|s| {
+            let full = s.total_waste_area == 0;
+            (s, full)
+        })
+    })
 }
 
 fn solve_auto_unrestricted(problem: &TwoDProblem, options: &TwoDOptions) -> Result<TwoDSolution> {
-    let candidates: Vec<SolverFn2D> = vec![
+    let mut candidates: Vec<SolverFn2D> = vec![
         maxrects::solve_maxrects,
         maxrects::solve_maxrects_bssf,
         maxrects::solve_maxrects_blsf,
@@ -200,9 +375,15 @@ fn solve_auto_unrestricted(problem: &TwoDProblem, options: &TwoDOptions) -> Resu
         shelf::solve_bfdh,
         guillotine::solve_guillotine_bssf,
         guillotine::solve_guillotine_slas,
-        maxrects::solve_multistart,
-        rotation_search::solve_rotation_search,
     ];
+    // Without geometric ties, multistart repeats `solve_maxrects` identically.
+    if maxrects::has_multistart_geometric_ties(problem) {
+        candidates.push(maxrects::solve_multistart);
+    }
+    // The sole empty assignment is exactly the first MaxRects call.
+    if problem.demands.iter().any(|d| d.can_rotate && d.width != d.height) {
+        candidates.push(rotation_search::solve_rotation_search);
+    }
 
     let results = run_candidates_2d(&candidates, problem, options);
     let mut best: Option<TwoDSolution> = None;
@@ -236,6 +417,8 @@ fn solve_auto_guillotine(problem: &TwoDProblem, options: &TwoDOptions) -> Result
         guillotine::solve_guillotine_llas,
         guillotine::solve_guillotine_min_area_split,
         guillotine::solve_guillotine_max_area_split,
+        shelf::solve_bfdh,
+        shelf::solve_ffdh,
     ];
 
     let results = run_candidates_2d(&candidates, problem, options);

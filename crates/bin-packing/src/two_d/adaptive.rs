@@ -66,6 +66,111 @@ pub fn solve_2d_adaptive(
     problem: TwoDProblem,
     options: AdaptiveOptions2D,
 ) -> Result<AdaptiveSolution2D> {
+    select(problem, options, Search::Adaptive)
+}
+
+/// Run up to `max_candidates` full Auto searches, retaining the best layout.
+///
+/// The first pass uses the supplied seed (zero if omitted). Later passes
+/// increment it with wrapping arithmetic. With one stock type, every second
+/// pass exchanges the axes of the entire problem to explore the other cutting
+/// direction without changing the grain restrictions of individual parts.
+/// The default stops on a complete layout matching [`lower_bound_2d`].
+/// A pass is a full solver call, so the limit controls work, not elapsed time.
+///
+/// # Errors
+/// Uses the same input and budget limits as [`solve_2d_adaptive`]. Returns
+/// the last solver error if no candidate succeeds.
+pub fn solve_2d_restarted(
+    problem: TwoDProblem,
+    options: AdaptiveOptions2D,
+) -> Result<AdaptiveSolution2D> {
+    select(problem, options, Search::Restarted)
+}
+
+/// Run the restarted search with a stronger count bound and a final repair
+/// of the best complete through-cut layout. The repair is opt-in and can
+/// only replace the layout if it uses strictly fewer sheets.
+///
+/// Both refinements require `guillotine_required = true`, a single stock,
+/// no edge relief and at most 128 parts. Otherwise the solver behaves like
+/// [`solve_2d_restarted`]. After the first complete pass, it tries to rule
+/// out another sheet saving.
+/// On fixed-orientation jobs with padded sides up to 320 it can use a
+/// separate knapsack calculation for each axis. Other jobs retain the
+/// ordinary bound. The repair is part of the final candidate, so
+/// `max_candidates` limits full starts exactly as in [`solve_2d_restarted`].
+/// Extra work is included in the returned solver metrics.
+///
+/// # Errors
+/// Uses the same validation, budgets and solver errors as [`solve_2d_restarted`].
+pub fn solve_2d_refined(
+    problem: TwoDProblem,
+    options: AdaptiveOptions2D,
+) -> Result<AdaptiveSolution2D> {
+    select(problem, options, Search::Refined)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Search {
+    Adaptive,
+    Restarted,
+    Refined,
+}
+
+fn solve_transposed(problem: &TwoDProblem, options: TwoDOptions) -> Result<TwoDSolution> {
+    use std::mem::swap;
+
+    let mut flipped = problem.clone();
+    let [sheet] = flipped.sheets.as_mut_slice() else {
+        return solve_2d(flipped, options);
+    };
+    swap(&mut sheet.width, &mut sheet.height);
+    for d in &mut flipped.demands {
+        swap(&mut d.width, &mut d.height);
+    }
+    let min_side = options.min_usable_side;
+    let result = solve_2d(flipped, options)?;
+    // A transpose preserves relative rotation and area. Rebuild offcut
+    // metrics in the original frame because the partition is axis-sensitive.
+    let layouts = result
+        .layouts
+        .into_iter()
+        .map(|mut sheet| {
+            for p in &mut sheet.placements {
+                swap(&mut p.x, &mut p.y);
+                swap(&mut p.width, &mut p.height);
+            }
+            (0, sheet.placements)
+        })
+        .collect();
+    let unplaced = result
+        .unplaced
+        .into_iter()
+        .map(|d| super::model::ItemInstance2D {
+            name: d.name,
+            width: d.height,
+            height: d.width,
+            can_rotate: d.can_rotate,
+            fixed_rotation: None,
+        })
+        .collect();
+    TwoDSolution::from_layouts(
+        result.algorithm,
+        result.guillotine,
+        &problem.sheets,
+        layouts,
+        unplaced,
+        result.metrics,
+        min_side,
+    )
+}
+
+fn select(
+    problem: TwoDProblem,
+    options: AdaptiveOptions2D,
+    search: Search,
+) -> Result<AdaptiveSolution2D> {
     problem.validate()?;
     let total_quantity =
         problem.demands.iter().fold(0usize, |sum, d| sum.saturating_add(d.quantity));
@@ -97,12 +202,26 @@ pub fn solve_2d_adaptive(
     problem.ensure_feasible_demands()?;
     // Keeping the construction and its bound together makes continuing
     // for better offcuts monotone, even with a one-candidate budget.
-    let mut best = super::structural_candidate(&problem, &options.solver).map(|(s, _)| s);
-    let lower_bound = match &best {
-        Some(solution) => solution.sheet_count,
-        None => lower_bound_2d(&problem)?,
+    let restart = search != Search::Adaptive;
+    let refine = search == Search::Refined
+        && options.solver.guillotine_required
+        && matches!(problem.sheets.as_slice(), [s] if !s.edge_kerf_relief)
+        && total_quantity <= 128;
+    let mut scales = refine.then(|| super::bounds::RefinementGuide::new(&problem));
+    let mut guide = None;
+    let mut best = if restart {
+        None // Auto already tries the geometric shortcuts within each pass.
+    } else {
+        super::structural_candidate(&problem, &options.solver).map(|(s, _)| s)
     };
-    let algorithms: &[TwoDAlgorithm] = if options.solver.guillotine_required {
+    let mut lower_bound = match (&best, &scales) {
+        (Some(solution), _) => solution.sheet_count,
+        (None, Some(cached)) => cached.lower,
+        (None, None) => lower_bound_2d(&problem)?,
+    };
+    let algorithms: &[TwoDAlgorithm] = if restart {
+        &[TwoDAlgorithm::Auto; 11]
+    } else if options.solver.guillotine_required {
         &[
             TwoDAlgorithm::GuillotineBestShortSideFit,
             TwoDAlgorithm::GuillotineShorterLeftoverAxis,
@@ -133,17 +252,23 @@ pub fn solve_2d_adaptive(
     let mut explored_states = best.as_ref().map_or(0, |s| s.metrics.explored_states);
     let mut iterations = best.as_ref().map_or(0, |s| s.metrics.iterations);
     let mut stopped_on_bound = options.stop_on_count_bound && best.is_some();
-    for &algorithm in algorithms {
+    for (pass, &algorithm) in algorithms.iter().enumerate() {
         if stopped_on_bound || candidates_run == options.max_candidates {
             break;
         }
+        let seed = options.solver.seed.unwrap_or(0);
         let solver_options = TwoDOptions {
             algorithm,
-            seed: Some(options.solver.seed.unwrap_or(0)),
+            seed: Some(if restart { seed.wrapping_add(pass as u64) } else { seed }),
             ..options.solver.clone()
         };
         candidates_run += 1;
-        match solve_2d(problem.clone(), solver_options) {
+        let attempt = if restart && pass % 2 == 1 {
+            solve_transposed(&problem, solver_options)
+        } else {
+            solve_2d(problem.clone(), solver_options)
+        };
+        match attempt {
             Ok(solution) => {
                 explored_states = explored_states.saturating_add(solution.metrics.explored_states);
                 iterations = iterations.saturating_add(solution.metrics.iterations);
@@ -153,6 +278,15 @@ pub fn solve_2d_adaptive(
             }
             Err(error) => last_error = Some(error),
         }
+        if let Some(inc) = &best
+            && inc.unplaced.is_empty()
+            && inc.sheet_count > lower_bound
+            && let Some(cached) = scales.take()
+        {
+            let stronger = cached.strengthen(&problem, inc.sheet_count);
+            lower_bound = stronger.0;
+            guide = Some(stronger);
+        }
         let count_optimal = best.as_ref().is_some_and(|solution| {
             solution.unplaced.is_empty() && solution.sheet_count == lower_bound
         });
@@ -161,11 +295,30 @@ pub fn solve_2d_adaptive(
     }
     let mut solution = best
         .ok_or_else(|| last_error.unwrap_or_else(|| invalid("solver", "no candidate succeeded")))?;
+    if let Some(guide) = guide
+        && solution.unplaced.is_empty()
+        && solution.sheet_count > lower_bound
+    {
+        let mut work =
+            super::SolverMetrics2D { iterations: 0, explored_states: 0, notes: Vec::new() };
+        if let Some(improvement) =
+            super::adaptive_spaces::refine(&problem, &options.solver, &solution, &guide, &mut work)
+        {
+            solution = improvement;
+        }
+        iterations = iterations.saturating_add(work.iterations);
+        explored_states = explored_states.saturating_add(work.explored_states);
+    }
     let count_optimal = solution.unplaced.is_empty() && solution.sheet_count == lower_bound;
     solution.metrics.iterations = iterations;
     solution.metrics.explored_states = explored_states;
+    let mode = match search {
+        Search::Adaptive => "adaptive",
+        Search::Restarted => "Auto restarts",
+        Search::Refined => "refined restarts",
+    };
     solution.metrics.notes.push(format!(
-        "adaptive: {candidates_run} algorithms; count lower bound {lower_bound}; count optimal {count_optimal}; secondary metrics not certified"
+        "{mode}: {candidates_run} calls; count lower bound {lower_bound}; count optimal {count_optimal}; secondary metrics not certified"
     ));
     Ok(AdaptiveSolution2D {
         solution,
@@ -369,5 +522,112 @@ mod tests {
         let decoded: AdaptiveSolution2D =
             serde_json::from_str(&serde_json::to_string(&result).expect("encode")).expect("decode");
         assert_eq!(decoded, result);
+    }
+
+    #[test]
+    fn restarts_respect_budget_bound_and_seed_wrap() {
+        let p = squares();
+        let mut opts = AdaptiveOptions2D {
+            solver: TwoDOptions { seed: Some(u64::MAX), ..Default::default() },
+            max_candidates: 4,
+            ..Default::default()
+        };
+        let first = solve_2d_restarted(p.clone(), opts.clone()).expect("first pass");
+        assert_eq!(first.candidates_run, 1);
+        assert!(first.stopped_on_bound && first.count_optimal);
+        opts.stop_on_count_bound = false;
+        let all = solve_2d_restarted(p.clone(), opts.clone()).expect("all passes");
+        assert_eq!(all.candidates_run, 4);
+        assert!(all.candidate_limit_reached && !all.stopped_on_bound);
+        assert!(!first.solution.is_better_than(&all.solution));
+        assert_eq!(solve_2d_restarted(p.clone(), opts.clone()).expect("replay"), all);
+        opts.max_candidates = 0;
+        assert!(matches!(
+            solve_2d_restarted(p, opts),
+            Err(BinPackingError::InvalidConstraint { .. })
+        ));
+    }
+
+    #[test]
+    fn refined_proves_a_minimum_that_the_area_and_scale_bounds_miss() {
+        // No two widths sum to four or less. Stacking all three needs height five.
+        let mut p = squares();
+        p.sheets[0].width = 4;
+        p.sheets[0].height = 4;
+        p.demands = [(3, 1), (2, 2), (3, 2)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (width, height))| RectDemand2D {
+                name: format!("part{i}"),
+                width,
+                height,
+                quantity: 1,
+                can_rotate: false,
+            })
+            .collect();
+        let mut opts = AdaptiveOptions2D {
+            solver: TwoDOptions { guillotine_required: true, ..Default::default() },
+            max_candidates: 3,
+            ..Default::default()
+        };
+        assert_eq!(lower_bound_2d(&p).expect("base bound"), 1);
+        let result = solve_2d_refined(p.clone(), opts.clone()).expect("refined");
+        assert_eq!((result.lower_bound, result.solution.sheet_count), (2, 2));
+        assert!(result.stopped_on_bound && result.count_optimal);
+        assert_eq!(result.candidates_run, 1);
+        super::super::bounded_search::validate_solution(&p, &result.solution).expect("valid");
+        opts.stop_on_count_bound = false;
+        let all = solve_2d_refined(p.clone(), opts.clone()).expect("all starts");
+        assert!(all.count_optimal && !all.stopped_on_bound);
+        assert_eq!(all.candidates_run, 3);
+        p.sheets[0].quantity = Some(1);
+        let partial = solve_2d_refined(p, opts).expect("partial layout");
+        assert!(!partial.solution.unplaced.is_empty() && !partial.count_optimal);
+    }
+
+    #[test]
+    fn transposed_pass_restores_grain_kerf_offcuts_and_shortages() {
+        let mut p = squares();
+        let sheet = &mut p.sheets[0];
+        sheet.width = 19;
+        sheet.kerf = 1;
+        let d = &mut p.demands[0];
+        d.width = 8;
+        d.height = 4;
+        d.can_rotate = false;
+        p.demands.push(RectDemand2D {
+            name: "rotated".into(),
+            width: 3,
+            height: 15,
+            quantity: 1,
+            can_rotate: true,
+        });
+        let opts =
+            TwoDOptions { guillotine_required: true, min_usable_side: 2, ..Default::default() };
+        let s = solve_transposed(&p, opts.clone()).expect("complete");
+        assert!(s.guillotine && s.unplaced.is_empty());
+        super::super::bounded_search::validate_solution(&p, &s).expect("valid original axes");
+        for layout in &s.layouts {
+            assert_eq!((layout.width, layout.height), (19, 10));
+            assert_eq!(
+                (layout.largest_usable_drop_area, layout.sum_sq_usable_drop_areas),
+                super::super::drops::usable_drop_metrics(&p.sheets[0], &layout.placements, 2)
+            );
+        }
+        p.sheets[0].quantity = Some(1);
+        let partial = solve_transposed(&p, opts.clone()).expect("partial");
+        assert!(!partial.unplaced.is_empty());
+        for d in partial.unplaced {
+            assert!(p.demands.iter().any(|source| {
+                source.name == d.name && source.width == d.width && source.height == d.height
+            }));
+        }
+        let r = solve_2d_restarted(
+            p,
+            AdaptiveOptions2D { solver: opts, max_candidates: 2, ..Default::default() },
+        )
+        .expect("shortage");
+        assert!(!r.count_optimal && !r.stopped_on_bound);
+        assert_eq!(r.candidates_run, 2);
     }
 }

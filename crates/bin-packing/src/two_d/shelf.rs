@@ -12,6 +12,9 @@ struct SheetState {
     stock_index: usize,
     shelves: Vec<Shelf>,
     placements: Vec<Placement2D>,
+    max_rem_w: u32,
+    max_shelf_h: u32,
+    rem_h: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -88,30 +91,38 @@ fn solve_shelf(
     let mut usage_counts = vec![0_usize; problem.sheets.len()];
     let mut unplaced = Vec::new();
     let mut explored_states = 0_usize;
+    let mut first_possible_sheet = 0usize;
+    let mut previous_geom = None;
 
     for (item_index, item) in items.iter().enumerate() {
         explored_states = explored_states.saturating_add(1);
-
-        if let Some(candidate) = choose_existing_shelf(problem, &sheets, item, strategy) {
-            let sheet_kerf = problem.sheets[sheets[candidate.sheet_index].stock_index].kerf;
-            place_on_existing_shelf(
-                &mut sheets[candidate.sheet_index],
-                sheet_kerf,
-                item,
-                candidate,
-            );
-            continue;
+        let geom = (item.width, item.height, item.can_rotate, item.fixed_rotation);
+        if previous_geom != Some(geom) {
+            first_possible_sheet = 0;
+            previous_geom = Some(geom);
         }
 
-        if let Some(candidate) = choose_new_shelf(problem, &sheets, item, strategy) {
-            place_on_new_shelf(&mut sheets[candidate.sheet_index], item, candidate);
+        if let Some(candidate) =
+            choose_existing_shelf(problem, &sheets, first_possible_sheet, item, strategy)
+        {
+            let sheet_def = &problem.sheets[sheets[candidate.sheet_index].stock_index];
+            place_on_existing_shelf(&mut sheets[candidate.sheet_index], sheet_def, item, candidate);
             continue;
         }
 
         if let Some(candidate) =
+            choose_new_shelf(problem, &sheets, first_possible_sheet, item, strategy)
+        {
+            let sheet_def = &problem.sheets[sheets[candidate.sheet_index].stock_index];
+            place_on_new_shelf(&mut sheets[candidate.sheet_index], sheet_def, item, candidate);
+            continue;
+        }
+
+        first_possible_sheet = sheets.len();
+        if let Some(candidate) =
             choose_new_sheet(problem, item, &usage_counts, &items[item_index + 1..])
         {
-            open_new_sheet(&mut sheets, item, candidate);
+            open_new_sheet(problem, &mut sheets, item, candidate);
             usage_counts[candidate.stock_index] =
                 usage_counts[candidate.stock_index].saturating_add(1);
         } else {
@@ -119,12 +130,19 @@ fn solve_shelf(
         }
     }
 
+    // Shelf layouts are two-stage horizontal/vertical strip cuts. Verify
+    // shelf bounds and kerf gaps directly in O(N log S) time without cloning
+    // or running quadratic general slicing-tree reconstruction.
+    let guillotine = sheets.iter().all(|sheet| {
+        let stock = &problem.sheets[sheet.stock_index];
+        sheet_shelves_are_guillotine(sheet, stock)
+    });
     let layouts =
         sheets.into_iter().map(|sheet| (sheet.stock_index, sheet.placements)).collect::<Vec<_>>();
 
     TwoDSolution::from_layouts(
         algorithm,
-        false,
+        guillotine,
         &problem.sheets,
         layouts,
         unplaced,
@@ -137,14 +155,66 @@ fn solve_shelf(
     )
 }
 
+fn sheet_shelves_are_guillotine(sheet: &SheetState, stock: &super::model::Sheet2D) -> bool {
+    let (eff_w, eff_h) = super::model::effective_bounds(stock);
+    let kerf = stock.kerf;
+    let mut min_next_y: Option<u32> = Some(0);
+    for shelf in &sheet.shelves {
+        let Some(expected_y) = min_next_y else {
+            return false;
+        };
+        if shelf.height == 0 || shelf.y < expected_y {
+            return false;
+        }
+        let Some(end_y) = shelf.y.checked_add(shelf.height) else {
+            return false;
+        };
+        if end_y > eff_h {
+            return false;
+        }
+        min_next_y = end_y.checked_add(kerf);
+    }
+    let mut next_x: Vec<Option<u32>> = vec![Some(0); sheet.shelves.len()];
+    for p in &sheet.placements {
+        if p.width == 0 || p.height == 0 {
+            return false;
+        }
+        let Ok(si) = sheet.shelves.binary_search_by_key(&p.y, |s| s.y) else {
+            return false;
+        };
+        if p.height > sheet.shelves[si].height {
+            return false;
+        }
+        let Some(min_x) = next_x[si] else {
+            return false;
+        };
+        if p.x < min_x {
+            return false;
+        }
+        let Some(end_x) = p.x.checked_add(p.width) else {
+            return false;
+        };
+        if end_x > eff_w {
+            return false;
+        }
+        next_x[si] = end_x.checked_add(kerf);
+    }
+    true
+}
+
 fn choose_existing_shelf(
     problem: &TwoDProblem,
     sheets: &[SheetState],
+    first_possible_sheet: usize,
     item: &ItemInstance2D,
     strategy: ShelfStrategy,
 ) -> Option<ExistingShelfCandidate> {
+    let min_side = item.width.min(item.height);
     match strategy {
         ShelfStrategy::NextFit => sheets.last().and_then(|sheet| {
+            if sheet.max_rem_w < min_side || sheet.max_shelf_h < min_side {
+                return None;
+            }
             let sheet_index = sheets.len().saturating_sub(1);
             let sheet_def = &problem.sheets[sheet.stock_index];
             let (eff_w, _eff_h) = crate::two_d::model::effective_bounds(sheet_def);
@@ -161,7 +231,10 @@ fn choose_existing_shelf(
             })
         }),
         ShelfStrategy::FirstFit => {
-            for (sheet_index, sheet) in sheets.iter().enumerate() {
+            for (sheet_index, sheet) in sheets.iter().enumerate().skip(first_possible_sheet) {
+                if sheet.max_rem_w < min_side || sheet.max_shelf_h < min_side {
+                    continue;
+                }
                 let sheet_def = &problem.sheets[sheet.stock_index];
                 let (eff_w, _eff_h) = crate::two_d::model::effective_bounds(sheet_def);
                 for (shelf_index, shelf) in sheet.shelves.iter().enumerate() {
@@ -179,24 +252,38 @@ fn choose_existing_shelf(
             }
             None
         }
-        ShelfStrategy::BestFit => sheets
-            .iter()
-            .enumerate()
-            .flat_map(|(sheet_index, sheet)| {
+        ShelfStrategy::BestFit => {
+            let mut best: Option<ExistingShelfCandidate> = None;
+            for (sheet_index, sheet) in sheets.iter().enumerate().skip(first_possible_sheet) {
+                if sheet.max_rem_w < min_side || sheet.max_shelf_h < min_side {
+                    continue;
+                }
                 let sheet_def = &problem.sheets[sheet.stock_index];
                 let (eff_w, _eff_h) = crate::two_d::model::effective_bounds(sheet_def);
-                sheet.shelves.iter().enumerate().filter_map(move |(shelf_index, shelf)| {
-                    existing_shelf_candidate(
+                for (shelf_index, shelf) in sheet.shelves.iter().enumerate() {
+                    if shelf.height < min_side {
+                        continue;
+                    }
+                    if let Some(cand) = existing_shelf_candidate(
                         sheet_index,
                         shelf_index,
                         eff_w,
                         sheet_def.kerf,
                         shelf,
                         item,
-                    )
-                })
-            })
-            .min_by(compare_existing_candidates),
+                    ) && best
+                        .as_ref()
+                        .is_none_or(|b| compare_existing_candidates(&cand, b).is_lt())
+                    {
+                        best = Some(cand);
+                        if cand.remaining_width == 0 && cand.height == min_side {
+                            return best;
+                        }
+                    }
+                }
+            }
+            best
+        }
     }
 }
 
@@ -232,15 +319,23 @@ fn existing_shelf_candidate(
 fn choose_new_shelf(
     problem: &TwoDProblem,
     sheets: &[SheetState],
+    first_possible_sheet: usize,
     item: &ItemInstance2D,
     strategy: ShelfStrategy,
 ) -> Option<NewShelfCandidate> {
+    let min_side = item.width.min(item.height);
     match strategy {
         ShelfStrategy::NextFit => sheets.last().and_then(|sheet| {
+            if sheet.rem_h < min_side {
+                return None;
+            }
             new_shelf_candidate(problem, sheets.len().saturating_sub(1), sheet, item)
         }),
         ShelfStrategy::FirstFit => {
-            for (sheet_index, sheet) in sheets.iter().enumerate() {
+            for (sheet_index, sheet) in sheets.iter().enumerate().skip(first_possible_sheet) {
+                if sheet.rem_h < min_side {
+                    continue;
+                }
                 if let Some(candidate) = new_shelf_candidate(problem, sheet_index, sheet, item) {
                     return Some(candidate);
                 }
@@ -250,6 +345,8 @@ fn choose_new_shelf(
         ShelfStrategy::BestFit => sheets
             .iter()
             .enumerate()
+            .skip(first_possible_sheet)
+            .filter(|(_, sheet)| sheet.rem_h >= min_side)
             .filter_map(|(sheet_index, sheet)| {
                 new_shelf_candidate(problem, sheet_index, sheet, item)
             })
@@ -318,33 +415,60 @@ fn choose_new_sheet(
         .min_by(compare_new_sheet_candidates)
 }
 
+fn recompute_max_rem_w(sheet: &mut SheetState, stock: &super::model::Sheet2D) {
+    let (eff_w, _) = super::model::effective_bounds(stock);
+    let kerf = stock.kerf;
+    sheet.max_rem_w = sheet
+        .shelves
+        .iter()
+        .map(|s| {
+            let gap = if s.used_width == 0 { 0 } else { kerf };
+            eff_w.saturating_sub(s.used_width.saturating_add(gap))
+        })
+        .max()
+        .unwrap_or(0);
+}
+
 fn place_on_existing_shelf(
     sheet: &mut SheetState,
-    sheet_kerf: u32,
+    stock: &super::model::Sheet2D,
     item: &ItemInstance2D,
     candidate: ExistingShelfCandidate,
 ) {
     let shelf = &mut sheet.shelves[candidate.shelf_index];
-    let gap = if shelf.used_width == 0 { 0 } else { sheet_kerf };
+    let gap = if shelf.used_width == 0 { 0 } else { stock.kerf };
     let x = shelf.used_width.saturating_add(gap);
     shelf.used_width = x.saturating_add(candidate.width);
+    let y = shelf.y;
 
     sheet.placements.push(Placement2D {
         name: item.name.clone(),
         x,
-        y: shelf.y,
+        y,
         width: candidate.width,
         height: candidate.height,
         rotated: candidate.rotated,
     });
+    recompute_max_rem_w(sheet, stock);
 }
 
-fn place_on_new_shelf(sheet: &mut SheetState, item: &ItemInstance2D, candidate: NewShelfCandidate) {
+fn place_on_new_shelf(
+    sheet: &mut SheetState,
+    stock: &super::model::Sheet2D,
+    item: &ItemInstance2D,
+    candidate: NewShelfCandidate,
+) {
+    let (eff_w, eff_h) = super::model::effective_bounds(stock);
     sheet.shelves.push(Shelf {
         y: candidate.y,
         height: candidate.height,
         used_width: candidate.width,
     });
+    sheet.max_shelf_h = sheet.max_shelf_h.max(candidate.height);
+    let shelf_rem_w = eff_w.saturating_sub(candidate.width.saturating_add(stock.kerf));
+    sheet.max_rem_w = sheet.max_rem_w.max(shelf_rem_w);
+    let end_y = candidate.y.saturating_add(candidate.height);
+    sheet.rem_h = eff_h.saturating_sub(end_y.saturating_add(stock.kerf));
     sheet.placements.push(Placement2D {
         name: item.name.clone(),
         x: 0,
@@ -356,10 +480,13 @@ fn place_on_new_shelf(sheet: &mut SheetState, item: &ItemInstance2D, candidate: 
 }
 
 fn open_new_sheet(
+    problem: &TwoDProblem,
     sheets: &mut Vec<SheetState>,
     item: &ItemInstance2D,
     candidate: NewSheetCandidate,
 ) {
+    let stock = &problem.sheets[candidate.stock_index];
+    let (eff_w, eff_h) = super::model::effective_bounds(stock);
     sheets.push(SheetState {
         stock_index: candidate.stock_index,
         shelves: vec![Shelf { y: 0, height: candidate.height, used_width: candidate.width }],
@@ -371,6 +498,9 @@ fn open_new_sheet(
             height: candidate.height,
             rotated: candidate.rotated,
         }],
+        max_rem_w: eff_w.saturating_sub(candidate.width.saturating_add(stock.kerf)),
+        max_shelf_h: candidate.height,
+        rem_h: eff_h.saturating_sub(candidate.height.saturating_add(stock.kerf)),
     });
 }
 
@@ -555,5 +685,30 @@ mod tests {
         let max_right =
             sheet.placements.iter().map(|p| p.x + p.width).max().expect("placements nonempty");
         assert_eq!(max_right, 49);
+    }
+
+    #[test]
+    fn tall_single_column_shelf_validates_in_linear_time() {
+        let problem = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "strip".into(),
+                width: 1,
+                height: 4096,
+                cost: 1.0,
+                quantity: None,
+                kerf: 0,
+                edge_kerf_relief: false,
+            }],
+            demands: vec![RectDemand2D {
+                name: "unit".into(),
+                width: 1,
+                height: 1,
+                quantity: 4096,
+                can_rotate: false,
+            }],
+        };
+        let sol = solve_ffdh(&problem, &TwoDOptions::default()).expect("4096-row shelf");
+        assert!(sol.guillotine && sol.unplaced.is_empty());
+        assert_eq!((sol.sheet_count, sol.layouts[0].placements.len()), (1, 4096));
     }
 }

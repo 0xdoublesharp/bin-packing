@@ -18,6 +18,7 @@ struct SkylineNode {
 struct SheetState {
     stock_index: usize,
     nodes: Vec<SkylineNode>,
+    min_y: u32,
     placements: Vec<Placement2D>,
 }
 
@@ -70,14 +71,24 @@ fn solve_with_strategy(
     let mut sheets = Vec::<SheetState>::new();
     let mut usage_counts = vec![0_usize; problem.sheets.len()];
     let mut unplaced = Vec::new();
+    let mut first_possible_sheet = 0usize;
+    let mut previous = None;
 
     for (item_index, item) in items.iter().enumerate() {
-        if let Some(candidate) = choose_existing_candidate(problem, &sheets, item, strategy) {
+        let geometry = (item.width, item.height, item.can_rotate, item.fixed_rotation);
+        if previous != Some(geometry) {
+            first_possible_sheet = 0;
+            previous = Some(geometry);
+        }
+        if let Some(candidate) =
+            choose_existing_candidate(problem, &sheets, first_possible_sheet, item, strategy)
+        {
             let sheet_def = &problem.sheets[sheets[candidate.sheet_index].stock_index];
             place_candidate(sheet_def, &mut sheets[candidate.sheet_index], item, candidate);
             continue;
         }
 
+        first_possible_sheet = sheets.len();
         if let Some(new_sheet) =
             choose_new_sheet(problem, item, &usage_counts, strategy, &items[item_index + 1..])
         {
@@ -86,6 +97,7 @@ fn solve_with_strategy(
             let mut state = SheetState {
                 stock_index: new_sheet.stock_index,
                 nodes: vec![SkylineNode { x: 0, y: 0, width: eff_w }],
+                min_y: 0,
                 placements: Vec::new(),
             };
 
@@ -134,12 +146,24 @@ fn solve_with_strategy(
 fn choose_existing_candidate(
     problem: &TwoDProblem,
     sheets: &[SheetState],
+    first_possible_sheet: usize,
     item: &ItemInstance2D,
     strategy: SkylineStrategy,
 ) -> Option<Candidate> {
+    let min_h = match item.fixed_rotation {
+        Some(false) => item.height,
+        Some(true) => item.width,
+        None if !item.can_rotate => item.height,
+        None => item.width.min(item.height),
+    };
     sheets
         .iter()
         .enumerate()
+        .skip(first_possible_sheet)
+        .filter(|(_, sheet)| {
+            let (_, eff_h) = effective_bounds(&problem.sheets[sheet.stock_index]);
+            sheet.min_y.saturating_add(min_h) <= eff_h
+        })
         .flat_map(|(sheet_index, sheet)| {
             sheet.nodes.iter().enumerate().flat_map(move |(node_index, node)| {
                 item.orientations().filter_map(move |(width, height, rotated)| {
@@ -179,28 +203,33 @@ fn choose_new_sheet(
     strategy: SkylineStrategy,
     remaining_items: &[ItemInstance2D],
 ) -> Option<NewSheetCandidate> {
-    problem
-        .sheets
-        .iter()
-        .enumerate()
-        .filter(|(index, sheet)| {
-            sheet.quantity.map(|quantity| usage_counts[*index] < quantity).unwrap_or(true)
-        })
-        .flat_map(|(stock_index, sheet)| {
-            item.orientations_on(sheet).map(move |(width, height, rotated)| NewSheetCandidate {
+    let mut raw: Vec<(usize, u32, u32, bool)> = Vec::with_capacity(problem.sheets.len() * 2);
+    for (stock_index, sheet) in problem.sheets.iter().enumerate() {
+        if sheet.quantity.map(|quantity| usage_counts[stock_index] < quantity).unwrap_or(true) {
+            for (width, height, rotated) in item.orientations_on(sheet) {
+                raw.push((stock_index, width, height, rotated));
+            }
+        }
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    let need_projection = raw.len() > 1;
+    raw.into_iter()
+        .map(|(stock_index, width, height, rotated)| {
+            let sheet = &problem.sheets[stock_index];
+            NewSheetCandidate {
                 stock_index,
                 width,
                 height,
                 rotated,
-                projected_fit_count: projected_fresh_sheet_fit_count(
-                    problem,
-                    sheet,
-                    width,
-                    height,
-                    remaining_items,
-                ),
+                projected_fit_count: if need_projection {
+                    projected_fresh_sheet_fit_count(problem, sheet, width, height, remaining_items)
+                } else {
+                    0
+                },
                 cost: sheet.cost,
-            })
+            }
         })
         .min_by(|left, right| {
             // A fresh sheet places the item flush in the bottom-left corner, so there
@@ -332,6 +361,7 @@ fn place_candidate(
         raised_width,
         raised_height,
     );
+    sheet.min_y = sheet.nodes.iter().map(|n| n.y).min().unwrap_or(u32::MAX);
 }
 
 fn add_skyline_level(
@@ -453,6 +483,7 @@ mod tests {
                 SkylineNode { x: 6, y: 5, width: 6 },
                 SkylineNode { x: 12, y: 0, width: 2 },
             ],
+            min_y: 0,
             placements: vec![super::Placement2D {
                 name: "right".into(),
                 x: 6,
@@ -541,6 +572,7 @@ mod tests {
         let sheet = SheetState {
             stock_index: 0,
             nodes: vec![SkylineNode { x: 0, y: 0, width: 2 }, SkylineNode { x: 2, y: 1, width: 2 }],
+            min_y: 0,
             placements: Vec::new(),
         };
 
@@ -573,6 +605,7 @@ mod tests {
         let sheet = SheetState {
             stock_index: 0,
             nodes: vec![SkylineNode { x: 0, y: 0, width: 2 }, SkylineNode { x: 2, y: 3, width: 6 }],
+            min_y: 0,
             placements: Vec::new(),
         };
 
@@ -585,6 +618,7 @@ mod tests {
         let flat_sheet = SheetState {
             stock_index: 0,
             nodes: vec![SkylineNode { x: 0, y: 0, width: 8 }],
+            min_y: 0,
             placements: Vec::new(),
         };
         let flat_fit = skyline_fit(&problem, &flat_sheet, 0, 4, 2).expect("fit should succeed");

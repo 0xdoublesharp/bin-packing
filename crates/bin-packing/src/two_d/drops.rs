@@ -14,7 +14,7 @@
 //! See `docs/superpowers/specs/2026-04-14-waste-consolidation-2d-design.md`
 //! for the formal definitions.
 
-use super::model::{Placement2D, Sheet2D};
+use super::model::{Placement2D, Rect, Sheet2D};
 
 /// Compute `(largest_usable_drop_area, sum_sq_usable_drop_areas)` for a
 /// finished layout. Filters by `min_usable_side`: any rectangle with
@@ -42,7 +42,38 @@ pub(crate) fn usable_drop_metrics(
     if min_usable_side > sheet.width.min(sheet.height) {
         return (0, 0);
     }
-    let mut clipped = clipped_placements(sheet, placements);
+    let clipped = clipped_placements(sheet, placements);
+    usable_drop_metrics_clipped(sheet, clipped, min_usable_side)
+}
+
+/// Same metrics directly from compact `Rect` placements (avoids cloning `Placement2D`
+/// strings inside `rotation_tree` nodes).
+pub(super) fn usable_drop_metrics_rects(
+    sheet: &Sheet2D,
+    placements: &[Rect],
+    min_usable_side: u32,
+) -> (u64, u128) {
+    if min_usable_side > sheet.width.min(sheet.height) {
+        return (0, 0);
+    }
+    let clipped: Vec<ClippedPlacement> = placements
+        .iter()
+        .filter_map(|p| {
+            let x_lo = p.x.min(sheet.width);
+            let x_hi = p.x.saturating_add(p.width).min(sheet.width);
+            let y_lo = p.y.min(sheet.height);
+            let y_hi = p.y.saturating_add(p.height).min(sheet.height);
+            (x_lo < x_hi && y_lo < y_hi).then_some(ClippedPlacement { x_lo, x_hi, y_lo, y_hi })
+        })
+        .collect();
+    usable_drop_metrics_clipped(sheet, clipped, min_usable_side)
+}
+
+fn usable_drop_metrics_clipped(
+    sheet: &Sheet2D,
+    mut clipped: Vec<ClippedPlacement>,
+    min_usable_side: u32,
+) -> (u64, u128) {
     if clipped.is_empty() {
         let area = u64::from(sheet.width) * u64::from(sheet.height);
         return (area, u128::from(area).pow(2));
