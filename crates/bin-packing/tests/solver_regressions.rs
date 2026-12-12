@@ -1108,6 +1108,39 @@ fn two_d_solution_round_trips_through_serde_json() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn one_d_auto_respects_repeated_pattern_opt_outs() {
+    let problem = OneDProblem {
+        stock: vec![Stock1D {
+            name: "bar".into(),
+            length: 10,
+            trim: 0,
+            kerf: 0,
+            cost: 1.0,
+            available: None,
+        }],
+        demands: (0..14)
+            .map(|i| CutDemand1D { name: format!("row{i}"), length: 6, quantity: 8 })
+            .collect(),
+    };
+    let cover = solve_1d(problem.clone(), OneDOptions::default()).expect("14-row certificate");
+    assert_valid_1d_solution(&problem, &cover);
+    assert_eq!(cover.algorithm, "repeated_patterns");
+    assert!(cover.exact && cover.stock_count == 112);
+
+    for options in [
+        OneDOptions { auto_exact_max_types: 0, ..Default::default() },
+        OneDOptions { auto_exact_max_types: 13, ..Default::default() },
+        OneDOptions { auto_exact_max_quantity: 0, ..Default::default() },
+        OneDOptions { exact_pattern_limit: 0, ..Default::default() },
+    ] {
+        let s = solve_1d(problem.clone(), options).expect("heuristic fallback");
+        assert_valid_1d_solution(&problem, &s);
+        assert_eq!(s.algorithm, "first_fit_decreasing");
+        assert_eq!(s.metrics.enumerated_patterns, 0);
+    }
+}
+
+#[test]
 fn one_d_auto_skips_exact_backend_when_stock_has_multiple_types() {
     // stock.len() > 1 → exact backend rejected even though every other gate
     // would permit it.
@@ -1161,7 +1194,12 @@ fn one_d_auto_skips_exact_backend_when_stock_has_inventory_cap() {
         solution.algorithm, "column_generation",
         "auto must not escalate to the exact backend when inventory is capped"
     );
-    assert!(!solution.exact);
+    // Two cuts fit one of the available bars. The material bound already
+    // proves the count, independently of the column generation gate.
+    assert!(solution.exact && solution.unplaced.is_empty());
+    assert_eq!((solution.stock_count, solution.lower_bound), (1, Some(1.0)));
+    assert_eq!(solution.metrics.iterations, 1);
+    assert_eq!(solution.metrics.generated_patterns, 0);
 }
 
 #[test]
@@ -1185,7 +1223,10 @@ fn one_d_auto_skips_exact_backend_when_total_quantity_exceeds_gate() {
         solution.algorithm, "column_generation",
         "auto must not escalate to the exact backend when total quantity exceeds the gate"
     );
-    assert!(!solution.exact);
+    assert!(solution.exact && solution.unplaced.is_empty());
+    assert_eq!((solution.stock_count, solution.lower_bound), (2, Some(2.0)));
+    assert_eq!(solution.metrics.iterations, 1);
+    assert_eq!(solution.metrics.generated_patterns, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1211,6 +1252,8 @@ fn one_d_stock_with_zero_inventory_is_never_opened() {
     let solution = solve_1d(problem, OneDOptions::default()).expect("auto solve");
     assert_eq!(solution.stock_count, 0, "zero-inventory stock must never be opened");
     assert_eq!(solution.unplaced.len(), 2, "both cuts must be reported unplaced");
+    assert!(!solution.exact);
+    assert_eq!(solution.lower_bound, None);
 }
 
 // ---------------------------------------------------------------------------

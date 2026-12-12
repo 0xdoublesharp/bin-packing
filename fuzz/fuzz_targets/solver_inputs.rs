@@ -586,20 +586,18 @@ fn assert_close_enough(lhs: f64, rhs: f64, term_count: usize, what: &str) {
     assert!((lhs - rhs).abs() <= tolerance, "{what}: lhs={lhs} rhs={rhs} tolerance={tolerance}");
 }
 
-fn assert_placements_non_overlapping(placements: &[Placement2D]) {
-    for (left_index, left) in placements.iter().enumerate() {
-        for right in placements.iter().skip(left_index + 1) {
-            // Use saturating arithmetic — fuzz can supply dimensions that would
-            // overflow naive addition if the clamps above ever regressed.
-            let left_right = left.x.saturating_add(left.width);
-            let left_bottom = left.y.saturating_add(left.height);
-            let right_right = right.x.saturating_add(right.width);
-            let right_bottom = right.y.saturating_add(right.height);
-            let separated = left_right <= right.x
-                || right_right <= left.x
-                || left_bottom <= right.y
-                || right_bottom <= left.y;
-            assert!(separated, "placements overlap: {left:?} vs {right:?}");
+fn assert_edge_gap_respected(placements: &[Placement2D], kerf: u32) {
+    // A full gap is required on at least one axis, including diagonal pairs.
+    let end = |start, length| u64::from(start) + u64::from(length) + u64::from(kerf);
+    for (i, a) in placements.iter().enumerate() {
+        for b in &placements[i + 1..] {
+            assert!(
+                end(a.x, a.width) <= u64::from(b.x)
+                    || end(b.x, b.width) <= u64::from(a.x)
+                    || end(a.y, a.height) <= u64::from(b.y)
+                    || end(b.y, b.height) <= u64::from(a.y),
+                "placements overlap or lack a gap of {kerf}: {a:?} vs {b:?}"
+            );
         }
     }
 }
@@ -626,7 +624,7 @@ fn assert_two_d_invariants(problem: &TwoDProblem, solution: &TwoDSolution) {
             sheet_lookup.get(&layout.sheet_name).expect("layout should reference a declared sheet");
         let sheet_area = u64::from(sheet.width) * u64::from(sheet.height);
 
-        assert_placements_non_overlapping(&layout.placements);
+        assert_edge_gap_respected(&layout.placements, sheet.kerf);
 
         let mut used_area = 0_u64;
         // Under edge_kerf_relief, the trailing placement may extend up to
@@ -716,49 +714,7 @@ fn assert_two_d_invariants(problem: &TwoDProblem, solution: &TwoDSolution) {
         assert_eq!(layout.width, sheet.width, "layout cached width mismatch");
         assert_eq!(layout.height, sheet.height, "layout cached height mismatch");
 
-        // Kerf edge-gap invariant: when the sheet declares a non-zero kerf,
-        // edge-adjacent placements must be separated by at least `kerf` along
-        // the shared axis. Overlap on both axes is already caught by
-        // `assert_placements_non_overlapping` above.
-        if sheet.kerf > 0 {
-            let kerf = sheet.kerf;
-            let placements = &layout.placements;
-            for (i, a) in placements.iter().enumerate() {
-                let a_right = a.x.saturating_add(a.width);
-                let a_bottom = a.y.saturating_add(a.height);
-                for b in placements.iter().skip(i + 1) {
-                    let b_right = b.x.saturating_add(b.width);
-                    let b_bottom = b.y.saturating_add(b.height);
-
-                    let y_overlap = a.y.max(b.y) < a_bottom.min(b_bottom);
-                    if y_overlap {
-                        let gap = if a_right <= b.x {
-                            b.x - a_right
-                        } else {
-                            a.x.saturating_sub(b_right)
-                        };
-                        assert!(
-                            gap >= kerf,
-                            "x-adjacent placements must be >= kerf={kerf} apart, got {gap}: {a:?} vs {b:?}"
-                        );
-                    }
-
-                    let x_overlap = a.x.max(b.x) < a_right.min(b_right);
-                    if x_overlap {
-                        let gap = if a_bottom <= b.y {
-                            b.y - a_bottom
-                        } else {
-                            a.y.saturating_sub(b_bottom)
-                        };
-                        assert!(
-                            gap >= kerf,
-                            "y-adjacent placements must be >= kerf={kerf} apart, got {gap}: {a:?} vs {b:?}"
-                        );
-                    }
-                }
-            }
-        }
-
+        assert!(layout.kerf_area <= layout.waste_area, "kerf exceeds unused material");
         total_waste = total_waste.saturating_add(layout.waste_area);
         *layout_counts_by_sheet.entry(layout.sheet_name.clone()).or_insert(0) += 1;
     }

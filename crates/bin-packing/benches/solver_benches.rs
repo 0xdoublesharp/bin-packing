@@ -10,6 +10,114 @@ use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, 
 fn benchmark_one_d(c: &mut Criterion) {
     let mut group = c.benchmark_group("solve_1d");
 
+    // The initial material bound certifies this heuristic packing.
+    let repeated = OneDProblem {
+        stock: vec![Stock1D {
+            name: "bar".into(),
+            length: 144,
+            kerf: 1,
+            trim: 2,
+            cost: 1.0,
+            available: None,
+        }],
+        demands: [12, 19, 26, 33, 40, 47, 18, 25]
+            .into_iter()
+            .map(|length| CutDemand1D { name: format!("cut_{length}"), length, quantity: 3 })
+            .collect(),
+    };
+    group.throughput(Throughput::Elements(24));
+    group.bench_function("ColumnGeneration/24", |bench| {
+        bench.iter(|| {
+            let solution = solve_1d(
+                black_box(repeated.clone()),
+                OneDOptions {
+                    algorithm: OneDAlgorithm::ColumnGeneration,
+                    seed: Some(13),
+                    ..OneDOptions::default()
+                },
+            )
+            .expect("benchmark should solve");
+            assert!(solution.exact);
+            assert_eq!(solution.stock_count, 5);
+            black_box(solution)
+        });
+    });
+
+    // Separate pricing and integer search from the early certificate case.
+    for (label, length, demands, bars, search) in [
+        ("Pricing", 10, &[(6, 3), (7, 3), (3, 1)][..], 6, false),
+        ("PatternSearch", 13, &[(8, 1), (7, 5), (5, 3), (4, 4), (3, 3), (2, 4)][..], 7, true),
+    ] {
+        let problem = OneDProblem {
+            stock: vec![Stock1D {
+                name: "bar".into(),
+                length,
+                kerf: 0,
+                trim: 0,
+                cost: 1.0,
+                available: None,
+            }],
+            demands: demands
+                .iter()
+                .enumerate()
+                .map(|(i, &(length, quantity))| CutDemand1D {
+                    name: format!("p{i}"),
+                    length,
+                    quantity,
+                })
+                .collect(),
+        };
+        let count = demands.iter().map(|pair| pair.1).sum::<usize>();
+        group.throughput(Throughput::Elements(count as u64));
+        group.bench_function(BenchmarkId::new(label, count), |bench| {
+            bench.iter(|| {
+                let solution = solve_1d(
+                    black_box(problem.clone()),
+                    OneDOptions {
+                        algorithm: OneDAlgorithm::ColumnGeneration,
+                        seed: Some(13),
+                        ..Default::default()
+                    },
+                )
+                .expect("benchmark should solve");
+                assert!(solution.exact);
+                assert_eq!(solution.stock_count, bars);
+                assert!(solution.metrics.generated_patterns > 0);
+                assert_eq!(solution.metrics.explored_states > 0, search);
+                black_box(solution)
+            });
+        });
+    }
+
+    // Repeated orders with a fractional pattern mix and a residual search.
+    let bulk = OneDProblem {
+        stock: vec![Stock1D {
+            name: "bar".into(),
+            length: 13,
+            kerf: 1,
+            trim: 2,
+            cost: 1.0,
+            available: None,
+        }],
+        demands: [(10, 27), (7, 23), (2, 25), (1, 31)]
+            .into_iter()
+            .map(|(length, quantity)| CutDemand1D {
+                name: format!("cut_{length}"),
+                length,
+                quantity,
+            })
+            .collect(),
+    };
+    group.throughput(Throughput::Elements(106));
+    group.bench_function("RepeatedPatterns/106", |bench| {
+        bench.iter(|| {
+            let s = solve_1d(black_box(bulk.clone()), OneDOptions::default()).expect("bulk order");
+            assert_eq!(s.algorithm, "repeated_patterns");
+            assert!(s.exact && s.stock_count == 55 && s.metrics.explored_states > 0);
+            black_box(s)
+        });
+    });
+
     for pieces in [20_usize, 50, 100] {
         let problem = OneDProblem {
             stock: vec![Stock1D {
