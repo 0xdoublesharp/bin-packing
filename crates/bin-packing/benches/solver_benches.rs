@@ -118,6 +118,52 @@ fn benchmark_one_d(c: &mut Criterion) {
         });
     });
 
+    let triples = OneDProblem {
+        stock: vec![Stock1D { length: 100, trim: 0, kerf: 0, ..bulk.stock[0].clone() }],
+        demands: (0..120)
+            .flat_map(|i| [25 + i % 9, 29 + i % 11, 46 - i % 9 - i % 11])
+            .enumerate()
+            .map(|(i, length)| CutDemand1D { name: i.to_string(), length, quantity: 1 })
+            .collect(),
+    };
+    group.throughput(Throughput::Elements(360));
+    group.bench_function("FullTriples/360", |bench| {
+        bench.iter(|| {
+            let result = solve_1d(black_box(triples.clone()), Default::default()).expect("triples");
+            assert_eq!(result.algorithm, "full_triples");
+            assert!(result.exact && result.stock_count == 120);
+            black_box(result)
+        });
+    });
+
+    // Every order has three potential bar occupancies. The material
+    // bound alone misses the required count by one bar.
+    let shortfall = OneDProblem {
+        stock: vec![Stock1D {
+            length: 24,
+            trim: 2,
+            kerf: 1,
+            available: None,
+            ..bulk.stock[0].clone()
+        }],
+        demands: [9, 6, 3, 6, 7, 5]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, n)| std::iter::repeat_n(5 + i as u32, n))
+            .enumerate()
+            .map(|(i, length)| CutDemand1D { name: i.to_string(), length, quantity: 1 })
+            .collect(),
+    };
+    group.throughput(Throughput::Elements(36));
+    group.bench_function("BinCompletion/36", |bench| {
+        bench.iter(|| {
+            let r = solve_1d(black_box(shortfall.clone()), Default::default()).expect("completion");
+            assert_eq!(r.algorithm, "bin_completion");
+            assert!(r.exact && r.stock_count == 14);
+            black_box(r)
+        });
+    });
+
     for pieces in [20_usize, 50, 100] {
         let problem = OneDProblem {
             stock: vec![Stock1D {
@@ -163,6 +209,74 @@ fn benchmark_one_d(c: &mut Criterion) {
 
 fn benchmark_two_d(c: &mut Criterion) {
     let mut group = c.benchmark_group("solve_2d");
+
+    // Ten binary decisions, twenty identical copies per decision.
+    let runs = TwoDProblem {
+        sheets: vec![Sheet2D {
+            name: "sheet".into(),
+            width: 50,
+            height: 42,
+            cost: 1.0,
+            kerf: 1,
+            quantity: None,
+            edge_kerf_relief: false,
+        }],
+        demands: (0..10)
+            .map(|i| RectDemand2D {
+                name: i.to_string(),
+                width: 16 + i,
+                height: 3 + i % 7,
+                quantity: 20,
+                can_rotate: true,
+            })
+            .collect(),
+    };
+    group.throughput(Throughput::Elements(200));
+    group.bench_function("RotationSearch/200", |bench| {
+        bench.iter(|| {
+            let result = solve_2d(
+                black_box(runs.clone()),
+                TwoDOptions { algorithm: TwoDAlgorithm::RotationSearch, ..Default::default() },
+            )
+            .expect("shared prefixes");
+            assert!(result.unplaced.is_empty());
+            black_box(result)
+        });
+    });
+
+    // Most work follows the last rotation. Under parallelism this should
+    // keep the batch sweep. A single worker can still use the cache.
+    let mut tail = TwoDProblem {
+        sheets: vec![Sheet2D { width: 60, height: 60, kerf: 0, ..runs.sheets[0].clone() }],
+        demands: (0..10)
+            .map(|i| RectDemand2D {
+                name: i.to_string(),
+                width: 8 + i % 4,
+                height: 7 - i % 3,
+                quantity: 1,
+                can_rotate: true,
+            })
+            .collect(),
+    };
+    tail.demands.push(RectDemand2D {
+        name: "tail".into(),
+        width: 2,
+        height: 1,
+        quantity: 100,
+        can_rotate: true,
+    });
+    group.throughput(Throughput::Elements(110));
+    group.bench_function("RotationSearchLateCopies/110", |bench| {
+        bench.iter(|| {
+            let result = solve_2d(
+                black_box(tail.clone()),
+                TwoDOptions { algorithm: TwoDAlgorithm::RotationSearch, ..Default::default() },
+            )
+            .expect("late copies");
+            assert!(result.unplaced.is_empty() && result.sheet_count == 1);
+            black_box(result)
+        });
+    });
 
     for count in [16_usize, 32, 64] {
         // Benchmark with kerf = 0 (pre-kerf-aware baseline) and kerf = 2
@@ -231,6 +345,68 @@ fn benchmark_two_d(c: &mut Criterion) {
 
 fn benchmark_three_d(c: &mut Criterion) {
     let mut group = c.benchmark_group("solve_3d");
+
+    let joined = ThreeDProblem {
+        bins: vec![Bin3D {
+            name: "stock".into(),
+            width: 10,
+            height: 10,
+            depth: 9,
+            cost: 1.0,
+            quantity: None,
+        }],
+        demands: [(6, 6, 9, 1), (7, 4, 9, 1), (3, 4, 9, 1), (2, 6, 3, 6)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (width, height, depth, quantity))| BoxDemand3D {
+                name: i.to_string(),
+                width,
+                height,
+                depth,
+                quantity,
+                allowed_rotations: RotationMask3D::XYZ,
+            })
+            .collect(),
+    };
+    group.throughput(Throughput::Elements(9));
+    group.bench_function("FaceBlocks/9", |bench| {
+        bench.iter(|| {
+            let result = solve_3d(black_box(joined.clone()), Default::default()).expect("joined");
+            assert_eq!(result.algorithm, "face_blocks");
+            assert!(result.exact && result.bin_count == 1);
+            black_box(result)
+        });
+    });
+
+    let masks = [RotationMask3D::XYZ, RotationMask3D::UPRIGHT, RotationMask3D::ALL];
+    let mixed = ThreeDProblem {
+        bins: vec![Bin3D { height: 9, depth: 8, quantity: Some(1), ..joined.bins[0].clone() }],
+        demands: [(8, 3, 3), (6, 3, 2), (5, 4, 5), (2, 3, 4), (8, 6, 5), (5, 5, 7)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (width, height, depth))| BoxDemand3D {
+                name: i.to_string(),
+                width,
+                height,
+                depth,
+                quantity: 1,
+                allowed_rotations: masks[i % 3],
+            })
+            .collect(),
+    };
+    group.throughput(Throughput::Elements(6));
+    group.bench_function("AdaptiveSpaces/6", |bench| {
+        bench.iter(|| {
+            let r = solve_3d(
+                black_box(mixed.clone()),
+                ThreeDOptions { multistart_runs: 0, ..Default::default() },
+            )
+            .expect("mixed rotations");
+            assert_eq!(r.algorithm, "adaptive_spaces");
+            assert!(r.exact && r.bin_count == 1 && r.unplaced.is_empty());
+            black_box(r)
+        });
+    });
 
     for count in [8_usize, 16, 32] {
         let problem = ThreeDProblem {
