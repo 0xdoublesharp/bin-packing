@@ -80,6 +80,16 @@ function solve2dAdaptive(problem, options) {
   return JSON.parse(native.solve2DAdaptive(stringify(problem), stringify(options ?? {})));
 }
 
+function solve2dRestarted(problem, options) {
+  if (!native.solve2DRestarted) throw new Error('solve2dRestarted is not available in this build (missing two-d feature)');
+  return JSON.parse(native.solve2DRestarted(stringify(problem), stringify(options ?? {})));
+}
+
+function solve2dRefined(problem, options) {
+  if (!native.solve2DRefined) throw new Error('solve2dRefined is not available in this build (missing two-d feature)');
+  return JSON.parse(native.solve2DRefined(stringify(problem), stringify(options ?? {})));
+}
+
 function lowerBound2d(problem) {
   if (!native.lowerBound2D) throw new Error('lowerBound2d is not available in this build (missing two-d feature)');
   return JSON.parse(native.lowerBound2D(stringify(problem)));
@@ -107,6 +117,8 @@ module.exports = {
   solve2dConstrained,
   solve3dConstrained,
   solve2dAdaptive,
+  solve2dRestarted,
+  solve2dRefined,
   lowerBound2d,
   plan2dSawCuts,
   solve1d,

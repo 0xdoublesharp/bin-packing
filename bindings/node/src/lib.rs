@@ -78,15 +78,36 @@ pub fn solve2d_adaptive(
     problem_json: String,
     options_json: Option<String>,
 ) -> napi::Result<String> {
-    use bin_packing::two_d::adaptive::{AdaptiveOptions2D, solve_2d_adaptive};
-    let problem = parse_json::<bin_packing::two_d::TwoDProblem>(&problem_json)?;
-    let options = options_json
-        .as_deref()
-        .map(parse_json::<AdaptiveOptions2D>)
-        .transpose()?
-        .unwrap_or_default();
-    let solution = solve_2d_adaptive(problem, options).map_err(to_napi_error)?;
-    serde_json::to_string(&solution).map_err(to_napi_error)
+    run_solver(
+        &problem_json,
+        options_json.as_deref(),
+        bin_packing::two_d::adaptive::solve_2d_adaptive,
+    )
+}
+
+/// Repeat the full 2D search with different seeds, keeping the best layout.
+#[napi]
+#[cfg(feature = "two-d")]
+pub fn solve2d_restarted(
+    problem_json: String,
+    options_json: Option<String>,
+) -> napi::Result<String> {
+    run_solver(
+        &problem_json,
+        options_json.as_deref(),
+        bin_packing::two_d::adaptive::solve_2d_restarted,
+    )
+}
+
+/// Add stronger sheet-count bounds and layout repair for eligible through-cut jobs.
+#[napi]
+#[cfg(feature = "two-d")]
+pub fn solve2d_refined(problem_json: String, options_json: Option<String>) -> napi::Result<String> {
+    run_solver(
+        &problem_json,
+        options_json.as_deref(),
+        bin_packing::two_d::adaptive::solve_2d_refined,
+    )
 }
 
 /// Compute a conservative sheet-count lower bound.

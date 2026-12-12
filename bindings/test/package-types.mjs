@@ -11,6 +11,9 @@ const base=fileURLToPath(new URL('..',import.meta.url));
 const metadata=JSON.parse(await readFile(join(base,'wasm/package.json'),'utf8'));
 function signatureSource(alias, values) {
   const declarations=[
+    ['adaptive2d','solve2dAdaptive','TwoDProblem','AdaptiveOptions2D','AdaptiveSolution2D'],
+    ['restarted2d','solve2dRestarted','TwoDProblem','AdaptiveOptions2D','AdaptiveSolution2D'],
+    ['refined2d','solve2dRefined','TwoDProblem','AdaptiveOptions2D','AdaptiveSolution2D'],
     ['optimized1d','solve1dOptimized','OptimizationProblem1D','OptimizationOptions','OptimizedSolution1D'],
     ['optimized2d','solve2dOptimized','OptimizationProblem2D','OptimizationOptions','OptimizedSolution2D'],
     ['optimized3d','solve3dOptimized','OptimizationProblem3D','OptimizationOptions','OptimizedSolution3D'],
@@ -20,7 +23,11 @@ function signatureSource(alias, values) {
     ['loadingOptimized3d','solve3dLoadingOptimized','OptimizationProblemLoading3D','OptimizationOptions','OptimizedSolutionLoading3D'],
     ['irregular','solveIrregular','IrregularProblem','IrregularOptions','IrregularSolution'],
   ];
-  return declarations.filter(([key])=>values[key]).map(([,fn,input,options,output])=>`const ${alias}${fn}: (problem: ${alias}.${input}, options?: ${alias}.${options} | null) => ${alias}.${output} = ${alias}.${fn};\n`).join('');
+  return declarations.map(([key,fn,input,options,output])=>{
+    if(!values[key])return `// @ts-expect-error This dimension is excluded from the package.\n${alias}.${fn};\n`;
+    return `const ${alias}${fn}: (problem: ${alias}.${input}, options?: ${alias}.${options} | null) => ${alias}.${output} = ${alias}.${fn};\n`
+      + `const ${alias}${key}: ${alias}.${output} = ${JSON.stringify(values[key])};\n`;
+  }).join('');
 }
 const work=await mkdtemp(join(tmpdir(),'bin-packing-types-'));
 try {
@@ -36,11 +43,8 @@ try {
     for(const dimension of dimensions.filter(d=>typeof d==='number'))source+=`const ${alias}D${dimension}: ${alias}.${['','OneD','TwoD','ThreeD'][dimension]}Solution = ${JSON.stringify(values[dimension])};\n`;
     if(dimensions.includes(1))source+=`const ${alias}MinCost1D: ${alias}.OneDSolution = ${JSON.stringify(values.minCost1d)};\n`;
     if(dimensions.includes(2))source+=`function ${alias}SawCounters(report: ${alias}.SawSearchReport2D): [number,number,boolean] { return [report.dominated_states,report.peak_dominance_units,report.dominance_table_saturated]; }\n`;
-    if(dimensions.includes(2))source+=`const ${alias}Constrained2D: ${alias}.ConstrainedSolution2D = ${JSON.stringify(values.constrained2d)};\nconst ${alias}Adaptive2D: ${alias}.AdaptiveSolution2D = ${JSON.stringify(values.adaptive2d)};\n`;
+    if(dimensions.includes(2))source+=`const ${alias}Constrained2D: ${alias}.ConstrainedSolution2D = ${JSON.stringify(values.constrained2d)};\n`;
     if(dimensions.includes(3))source+=`const ${alias}Constrained3D: ${alias}.ConstrainedSolution3D = ${JSON.stringify(values.constrained3d)};\n`;
-    for(const [key,type]of [['optimized1d','OptimizedSolution1D'],['optimized2d','OptimizedSolution2D'],['optimized3d','OptimizedSolution3D'],['staged2d','StagedSolution2D'],['stagedOptimized2d','OptimizedSolutionStaged2D'],['loading3d','LoadingSolution3D'],['loadingOptimized3d','OptimizedSolutionLoading3D'],['irregular','IrregularSolution']]) {
-      if(values[key])source+=`const ${alias}${key}: ${alias}.${type} = ${JSON.stringify(values[key])};\n`;
-    }
     if(dimensions.includes('irregular'))source+=`const ${alias}XY: ${alias}.IrregularObjective = 'open_dimension_xy';\n`;
     source+=signatureSource(alias,values);
     if(subpath.endsWith('/web')) {
@@ -54,8 +58,7 @@ try {
   for(const d of [1,2,3])source+=`const Native${d}: Native.${['','OneD','TwoD','ThreeD'][d]}Solution = ${JSON.stringify(values[d])};\n`;
   source+=`const NativeMinCost1D: Native.OneDSolution = ${JSON.stringify(values.minCost1d)};\n`;
   source+=`function NativeSawCounters(report: Native.SawSearchReport2D): [number,number,boolean] { return [report.dominated_states,report.peak_dominance_units,report.dominance_table_saturated]; }\n`;
-  source+=`const NativeConstrained2D: Native.ConstrainedSolution2D = ${JSON.stringify(values.constrained2d)};\nconst NativeAdaptive2D: Native.AdaptiveSolution2D = ${JSON.stringify(values.adaptive2d)};\nconst NativeConstrained3D: Native.ConstrainedSolution3D = ${JSON.stringify(values.constrained3d)};\n`;
-  for(const [key,type]of [['optimized1d','OptimizedSolution1D'],['optimized2d','OptimizedSolution2D'],['optimized3d','OptimizedSolution3D'],['staged2d','StagedSolution2D'],['stagedOptimized2d','OptimizedSolutionStaged2D'],['loading3d','LoadingSolution3D'],['loadingOptimized3d','OptimizedSolutionLoading3D'],['irregular','IrregularSolution']])source+=`const Native${key}: Native.${type} = ${JSON.stringify(values[key])};\n`;
+  source+=`const NativeConstrained2D: Native.ConstrainedSolution2D = ${JSON.stringify(values.constrained2d)};\nconst NativeConstrained3D: Native.ConstrainedSolution3D = ${JSON.stringify(values.constrained3d)};\n`;
   source+=signatureSource('Native',values);
   const file=join(work,'contract.mts');await writeFile(file,source);
   const args=['--strict','--noEmit','--lib','es2022,dom','--moduleResolution','bundler','--module','esnext',file];

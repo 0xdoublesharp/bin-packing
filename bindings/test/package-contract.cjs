@@ -249,6 +249,9 @@ function extendedContract(api,dimensions,results) {
 function packageContract(api, dimensions=[1,2,3,'irregular']) {
   const results={};
   check(typeof api.version()==='string','version contract');
+  for(const name of ['solve2dAdaptive','solve2dRestarted','solve2dRefined','lowerBound2d']) {
+    check(typeof api[name]===(dimensions.includes(2)?'function':'undefined'),`wrong feature availability for ${name}`);
+  }
   for(const [dimension,names]of [[1,['solve1dOptimized']],[2,['solve2dOptimized','solve2dStaged','solve2dStagedOptimized']],[3,['solve3dOptimized','solve3dLoading','solve3dLoadingOptimized']],['irregular',['solveIrregular']]]) {
     if(dimensions.includes(dimension))for(const name of names)check(typeof api[name]==='function',`missing public ${name} entry point`);
   }
@@ -299,6 +302,35 @@ function packageContract(api, dimensions=[1,2,3,'irregular']) {
     check(api.lowerBound2d(bounded)===1&&adaptive.lower_bound===1,'count lower bound');
     check(adaptive.count_optimal&&adaptive.candidates_run===1&&adaptive.stopped_on_bound,'adaptive count certificate');
     results.adaptive2d=adaptive;
+    // No pair fits side by side and the combined height is five. Only the
+    // stronger bound can certify the two-sheet minimum on this fixture.
+    const fixed={
+      sheets:[{name:'sheet',width:4,height:4}],
+      demands:[[3,1],[2,2],[3,2]].map(([width,height],i)=>({name:`part${i}`,width,height,quantity:1,can_rotate:false})),
+    };
+    const options={solver:{guillotine_required:true},max_candidates:3};
+    const restarted=api.solve2dRestarted(fixed,options);
+    const refined=api.solve2dRefined(fixed,options);
+    for(const result of [restarted,refined]) {
+      verifySolution(2,fixed,result.solution);
+      check(result.solution.sheet_count===2&&result.solution.unplaced.length===0,'complete two-sheet layout');
+    }
+    check(restarted.lower_bound===1&&!restarted.count_optimal&&restarted.candidates_run===3&&restarted.candidate_limit_reached,'restart budget');
+    check(refined.lower_bound===2&&refined.count_optimal&&refined.candidates_run===1&&refined.stopped_on_bound,'refined count certificate');
+    for(const solve of [api.solve2dRestarted,api.solve2dRefined]) {
+      mustReject(()=>solve(fixed,{max_candidates:0}),'zero candidate budget must fail',/max_candidates/);
+    }
+    // With no through-cut requirement, refinement must fall back to
+    // ordinary restarts. Force a transposed retry under a stock shortage.
+    const shortage={...fixed,sheets:[{...fixed.sheets[0],quantity:1}]};
+    for(const solve of [api.solve2dRestarted,api.solve2dRefined]) {
+      const partial=solve(shortage,{max_candidates:2});
+      verifySolution(2,shortage,partial.solution);
+      check(partial.solution.unplaced.length>0&&!partial.count_optimal,'stock shortage cannot certify a minimum');
+      check(partial.candidates_run===2&&partial.lower_bound===1,'unrestricted retry and bound');
+    }
+    results.restarted2d=restarted;
+    results.refined2d=refined;
     for(const [width,quantity,method] of [[5,4,'contour'],[6,5,'regular_bands']]) {
       const tiles={sheets:[{name:'stock',width,height:5}],demands:[{name:'tile',width:3,height:2,quantity,can_rotate:true}]};
       const fit=api.solve2dAdaptive(tiles,{max_candidates:1});

@@ -487,20 +487,29 @@ export interface ConstrainedSolution2D {
 /** Trims/defects, finite inventory and count-first or cost-first construction. */
 export function solve2dConstrained(problem: ConstrainedProblem2D, options?: ConstrainedOptions2D | null): ConstrainedSolution2D;
 export interface AdaptiveOptions2D {
+  /** Omit algorithm or set it to 'auto'. An omitted seed starts at zero. */
   solver?: TwoDOptions;
+  /** From 1 to 11 (default 11). Restarted and refined count full searches. */
   max_candidates?: number;
+  /** Stop at a proven minimum sheet count (default true). */
   stop_on_count_bound?: boolean;
 }
 export interface AdaptiveSolution2D {
   solution: TwoDSolution;
+  /** Lower bound on the sheets needed for all parts. May exceed lowerBound2d(problem). */
   lower_bound: number;
+  /** All demands are placed at the minimum sheet count. Offcuts and cost are uncertified. */
   count_optimal: boolean;
   candidates_run: number;
   stopped_on_bound: boolean;
   candidate_limit_reached: boolean;
 }
-/** A count certificate does not certify offcuts or other secondary metrics. */
+/** Try individual packing strategies until the sheet count is proven or the budget runs out. */
 export function solve2dAdaptive(problem: TwoDProblem, options?: AdaptiveOptions2D | null): AdaptiveSolution2D;
+/** Repeat the full search with different seeds, keeping the best layout. */
+export function solve2dRestarted(problem: TwoDProblem, options?: AdaptiveOptions2D | null): AdaptiveSolution2D;
+/** Add stronger bounds and layout repair to the restarted search on eligible through-cut jobs. */
+export function solve2dRefined(problem: TwoDProblem, options?: AdaptiveOptions2D | null): AdaptiveSolution2D;
 /** Conservative sheet-count bound, relaxing inventory and blade gaps. */
 export function lowerBound2d(problem: TwoDProblem): number;
 

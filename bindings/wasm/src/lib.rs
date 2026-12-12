@@ -82,11 +82,21 @@ pub fn solve_2d_constrained_js(problem: JsValue, options: JsValue) -> Result<JsV
 #[cfg(feature = "two-d")]
 #[wasm_bindgen(js_name = solve2dAdaptive)]
 pub fn solve_2d_adaptive_js(problem: JsValue, options: JsValue) -> Result<JsValue, JsError> {
-    use bin_packing::two_d::adaptive::{AdaptiveOptions2D, solve_2d_adaptive};
-    let problem = from_js_value::<TwoDProblem>(problem, "problem")?;
-    let options = options_from_js::<AdaptiveOptions2D>(options)?;
-    let solution = solve_2d_adaptive(problem, options).map_err(to_js_error)?;
-    to_js_value(&solution)
+    run_solver(problem, options, bin_packing::two_d::adaptive::solve_2d_adaptive)
+}
+
+/// Repeat the full 2D search with different seeds, keeping the best layout.
+#[cfg(feature = "two-d")]
+#[wasm_bindgen(js_name = solve2dRestarted)]
+pub fn solve_2d_restarted_js(problem: JsValue, options: JsValue) -> Result<JsValue, JsError> {
+    run_solver(problem, options, bin_packing::two_d::adaptive::solve_2d_restarted)
+}
+
+/// Add stronger sheet-count bounds and layout repair for eligible through-cut jobs.
+#[cfg(feature = "two-d")]
+#[wasm_bindgen(js_name = solve2dRefined)]
+pub fn solve_2d_refined_js(problem: JsValue, options: JsValue) -> Result<JsValue, JsError> {
+    run_solver(problem, options, bin_packing::two_d::adaptive::solve_2d_refined)
 }
 
 /// Compute a conservative lower bound on sheets needed for every demand.
