@@ -1,6 +1,7 @@
 'use strict';
 
 const native = require('./index.js');
+const { isNumberObject } = require('node:util').types;
 
 // Reject invalid numeric values before JSON can coerce them to null.
 const safeIntegerFields = new Set(['maximum_weight_above', 'numerator', 'denominator', 'front_maximum', 'rear_maximum', 'front_tare', 'rear_tare', 'seed']);
@@ -8,25 +9,26 @@ function safeInteger(value, nullable) {
   if (nullable && value === null) return;
   if (!Number.isSafeInteger(value) || value < 0) throw new Error('weights and loading limits must be nonnegative JavaScript safe integers');
 }
-function checkNumbers(value, field = '', ancestors = new Set(), depth = 0) {
-  if (depth > 128) throw new Error('input exceeds the supported JSON nesting depth');
-  if (safeIntegerFields.has(field)) safeInteger(value, field === 'maximum_weight_above' || field === 'seed');
-  if ((field === 'item_weights' || field === 'bin_max_weights') && value !== undefined) {
-    if (!Array.isArray(value)) throw new Error('weights must be arrays of nonnegative JavaScript safe integers');
-    for (const item of value) safeInteger(item, field === 'bin_max_weights');
-  }
-  if (typeof value === 'number' && !Number.isFinite(value)) throw new Error('all numeric input fields must be finite');
-  if (value && typeof value === 'object') {
-    if (ancestors.has(value)) throw new Error('input must be JSON-serializable');
-    ancestors.add(value);
-    for (const [key, item] of Object.entries(value)) checkNumbers(item, key, ancestors, depth + 1);
-    ancestors.delete(value);
-  }
-}
 function stringify(value) {
-  checkNumbers(value);
-  return JSON.stringify(value, (_key, item) => {
+  // The replacer sees each value after getters and toJSON run. Use the
+  // holder to validate array elements without reading the array twice.
+  const depths = new WeakMap();
+  const weights = new WeakMap();
+  return JSON.stringify(value, function (field, item) {
+    const depth = (depths.get(this) ?? -1) + 1;
+    if (depth > 128) throw new Error('input exceeds the supported JSON nesting depth');
+    if (safeIntegerFields.has(field)) safeInteger(item, field === 'maximum_weight_above' || field === 'seed');
+    if (weights.has(this)) safeInteger(item, weights.get(this));
     if (typeof item === 'number' && !Number.isFinite(item)) throw new Error('all numeric input fields must be finite');
+    if (item && typeof item === 'object') {
+      if (isNumberObject(item)) throw new Error('numeric input fields must be finite primitive numbers');
+      depths.set(item, depth);
+      weights.delete(item);
+    }
+    if ((field === 'item_weights' || field === 'bin_max_weights') && item !== undefined) {
+      if (!Array.isArray(item)) throw new Error('weights must be arrays of nonnegative JavaScript safe integers');
+      weights.set(item, field === 'bin_max_weights');
+    }
     return item;
   });
 }
@@ -70,9 +72,6 @@ function solve2dConstrained(problem, options) {
 
 function solve3dConstrained(problem, options) {
   if (!native.solve3DConstrained) throw new Error('solve3dConstrained is not available in this build (missing three-d feature)');
-  for (const weight of [...(problem.item_weights ?? []), ...(problem.bin_max_weights ?? []).filter(value => value !== null)]) {
-    if (!Number.isSafeInteger(weight) || weight < 0) throw new Error('weights must be nonnegative JavaScript safe integers');
-  }
   return JSON.parse(native.solve3DConstrained(stringify(problem), stringify(options ?? {})));
 }
 

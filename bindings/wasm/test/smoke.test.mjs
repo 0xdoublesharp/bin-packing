@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createRequire } from 'node:module';
+import { runInNewContext } from 'node:vm';
 
 // The nodejs target is CommonJS (wasm-pack's nodejs output). We rename it to
 // `.cjs` during build so Node's loader treats it correctly under
@@ -22,6 +23,15 @@ test('constrained and adaptive APIs work in combined and dimension-specific WASM
   assert.equal(typeof wasmOneD.solve3dConstrained,'undefined');
   assert.equal(typeof wasmTwoD.solve3dConstrained,'undefined');
   assert.equal(typeof wasmThreeD.solve2dConstrained,'undefined');
+});
+
+test('boxed infinity from another context cannot erase a stock limit', () => {
+  const available = runInNewContext('new Number(Infinity)');
+  const problem = {
+    stock: [{ name: 'bar', length: 10, available }],
+    demands: [{ name: 'cut', length: 6, quantity: 2 }],
+  };
+  for (const api of [wasm, wasmOneD]) assert.throws(() => api.solve1d(problem), /finite/);
 });
 
 test('solve1d returns a feasible cut list', () => {

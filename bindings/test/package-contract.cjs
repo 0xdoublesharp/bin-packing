@@ -33,6 +33,7 @@ function verifySolution(dimension, problem, solution) {
         }
         for(const [i,[axis,size]]of [['x','width'],['y','height'],['z','depth']].slice(0,dimension).entries()) {
           check(Number.isInteger(p[axis])&&p[axis]>=0&&p[size]===extents[i],'invalid placement dimensions');
+          check(p[size]<=stock[size],'individual part too large for stock');
           check(p[axis]+p[size]<=stock[size]+(dimension===2&&stock.edge_kerf_relief?(stock.kerf??0):0),'placement outside stock');
         }
       }
@@ -46,12 +47,10 @@ function verifySolution(dimension, problem, solution) {
     } else {
       for(let i=0;i<parts.length;i++)for(let j=i+1;j<parts.length;j++) {
         const a=parts[i],b=parts[j];
+        const gap=dimension===2?(stock.kerf??0):0;
         check([['x','width'],['y','height'],['z','depth']].slice(0,dimension)
-          .some(([axis,size])=>a[axis]+a[size]<=b[axis]||b[axis]+b[size]<=a[axis]),'overlapping parts');
-        if(dimension===2)for(const [axis,size,other,otherSize]of [['x','width','y','height'],['y','height','x','width']]) {
-          if(Math.max(a[other],b[other])<Math.min(a[other]+a[otherSize],b[other]+b[otherSize]))
-            check(Math.max(b[axis]-a[axis]-a[size],a[axis]-b[axis]-b[size])>=(stock.kerf??0),'missing kerf between adjacent edges');
-        }
+          .some(([axis,size])=>a[axis]+a[size]+gap<=b[axis]||b[axis]+b[size]+gap<=a[axis]),
+          'overlapping parts or missing kerf');
       }
     }
     if(dimension>1) {
@@ -148,6 +147,8 @@ function extendedContract(api,dimensions,results) {
     check(profit.stock_indices.length===1&&profit.stock_indices[0]===0&&JSON.stringify(profit.demand_indices)==='[[0]]','optimized duplicate-label source identity');
     check(profit.report.minimums_satisfied&&!profit.report.complete&&profit.report.evaluations<=32,'objective evidence');
     results[`optimized${dimension}d`]=profit;
+    const disguisedSeed={toJSON:()=>({...effort,seed:Number.MAX_SAFE_INTEGER+1})};
+    mustReject(()=>api[`solve${dimension}dOptimized`](problem,disguisedSeed),'unsafe serialized seed must fail',/safe integer/);
     mustReject(()=>api[`solve${dimension}dOptimized`](problem,{max_evaluations:0}),'malformed optimization effort must fail');
     mustReject(()=>api[`solve${dimension}dOptimized`](problem,{objecitve:'knapsack'}),'unknown objective options must fail',/unknown field/);
     mustReject(()=>api[`solve${dimension}dOptimized`]({...problem,profits:[Infinity,1]},effort),'non-finite source profit must fail',/finite|safe integer/);
@@ -259,6 +260,9 @@ function packageContract(api, dimensions=[1,2,3,'irregular']) {
     const options={algorithm:dimension===1?'best_fit_decreasing':dimension===2?'guillotine':'extreme_points',seed:42};
     const solution=api[`solve${dimension}d`](problem,options);
     verifySolution(dimension,problem,solution);
+    let extra=0;
+    for(let depth=0;depth<135;depth++)extra={nested:extra};
+    mustReject(()=>api[`solve${dimension}d`]({toJSON:()=>({...problem,extra})},options),'deep toJSON input must fail',/nesting depth/);
     if(dimension===1)check(api.plan1dCuts(problem,solution).bar_plans.length===solution.layouts.length,'1D cut plan');
     if(dimension===2)check(api.plan2dCuts(solution).sheet_plans.length===solution.layouts.length,'2D cut plan');
     const json=api[`solve${dimension}dJson`];
@@ -266,6 +270,11 @@ function packageContract(api, dimensions=[1,2,3,'irregular']) {
     results[dimension]=solution;
   }
   if(dimensions.includes(1)) {
+    const boxed={stock:[{name:'bar',length:10,available:Object(Infinity)}],demands:[{name:'cut',length:6,quantity:2}]};
+    mustReject(()=>api.solve1d(boxed),'boxed infinity must not become unlimited stock',/finite/);
+    delete boxed.stock[0].available;
+    const proof=api.solve1d(boxed,{exact_pattern_limit:0});
+    check(proof.exact&&proof.stock_count===2&&proof.lower_bound===2,'bound equality must survive Auto');
     const priced={stock:[{name:'large',length:10,cost:10},{name:'small',length:5,cost:1}],demands:[{name:'cut',length:5,quantity:2}]};
     const cheap=api.solve1dMinCost(priced);
     verifySolution(1,priced,cheap);
@@ -273,6 +282,13 @@ function packageContract(api, dimensions=[1,2,3,'irregular']) {
     results.minCost1d=cheap;
   }
   if(dimensions.includes(2)) {
+    const part={name:'a',width:2,height:2,x:0,y:0,rotated:false};
+    for(const placements of [[{...part,x:999}],[part,{...part,x:1,y:1}]]) {
+      const invalid={layouts:[{sheet_name:'s',width:10,height:10,placements}]};
+      for(const preset of ['table_saw','cnc_router']) {
+        mustReject(()=>api.plan2dCuts(invalid,{preset}),'impossible cut layout must fail');
+      }
+    }
     const problem={sheets:[{name:'large',width:1000000,height:1000000}],demands:[{name:'p',width:1,height:1,quantity:1,can_rotate:false}]};
     const solution=api.solve2d(problem,{algorithm:'guillotine'});
     check(solution.total_sum_sq_usable_drop_areas>1e21,'large metric fixture');
@@ -283,6 +299,13 @@ function packageContract(api, dimensions=[1,2,3,'irregular']) {
     check(api.lowerBound2d(bounded)===1&&adaptive.lower_bound===1,'count lower bound');
     check(adaptive.count_optimal&&adaptive.candidates_run===1&&adaptive.stopped_on_bound,'adaptive count certificate');
     results.adaptive2d=adaptive;
+    for(const [width,quantity,method] of [[5,4,'contour'],[6,5,'regular_bands']]) {
+      const tiles={sheets:[{name:'stock',width,height:5}],demands:[{name:'tile',width:3,height:2,quantity,can_rotate:true}]};
+      const fit=api.solve2dAdaptive(tiles,{max_candidates:1});
+      verifySolution(2,tiles,fit.solution);
+      check(fit.solution.algorithm===method&&fit.count_optimal&&fit.solution.sheet_count===1,'mixed rotations on one sheet');
+      results[method]=fit;
+    }
     const constrained={problem:{sheets:[{name:'sheet',width:10,height:10}],demands:[{name:'p',width:2,height:2,quantity:4,can_rotate:false}]},constraints:[{trim_left:1,trim_right:1,trim_top:1,trim_bottom:1,defects:[{x:4,y:4,width:2,height:2}]}]};
     const planned=api.solve2dConstrained(constrained,{max_states:0});
     verifySolution(2,constrained.problem,planned.solution);
@@ -304,6 +327,11 @@ function packageContract(api, dimensions=[1,2,3,'irregular']) {
     check(cheap.solution.total_cost===2,'cost-first construction');
   }
   if(dimensions.includes(3)) {
+    const grid={bins:[{name:'bin',width:7,height:5,depth:2}],demands:[{name:'box',width:4,height:2,depth:2,quantity:4,allowed_rotations:63}]};
+    const tiled=api.solve3d(grid);
+    verifySolution(3,grid,tiled);
+    check(tiled.algorithm==='regular_grid'&&tiled.exact&&tiled.bin_count===2&&tiled.lower_bound===2,'3D grid proof');
+    results.regular_grid=tiled;
     const constrained={problem:{bins:[{name:'carton',width:10,height:10,depth:10}],demands:[{name:'p',width:5,height:5,depth:5,quantity:2,allowed_rotations:1}]},item_weights:[6],bin_max_weights:[10]};
     const packed=api.solve3dConstrained(constrained,{max_states:0});
     verifySolution(3,constrained.problem,packed.solution);
@@ -314,8 +342,18 @@ function packageContract(api, dimensions=[1,2,3,'irregular']) {
       check(packed.demand_indices[i].length===layout.placements.length&&packed.demand_indices[i].every(index=>index===0),'3D demand provenance');
     }
     results.constrained3d=packed;
+    const flat=Array.from({length:140},()=>Object.assign(Object(true),{a:1,b:2}));
+    check(api.solve3d({...constrained.problem,extra:flat}).unplaced.length===0,'boxed values do not increase nesting depth');
+    let lengthReads=0;
+    const dynamicWeights=new Proxy([undefined],{get(array,key,receiver) {
+      if(key==='length')lengthReads++;
+      return Reflect.get(array,key,receiver);
+    }});
+    mustReject(()=>api.solve3dConstrained({...constrained,bin_max_weights:dynamicWeights},{max_states:0}),'invalid proxy weight must fail',/safe integer/);
+    check(lengthReads===1,'weight array length must be observed only during serialization');
     for(const input of [
       {...constrained,item_weights:[Number.MAX_SAFE_INTEGER+1]},
+      {...constrained,bin_max_weights:Array(1)},
       {...constrained,item_weights:[Number.MAX_SAFE_INTEGER],bin_max_weights:[]},
       ...[NaN,Infinity,-Infinity,undefined].map(weight=>({...constrained,bin_max_weights:[weight]}))
     ]) {

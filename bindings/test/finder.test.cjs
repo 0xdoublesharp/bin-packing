@@ -18,10 +18,12 @@ test('finder rejects lost demand and false rotation metadata',()=>{
   }}]]),/lost demand/);
 });
 
-test('kerf checker permits diagonal separation and rejects adjacent narrow gaps',()=>{
+test('kerf checker requires a full gap on at least one axis, including diagonals',()=>{
   const {verifySolution}=require('./package-contract.cjs');
   const problem={sheets:[{name:'s',width:8,height:8,kerf:2}],demands:[{name:'a',width:2,height:2,quantity:1,can_rotate:false},{name:'b',width:2,height:2,quantity:1,can_rotate:false}]};
   const make=(x,y)=>({sheet_count:1,total_waste_area:56,total_cost:1,unplaced:[],layouts:[{sheet_name:'s',width:8,height:8,cost:1,used_area:8,waste_area:56,placements:[{name:'a',x:0,y:0,width:2,height:2,rotated:false},{name:'b',x,y,width:2,height:2,rotated:false}]}]});
-  verifySolution(2,problem,make(3,3));
+  verifySolution(2,problem,make(4,3));
+  verifySolution(2,problem,make(3,4));
+  assert.throws(()=>verifySolution(2,problem,make(3,3)),/missing kerf/);
   assert.throws(()=>verifySolution(2,problem,make(3,0)),/missing kerf/);
 });

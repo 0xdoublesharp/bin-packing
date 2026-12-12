@@ -321,10 +321,7 @@ pub fn version() -> String {
 
 // Inspect before JSON.stringify can turn non-finite limits into null/unlimited.
 #[cfg(any(feature = "one-d", feature = "two-d", feature = "three-d", feature = "irregular"))]
-fn check_js_numbers(value: &JsValue, field: &str, depth: usize) -> Result<(), JsError> {
-    if depth > 128 {
-        return Err(JsError::new("input exceeds the supported JSON nesting depth"));
-    }
+fn check_js_field(value: &JsValue, field: &str) -> Result<(), JsError> {
     let scalar = matches!(
         field,
         "maximum_weight_above"
@@ -340,30 +337,14 @@ fn check_js_numbers(value: &JsValue, field: &str, depth: usize) -> Result<(), Js
         let nullable = matches!(field, "maximum_weight_above" | "seed");
         check_safe_number(value, nullable)?;
     }
-    if matches!(field, "item_weights" | "bin_max_weights") && !value.is_undefined() {
-        if !js_sys::Array::is_array(value) {
-            return Err(JsError::new(
-                "weights must be arrays of nonnegative JavaScript safe integers",
-            ));
-        }
-        for item in js_sys::Array::from(value).iter() {
-            check_safe_number(&item, field == "bin_max_weights")?;
-        }
+    if matches!(field, "item_weights" | "bin_max_weights")
+        && !value.is_undefined()
+        && !js_sys::Array::is_array(value)
+    {
+        return Err(JsError::new("weights must be arrays of nonnegative JavaScript safe integers"));
     }
     if value.as_f64().is_some_and(|number| !number.is_finite()) {
         return Err(JsError::new("all numeric input fields must be finite"));
-    }
-    if js_sys::Array::is_array(value) {
-        for item in js_sys::Array::from(value).iter() {
-            check_js_numbers(&item, "", depth + 1)?;
-        }
-    } else if value.is_object() && !value.is_null() {
-        for entry in js_sys::Object::entries(&js_sys::Object::from(value.clone())).iter() {
-            let pair = js_sys::Array::from(&entry);
-            let key =
-                pair.get(0).as_string().ok_or_else(|| JsError::new("invalid JSON object key"))?;
-            check_js_numbers(&pair.get(1), &key, depth + 1)?;
-        }
     }
     Ok(())
 }
@@ -388,20 +369,76 @@ fn check_safe_number(value: &JsValue, nullable: bool) -> Result<(), JsError> {
 
 #[cfg(any(feature = "one-d", feature = "two-d", feature = "three-d", feature = "irregular"))]
 fn stringify_checked(value: &JsValue, field: &str) -> Result<String, JsError> {
-    check_js_numbers(value, "", 0)?;
-    // A getter or toJSON method may introduce a different value after the
-    // initial walk. The replacer observes it before JSON can coerce it to null.
-    let replacer = Closure::<dyn FnMut(JsValue, JsValue) -> Result<JsValue, JsError>>::new(
-        |key: JsValue, value: JsValue| {
-            check_js_numbers(&value, key.as_string().as_deref().unwrap_or(""), 0)?;
-            Ok(value)
-        },
-    );
+    // Use the actual holder provided by JSON.stringify. Counting keys
+    // ahead of time rereads proxy lengths and miscounts boxed primitives.
+    // Each object enters and leaves this stack once, with O(depth) space.
+    let mut parents: Vec<(JsValue, Option<bool>)> = Vec::new();
+    let object_tag = js_sys::Reflect::get(&js_sys::Object::new(), &JsValue::from_str("toString"))
+        .and_then(|method| method.dyn_into::<js_sys::Function>())
+        .map_err(|_| JsError::new("Object.prototype.toString is unavailable"))?;
+    // A Proxy apply trap exposes the JS receiver to a Rust closure in
+    // all three wasm-pack targets, including the CommonJS package.
+    let apply =
+        Closure::<dyn FnMut(JsValue, JsValue, js_sys::Array) -> Result<JsValue, JsError>>::new(
+            move |_target: JsValue, holder: JsValue, args: js_sys::Array| {
+                while parents.last().is_some_and(|(obj, _)| obj != &holder) {
+                    parents.pop();
+                }
+                if parents.len() > 128 {
+                    return Err(JsError::new("input exceeds the supported JSON nesting depth"));
+                }
+                let key = args.get(0).as_string().unwrap_or_default();
+                let value = args.get(1);
+                if let Some((_, Some(nullable))) = parents.last() {
+                    check_safe_number(&value, *nullable)?;
+                }
+                check_js_field(&value, &key)?;
+                if value.is_object() {
+                    // Number wrappers unbox after the replacer and can turn a
+                    // nonfinite value into null. instanceof misses other realms.
+                    if !js_sys::Array::is_array(&value)
+                        && (matches!(key.as_str(), "available" | "quantity")
+                            || value.is_instance_of::<js_sys::Number>()
+                            || object_tag
+                                .call0(&value)
+                                .map_err(|_| JsError::new("invalid JSON object"))?
+                                == "[object Number]")
+                    {
+                        return Err(JsError::new(
+                            "numeric input fields must be finite primitive numbers",
+                        ));
+                    }
+                    let nullable = match key.as_str() {
+                        "item_weights" => Some(false),
+                        "bin_max_weights" => Some(true),
+                        _ => None,
+                    };
+                    parents.push((value.clone(), nullable));
+                }
+                Ok(value)
+            },
+        );
+    let handler = js_sys::Object::new();
+    if !js_sys::Reflect::set(&handler, &JsValue::from_str("apply"), apply.as_ref())
+        .map_err(|_| JsError::new("cannot install JSON input validation"))?
+    {
+        return Err(JsError::new("cannot install JSON input validation"));
+    }
+    let replacer = js_sys::Proxy::new(apply.as_ref(), &handler);
     let message = format!(
         "failed to decode `{field}`: input must be JSON-serializable with finite numbers and safe integer loading limits"
     );
     js_sys::JSON::stringify_with_replacer(value, replacer.as_ref())
-        .map_err(|_| JsError::new(&message))?
+        .map_err(|error| {
+            if let Some(js_error) = error.dyn_ref::<js_sys::Error>() {
+                JsError::new(&format!(
+                    "failed to decode `{field}`: {}",
+                    String::from(js_error.message())
+                ))
+            } else {
+                JsError::new(&message)
+            }
+        })?
         .as_string()
         .ok_or_else(|| JsError::new(&message))
 }
