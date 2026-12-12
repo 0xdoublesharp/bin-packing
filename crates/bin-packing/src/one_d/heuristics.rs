@@ -1,9 +1,10 @@
 use rand::{Rng, SeedableRng, prelude::SliceRandom, rngs::SmallRng};
+use std::collections::BTreeSet;
 
 use crate::{BinPackingError, Result};
 
 use super::model::{
-    OneDOptions, OneDProblem, OneDSolution, PackedBin, PieceInstance, SolverMetrics1D,
+    OneDOptions, OneDProblem, OneDSolution, PackedBin, PieceInstance, SolverMetrics1D, Stock1D,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +81,8 @@ pub(super) fn solve_portfolio(
     // For one stock, a complete packing fixes both cost and waste at any
     // given bar count. Try redistributing cuts before paying for restarts.
     let mut exchanged = false;
+    let mut completed = false;
+    let mut bound = None;
     let mut tight = false;
     if let [stock] = problem.stock.as_slice() {
         let load: u64 = problem
@@ -87,7 +90,8 @@ pub(super) fn solve_portfolio(
             .iter()
             .map(|cut| u64::from(cut.length.saturating_add(stock.kerf)) * cut.quantity as u64)
             .sum();
-        let lower = load.div_ceil(u64::from(stock.pattern_capacity(&problem.demands))) as usize;
+        let capacity = stock.pattern_capacity(&problem.demands);
+        let mut lower = load.div_ceil(u64::from(capacity)) as usize;
         exchanged = super::exchange::repair(
             stock,
             &mut initial_ffd,
@@ -95,10 +99,38 @@ pub(super) fn solve_portfolio(
             lower,
             options.improvement_rounds,
         );
+        if options.algorithm == super::OneDAlgorithm::Auto
+            && options.improvement_rounds > 0
+            && options.auto_exact_max_quantity > 0
+            && options.auto_exact_max_types > 0
+            && options.exact_pattern_limit > 0
+            && (initial_ffd.len() > lower || !initial_ffd_unplaced.is_empty())
+        {
+            let limit = if initial_ffd_unplaced.is_empty() {
+                initial_ffd.len().saturating_sub(1)
+            } else {
+                stock.available.unwrap_or(initial_ffd.len())
+            };
+            if limit >= lower
+                && let Some(plan) =
+                    super::completion::improve(&baseline_pieces, stock, capacity, &mut lower, limit)
+            {
+                initial_ffd = plan;
+                initial_ffd_unplaced.clear();
+                completed = true;
+            }
+            bound = Some(lower);
+        }
         tight = initial_ffd_unplaced.is_empty() && lower == initial_ffd.len();
     }
     let mut best_solution = OneDSolution::from_bins(
-        if exchanged { "local_search" } else { "first_fit_decreasing" },
+        if completed {
+            "bin_completion"
+        } else if exchanged {
+            "local_search"
+        } else {
+            "first_fit_decreasing"
+        },
         tight,
         tight.then_some(initial_ffd.len() as f64),
         &problem.stock,
@@ -112,13 +144,19 @@ pub(super) fn solve_portfolio(
             notes: Vec::new(),
         },
     );
-    if exchanged {
+    if exchanged && !completed {
         best_solution.metrics.notes.push("repacked cuts across two destination bars".into());
     }
-    let mut best_start_note = "started from first_fit_decreasing".to_string();
+    let mut best_start_note = if completed {
+        "started from bin_completion".to_string()
+    } else {
+        "started from first_fit_decreasing".to_string()
+    };
     if tight {
         best_solution.metrics.notes.push(best_start_note);
-        best_solution.metrics.notes.push(if exchanged {
+        best_solution.metrics.notes.push(if bound.is_some() {
+            "packing meets the bar count bound".into()
+        } else if exchanged {
             "bar exchange meets the material bound".into()
         } else {
             "first fit meets the material bound".into()
@@ -148,7 +186,27 @@ pub(super) fn solve_portfolio(
         best_solution = candidate;
         best_start_note = "started from best_fit_decreasing".to_string();
     }
+    if bound == Some(best_solution.stock_count) && best_solution.unplaced.is_empty() {
+        best_solution.exact = true;
+        best_solution.lower_bound = Some(best_solution.stock_count as f64);
+        best_solution.metrics.iterations = 2;
+        best_solution.metrics.notes.push(best_start_note);
+        best_solution.metrics.notes.push("best fit meets the bar count bound".into());
+        return Ok(best_solution);
+    }
 
+    // A complete single-stock tie fixes cost and waste. Do not build
+    // public layouts and clone their labels in runs which cannot win.
+    let cutoff = if problem.stock.len() == 1 && best_solution.unplaced.is_empty() {
+        // Restarts rank and eliminate by length and demand index alone.
+        // Restore names only for a contender that survives the count test.
+        for p in &mut baseline_pieces {
+            p.name = String::new();
+        }
+        best_solution.stock_count
+    } else {
+        usize::MAX
+    };
     let base_seed = options.seed.unwrap_or(DEFAULT_SEED);
     let mut iterations = 2;
     let mut best_notes = vec![
@@ -165,13 +223,29 @@ pub(super) fn solve_portfolio(
         let strategy =
             if run % 2 == 0 { PlacementStrategy::BestFit } else { PlacementStrategy::FirstFit };
 
-        let pack_result = pack_ordered(problem, pieces, strategy);
+        let bin_cap =
+            (cutoff != usize::MAX).then(|| cutoff.saturating_add(options.improvement_rounds));
+        let pack_result = pack_ordered_capped(problem, pieces, strategy, bin_cap);
         match pack_result {
             Ok((mut bins, unplaced)) => {
+                if cutoff != usize::MAX
+                    && (!unplaced.is_empty()
+                        || bins.len() >= cutoff.saturating_add(options.improvement_rounds))
+                {
+                    return Ok(None);
+                }
                 if unplaced.is_empty() {
                     eliminate_bins(problem, &mut bins, options.improvement_rounds);
                 }
-                Ok(OneDSolution::from_bins(
+                if cutoff != usize::MAX {
+                    if !unplaced.is_empty() || bins.len() >= cutoff {
+                        return Ok(None);
+                    }
+                    for piece in bins.iter_mut().flat_map(|bin| &mut bin.pieces) {
+                        piece.name.clone_from(&problem.demands[piece.demand_index].name);
+                    }
+                }
+                Ok(Some(OneDSolution::from_bins(
                     "local_search",
                     false,
                     None,
@@ -192,22 +266,31 @@ pub(super) fn solve_portfolio(
                             }
                         )],
                     },
-                ))
+                )))
             }
             Err(err) => Err(err),
         }
     });
 
     for (run, result) in run_results.enumerate() {
-        if let Ok(solution) = result
+        iterations += 1;
+        if let Ok(Some(solution)) = result
             && solution.is_better_than(&best_solution)
         {
             best_notes.push(format!("accepted improved run {}", run + 1));
             best_solution = solution;
+            if bound == Some(best_solution.stock_count) && best_solution.unplaced.is_empty() {
+                break;
+            }
         }
-        iterations += 1;
     }
 
+    if let Some(lower) = bound
+        && best_solution.unplaced.is_empty()
+    {
+        best_solution.lower_bound = Some(lower as f64);
+        best_solution.exact = best_solution.stock_count == lower;
+    }
     best_solution.metrics.iterations = iterations;
     best_solution.metrics.notes.extend(best_notes);
     Ok(best_solution)
@@ -226,6 +309,103 @@ fn seeded_rng(seed: Option<u64>) -> SmallRng {
 }
 
 fn pack_ordered(
+    problem: &OneDProblem,
+    ordered_pieces: Vec<PieceInstance>,
+    strategy: PlacementStrategy,
+) -> Result<(Vec<PackedBin>, Vec<PieceInstance>)> {
+    pack_ordered_capped(problem, ordered_pieces, strategy, None)
+}
+
+fn pack_ordered_capped(
+    problem: &OneDProblem,
+    ordered_pieces: Vec<PieceInstance>,
+    strategy: PlacementStrategy,
+    bin_cap: Option<usize>,
+) -> Result<(Vec<PackedBin>, Vec<PieceInstance>)> {
+    if let [stock] = problem.stock.as_slice()
+        && ordered_pieces.len() >= 128
+    {
+        return pack_indexed(stock, ordered_pieces, strategy, bin_cap);
+    }
+    pack_scanned(problem, ordered_pieces, strategy)
+}
+
+/// Open bars pay kerf on their next cut. Index their usable residuals,
+/// keeping original bar indices as the final tie-break. First fit descends
+/// a range maximum tree left first. Best fit asks for the smallest fitting
+/// (residual, index). O(n log n) time and O(n) space, independent of lengths.
+fn pack_indexed(
+    stock: &Stock1D,
+    pieces: Vec<PieceInstance>,
+    strategy: PlacementStrategy,
+    bin_cap: Option<usize>,
+) -> Result<(Vec<PackedBin>, Vec<PieceInstance>)> {
+    let mut bins = Vec::new();
+    let mut unplaced = Vec::new();
+    let mut by_room = BTreeSet::<(u32, usize)>::new();
+    let base = pieces.len().next_power_of_two();
+    let mut maxima =
+        if strategy == PlacementStrategy::FirstFit { vec![0u32; 2 * base] } else { Vec::new() };
+    for piece in pieces {
+        let existing = match strategy {
+            PlacementStrategy::FirstFit => (maxima[1] >= piece.length).then(|| {
+                let mut node = 1;
+                while node < base {
+                    node *= 2;
+                    node += usize::from(maxima[node] < piece.length);
+                }
+                node - base
+            }),
+            PlacementStrategy::BestFit => {
+                by_room.range((piece.length, 0)..).next().copied().map(|entry| {
+                    let removed = by_room.remove(&entry);
+                    debug_assert!(removed);
+                    entry.1
+                })
+            }
+        };
+        let i = if let Some(i) = existing {
+            i
+        } else {
+            if stock.available.is_some_and(|max| bins.len() >= max) {
+                unplaced.push(piece);
+                continue;
+            }
+            if bin_cap.is_some_and(|cap| bins.len() >= cap) {
+                unplaced.push(piece);
+                return Ok((bins, unplaced));
+            }
+            bins.push(PackedBin::new(0));
+            bins.len() - 1
+        };
+        if !bins[i].add_piece(piece, stock) {
+            return Err(BinPackingError::Unsupported("indexed bar rejected a fitting cut".into()));
+        }
+        let free = bins[i].remaining_length(stock).saturating_sub(stock.kerf);
+        match strategy {
+            PlacementStrategy::FirstFit => {
+                let mut node = base + i;
+                maxima[node] = free;
+                while node > 1 {
+                    let larger = maxima[node].max(maxima[node ^ 1]);
+                    node /= 2;
+                    if maxima[node] == larger {
+                        break;
+                    }
+                    maxima[node] = larger;
+                }
+            }
+            PlacementStrategy::BestFit if free > 0 => {
+                let inserted = by_room.insert((free, i));
+                debug_assert!(inserted);
+            }
+            PlacementStrategy::BestFit => {}
+        }
+    }
+    Ok((bins, unplaced))
+}
+
+fn pack_scanned(
     problem: &OneDProblem,
     ordered_pieces: Vec<PieceInstance>,
     strategy: PlacementStrategy,
@@ -470,18 +650,39 @@ fn eliminate_bins(problem: &OneDProblem, bins: &mut Vec<PackedBin>, rounds: usiz
     for _ in 0..rounds {
         // All recipients are nonempty. A cut must fit *after* the next
         // kerf. Reject impossible donors before sorting or copying any cuts.
+        let mut largest = 0u32;
+        let mut second_largest = 0u32;
+        let mut largest_idx = 0usize;
+        let mut total_room = 0u64;
         let room: Vec<_> = bins
             .iter()
-            .map(|bin| {
+            .enumerate()
+            .map(|(i, bin)| {
                 let stock = &problem.stock[bin.stock_index];
-                bin.remaining_length(stock).saturating_sub(stock.kerf)
+                let free = bin.remaining_length(stock).saturating_sub(stock.kerf);
+                total_room += u64::from(free);
+                if free > largest {
+                    second_largest = largest;
+                    largest = free;
+                    largest_idx = i;
+                } else if free > second_largest {
+                    second_largest = free;
+                }
+                free
             })
             .collect();
-        let largest = room.iter().copied().max().unwrap_or(0);
+        if largest == 0 {
+            break;
+        }
         let mut donors: Vec<_> = bins
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.pieces.iter().all(|p| p.length <= largest))
+            .filter(|&(i, b)| {
+                let cap_other = if i == largest_idx { second_largest } else { largest };
+                let other_room = total_room - u64::from(room[i]);
+                let donor_len: u64 = b.pieces.iter().map(|p| u64::from(p.length)).sum();
+                donor_len <= other_room && b.pieces.iter().all(|p| p.length <= cap_other)
+            })
             .map(|(i, b)| (b.pieces.len(), i))
             .collect();
         donors.sort_unstable();
@@ -529,8 +730,10 @@ fn plan_reinsertion(
 }
 
 fn perturb_piece_order(pieces: &mut [PieceInstance], rng: &mut SmallRng) {
-    pieces.shuffle(rng);
-    sort_pieces_descending(pieces);
+    // Input is already sorted by (descending length, demand row). The
+    // old shuffle followed by that same sort permuted only identical
+    // copies. Shuffle zero-sized values to preserve the seeded RNG stream.
+    vec![(); pieces.len()].shuffle(rng);
 
     let swap_count = (pieces.len() / 4).max(1);
     for _ in 0..swap_count {
@@ -554,6 +757,62 @@ mod tests {
 
     use super::*;
     use crate::one_d::model::{CutDemand1D, OneDAlgorithm, OneDOptions, OneDProblem, Stock1D};
+
+    #[test]
+    fn perturbation_preserves_historical_seed_stream() {
+        for size in [1, 7, 128, 1025] {
+            let mut pieces: Vec<_> = (0..size)
+                .map(|i| PieceInstance {
+                    demand_index: i % 23,
+                    name: (i % 23).to_string(),
+                    length: (i % 23 % 7 + 1) as u32,
+                })
+                .collect();
+            sort_pieces_descending(&mut pieces);
+            let mut reference = pieces.clone();
+            let mut a = seeded_rng(Some(size as u64));
+            let mut b = a.clone();
+            reference.shuffle(&mut a);
+            sort_pieces_descending(&mut reference);
+            for _ in 0..(size / 4).max(1) {
+                let i = a.random_range(0..size);
+                let j = a.random_range(0..size);
+                if reference[i].length.abs_diff(reference[j].length) <= 5 {
+                    reference.swap(i, j);
+                }
+            }
+            perturb_piece_order(&mut pieces, &mut b);
+            assert_eq!(pieces, reference);
+            assert_eq!(a.next_u64(), b.next_u64());
+        }
+    }
+
+    #[test]
+    fn indexed_bars_keep_scan_order_and_shortages() {
+        let mut p = problem();
+        p.stock[0].trim = 4;
+        p.demands = (1..=27)
+            .map(|i| CutDemand1D {
+                name: format!("d{}", i % 8),
+                length: (i * 17) % 90 + 1,
+                quantity: 13,
+            })
+            .collect();
+        let mut rng = seeded_rng(Some(7));
+        let mut pieces = p.expanded_pieces();
+        for kerf in [0, 1, 8, 96] {
+            p.stock[0].kerf = kerf;
+            for available in [Some(0), Some(40), None] {
+                p.stock[0].available = available;
+                pieces.shuffle(&mut rng);
+                for strategy in [PlacementStrategy::FirstFit, PlacementStrategy::BestFit] {
+                    let indexed = pack_ordered(&p, pieces.clone(), strategy).expect("indexed");
+                    let reference = pack_scanned(&p, pieces.clone(), strategy).expect("reference");
+                    assert_eq!(indexed, reference);
+                }
+            }
+        }
+    }
 
     fn problem() -> OneDProblem {
         OneDProblem {

@@ -85,6 +85,16 @@ pub(super) fn solve_with_incumbent(
     // bar searches within the same depth envelope as the arc-flow backend.
     const MAX_DEPTH: usize = 128;
     let mut bound = lower_bound(&quantities, &weights, capacity);
+    // Auto may already have certified a tighter count by shortfall. Keep
+    // that proof and its constructor instead of reopening a closed gap.
+    if heuristic.exact && bound < heuristic.stock_count {
+        return Ok(heuristic);
+    }
+    // The portfolio stores an integer bar count (at most the expansion
+    // limit, exact in f64). A restricted pool can also reach that bound.
+    if let Some(lower) = heuristic.lower_bound {
+        bound = bound.max(lower as usize);
+    }
     if bound < heuristic.stock_count && demands.len() > MAX_DEPTH {
         heuristic.algorithm = "column_generation".into();
         heuristic.lower_bound = Some(bound as f64);

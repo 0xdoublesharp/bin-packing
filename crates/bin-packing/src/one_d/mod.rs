@@ -4,10 +4,12 @@
 //! exact backend (column generation with pattern-search refinement).
 
 mod arc_flow;
+mod completion;
 pub mod cut_plan;
 mod exact;
 mod exchange;
 mod heuristics;
+mod matching;
 mod model;
 pub mod optimization;
 mod repeated;
@@ -101,6 +103,9 @@ fn solve_auto(problem: &OneDProblem, options: &OneDOptions) -> Result<OneDSoluti
     {
         return Ok(solution);
     }
+    if let Some(solution) = matching::solve(problem, options) {
+        return Ok(solution);
+    }
     // Local search already constructs both deterministic baselines in
     // tie-breaking order. Share that work and report the winning strategy.
     let mut best = heuristics::solve_portfolio(problem, options)?;
@@ -115,12 +120,12 @@ fn solve_auto(problem: &OneDProblem, options: &OneDOptions) -> Result<OneDSoluti
     if should_attempt_exact
         && let Ok(exact) = exact::solve_with_incumbent(problem, options, Some(&best))
     {
+        let lower = best.lower_bound.into_iter().chain(exact.lower_bound).reduce(f64::max);
         if exact.is_better_than(&best) || exact.exact {
             best = exact;
-        } else {
-            // A certified lower bound applies to every incumbent.
-            best.lower_bound = exact.lower_bound;
         }
+        best.lower_bound = lower;
+        best.exact |= lower == Some(best.stock_count as f64);
     }
 
     Ok(best)

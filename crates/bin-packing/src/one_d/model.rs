@@ -174,20 +174,22 @@ pub struct OneDOptions {
     /// Number of multistart restarts used by local search.
     #[serde(default = "default_multistart_runs")]
     pub multistart_runs: usize,
-    /// Number of improvement rounds per local search start.
+    /// Number of improvement rounds per local search start. Zero skips Auto's bin completion.
     #[serde(default = "default_improvement_rounds")]
     pub improvement_rounds: usize,
     /// Number of column-generation rounds in the exact backend.
     #[serde(default = "default_column_generation_rounds")]
     pub column_generation_rounds: usize,
-    /// Caps pattern enumeration in column generation and Auto's repeated-order shortcut.
+    /// Caps pattern enumeration in column generation and Auto's repeated-order
+    /// and full-triple shortcuts. Zero also skips Auto's pair matcher and bin completion.
     #[serde(default = "default_exact_pattern_limit")]
     pub exact_pattern_limit: usize,
     /// Maximum rows for Auto to try repeated patterns or column generation.
+    /// Zero also skips the pair and triple matchers and bin completion.
     #[serde(default = "default_auto_exact_max_types")]
     pub auto_exact_max_types: usize,
     /// Maximum total quantity for Auto to attempt column generation. Zero also
-    /// disables repeated patterns.
+    /// disables repeated patterns, pair and triple matching, and bin completion.
     #[serde(default = "default_auto_exact_max_quantity")]
     pub auto_exact_max_quantity: usize,
     /// Optional seed for reproducible randomized algorithms.
