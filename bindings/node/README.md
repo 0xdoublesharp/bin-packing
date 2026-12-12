@@ -12,8 +12,9 @@ Prebuilt binaries for Linux (x64, arm64), macOS (x64, arm64), and Windows
 (x64, arm64). No Rust toolchain required. Installing this package selects the
 matching native binary automatically.
 
-See the [v0.6.2 release notes](https://github.com/0xdoublesharp/bin-packing/blob/v0.6.2/docs/releases/v0.6.2.md)
-for the Lean 4 formal verification suite and Node/WASM MIR safe-integer proofs.
+The [v0.7.0 release notes](https://github.com/0xdoublesharp/bin-packing/blob/v0.7.0/docs/releases/v0.7.0.md)
+cover the new 2D search options. The [adaptive search guide](https://github.com/0xdoublesharp/bin-packing/blob/v0.7.0/docs/two-d/adaptive.md)
+explains how to choose a search budget and interpret a count certificate.
 
 ## Install
 
@@ -23,9 +24,9 @@ pnpm add @0xdoublesharp/bin-packing
 
 ## Usage
 
-See the [complete JavaScript API guide](https://github.com/0xdoublesharp/bin-packing/blob/v0.6.2/docs/bindings.md)
+See the [complete JavaScript API guide](https://github.com/0xdoublesharp/bin-packing/blob/v0.7.0/docs/bindings.md)
 for physical/objective examples and the
-[generated reference](https://github.com/0xdoublesharp/bin-packing/blob/v0.6.2/docs/reference.md)
+[generated reference](https://github.com/0xdoublesharp/bin-packing/blob/v0.7.0/docs/reference.md)
 for exports, defaults and supported entry points.
 
 The explicit-objective APIs are `solve1dOptimized`, `solve2dOptimized` and
@@ -51,16 +52,10 @@ non-finite values and undefined array elements are rejected before JSON
 serialization. Unsafe aggregate output loads are rejected. Large area/volume
 summary metrics continue to use ordinary JSON-number precision.
 
-The additional APIs are `solve1dMinCost`, `solve2dConstrained`,
-`solve3dConstrained`, `solve2dAdaptive` and `lowerBound2d`. Dimension-specific
-WASM builds expose the corresponding dimension's APIs. Constrained requests
-wrap an ordinary problem in `{ problem, ...constraints }`: 2D adds indexed
-sheet trims and rectangular defects; 3D adds item weights and maximum payloads.
-Weights must be nonnegative JavaScript safe integers; only explicit `null`
-means an unlimited payload. Cost-first objectives prioritize demand fulfillment.
-Budgets count algorithm calls or successor states, rather than wall time;
-adaptive count certificates cover sheet count only. Existing solvers keep their
-ranking.
+`solve1dMinCost` prioritizes demand fulfillment, then material cost.
+`solve2dConstrained` and `solve3dConstrained` take `{ problem, ...constraints }`.
+Use the former for sheet trims and rectangular defects, and the latter for
+item weights and payload limits. Use `null` for an unlimited payload.
 
 <!-- bin-packing:example -->
 ```js
@@ -118,6 +113,54 @@ const bins = solve3d(
 
 All three functions accept a problem object and an optional options object,
 and return a solution object. Full TypeScript types are included.
+
+### Finding a minimum sheet count
+
+Use `solve2dAdaptive` to try individual strategies or `solve2dRestarted` to
+repeat the full search with different seeds. On orders with one stock type,
+the restarted search swaps the sheet and part axes together every second
+pass, preserving grain restrictions. `max_candidates` limits calls (1–11,
+default 11). Each search stops by default when it proves the minimum sheet
+count.
+
+`solve2dRefined` adds stronger bounds and a final attempt to save a sheet
+when through-cuts are required, there is one stock type without edge kerf
+relief, and the order contains at most 128 parts. Other orders use the
+restarted search.
+
+Here no two parts fit side by side, and stacking all three takes five units
+of height. Both searches use two sheets. The refined search also proves
+that one sheet is impossible.
+
+<!-- bin-packing:example -->
+```js
+const assert = require('node:assert/strict');
+const { lowerBound2d, solve2dRestarted, solve2dRefined } =
+  require('@0xdoublesharp/bin-packing');
+
+const order = {
+  sheets: [{ name: 'stock', width: 4, height: 4 }],
+  demands: [
+    { name: 'A', width: 3, height: 1, quantity: 1, can_rotate: false },
+    { name: 'B', width: 2, height: 2, quantity: 1, can_rotate: false },
+    { name: 'C', width: 3, height: 2, quantity: 1, can_rotate: false },
+  ],
+};
+const options = { solver: { guillotine_required: true }, max_candidates: 3 };
+const restarted = solve2dRestarted(order, options);
+const refined = solve2dRefined(order, options);
+
+assert.equal(lowerBound2d(order), 1);
+assert.equal(restarted.solution.sheet_count, 2);
+assert.equal(restarted.count_optimal, false);
+assert.equal(refined.solution.sheet_count, 2);
+assert.equal(refined.lower_bound, 2);
+assert.equal(refined.count_optimal, true);
+```
+
+`count_optimal` certifies the sheet count only. A false value means the
+minimum remains unproven. Set `stop_on_count_bound: false` to keep searching
+for better offcuts within the same budget.
 
 ### Edge kerf relief
 
@@ -210,7 +253,7 @@ binaries, see
 `plan2dSawCuts(job, options?)` is the opt-in physical planner. Supply the original
 problem, layouts, and explicit stock/demand index maps. It returns one ordered job
 with workpiece ancestry, kerf bands, real settings and measured operation counts.
-See [the API and migration guide](https://github.com/0xdoublesharp/bin-packing/blob/v0.6.2/docs/two-d/saw-planner.md) and run
+See [the API and migration guide](https://github.com/0xdoublesharp/bin-packing/blob/v0.7.0/docs/two-d/saw-planner.md) and run
 `node ../../examples/saw-planner.mjs native` after building this package.
 
 ## License

@@ -8,8 +8,8 @@ This page records source configuration, not runtime or platform qualification.
 
 | Fact | Source value |
 | --- | --- |
-| Workspace / npm version | `0.6.2` |
-| Release notes | [v0.6.2](releases/v0.6.2.md) |
+| Workspace / npm version | `0.7.0` |
+| Release notes | [v0.7.0](releases/v0.7.0.md) |
 | Minimum Rust version | `1.99` |
 | Pinned Rust toolchain | `1.99.1` |
 | Native Node engine | `>=18` |
@@ -83,6 +83,8 @@ Web initialization helpers are additional to the functions below.
 | `solve2dConstrained` | Yes | Yes | — | Yes | — | — |
 | `solve2dJson` | — | Yes | — | — | — | — |
 | `solve2dOptimized` | Yes | Yes | — | Yes | — | — |
+| `solve2dRefined` | Yes | Yes | — | Yes | — | — |
+| `solve2dRestarted` | Yes | Yes | — | Yes | — | — |
 | `solve2dStaged` | Yes | Yes | — | Yes | — | — |
 | `solve2dStagedOptimized` | Yes | Yes | — | Yes | — | — |
 | `solve3D` | Yes | — | — | — | — | — |

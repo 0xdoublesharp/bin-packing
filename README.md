@@ -12,11 +12,10 @@ and explicit floating-point tolerances for irregular geometry. It is `serde`-fri
 problems and solutions travel cleanly across process boundaries and language
 bindings.
 
-**DoubleSharp Counterpoint** is the default family of solvers for
-[bars](docs/one-d/auto.md), [sheets](docs/two-d/auto.md) and
-[boxes](docs/three-d/auto.md). Select `Auto` in Rust or `"auto"` in JSON.
-The [benchmark report](docs/experiments/2026-12-11-same-host.md) compares
-packing quality and solve time on the same machine.
+Start with the default solver for [bars](docs/one-d/auto.md),
+[sheets](docs/two-d/auto.md), or [boxes](docs/three-d/auto.md).
+For sheet cutting, the [2D benchmark report](docs/experiments/2026-12-12-plywood-and-general-packing.md)
+compares sheet count and solve time across search budgets and other solvers.
 
 - Core crate: [crates/bin-packing](crates/bin-packing/) — published to
   [crates.io](https://crates.io/crates/bin-packing) as `bin-packing`.
@@ -33,13 +32,15 @@ packing quality and solve time on the same machine.
 
 ## Features
 
-Version 0.6.2 adds a pinned Lean 4 formal verification suite covering packing,
-cutting, loading, irregular geometry, lower bounds, exact optimization claims,
-and production Rust/Node/WASM MIR refinement proofs. The solver APIs and
-packing models are unchanged.
+Version 0.7.0 adds two ways to spend more time looking for a smaller sheet
+count. [Restarted search](docs/two-d/adaptive.md) tries several layouts with
+different seeds and cutting directions. Refined search can also tighten the
+sheet bound or repair a through-cut layout to save a sheet. The default
+solvers gain new ways to handle repeated orders, dense sheets, and mixed boxes.
 
-See the [v0.6.2 release notes](docs/releases/v0.6.2.md) for changes and compatibility notes. The
-[testing guide](docs/testing-confidence.md) explains validation, Lean proofs, and coverage.
+See the [v0.7.0 release notes](docs/releases/v0.7.0.md) for compatibility details,
+the [changelog](CHANGELOG.md) for version history, and the
+[testing guide](docs/testing-confidence.md) for validation and proof coverage.
 
 ### Native geometry, physical rules and explicit objectives
 
@@ -64,9 +65,13 @@ limits. Independent validators check source identity and physical results.
   `length`, `kerf`, `trim`, `cost`, and optional inventory `available` caps.
 - **Kerf and trim modeling.** Each layout deducts trim from usable length and
   charges kerf between adjacent cuts, so results match physical cut lists.
-- **Repeated orders.** Auto can [prove a minimum bar count](docs/one-d/auto.md#repeated-orders)
+- **Repeated orders.** The solver can [prove a minimum bar count](docs/one-d/auto.md#repeated-orders)
   by pricing patterns once, cutting whole batches and fitting the remaining cuts.
-- **Two-bar repair.** For a single stock type, Auto can [redistribute
+- **Pairs and triples.** The solver can [match long cuts and find full triples](docs/one-d/auto.md#pairs-and-full-triples).
+  A successful match certifies the minimum bar count with trim and kerf included.
+- **Bin completion.** The solver can [reserve short cuts for triples](docs/one-d/auto.md#bin-completion)
+  and certify a count even when the material bound leaves a gap.
+- **Two-bar repair.** For a single stock type, the solver can [redistribute
   cuts](docs/one-d/local-search.md#two-bar-repair) to save a bar or fit
   outstanding cuts within a stock limit.
 - **Inventory-aware procurement.** When stock has `available` caps, the
@@ -85,9 +90,14 @@ limits. Independent validators check source identity and physical results.
 ### 3D box packing
 
 - **Repeated box types.** [Slicing patterns](docs/three-d/auto.md#slicing-patterns)
-  let Counterpoint Ensemble reuse a cutting plan across bins and trim the final bin to
+  let the solver reuse a cutting plan across bins and trim the final bin to
   the remaining demand.
-- **Proving the bin count.** Auto uses [Scale Envelope](docs/three-d/auto.md#skipping-families-of-volume-bounds)
+- **Matching faces.** The solver can [join boxes](docs/three-d/auto.md#matching-faces)
+  into blocks, rotate them when every child permits it, and recover the
+  original placements.
+- **Mixed rotations.** [Adaptive spaces](docs/three-d/auto.md#adaptive-spaces)
+  track free cuboids and moves stranded boxes earlier in the next trial.
+- **Proving the bin count.** The solver uses [Scale Envelope](docs/three-d/auto.md#skipping-families-of-volume-bounds)
   to skip groups of bounds that cannot improve the proof. It can stop as
   soon as a complete layout matches the lower bound on bins.
 - **Multi-bin support.** Mix any number of bin types with independent
@@ -104,26 +114,26 @@ limits. Independent validators check source identity and physical results.
   restricted Martello-Pisinger-Vigo branch-and-bound exact backend.
 - **Same ranking contract.** Solutions are compared lexicographically by
   `(unplaced, bin_count, total_waste_volume, total_cost)`, so
-  `Auto` mode always returns the best candidate.
+  the default solver keeps the best eligible layout it evaluates.
 - **Dimension safety.** Per-axis dimensions are capped at `1 << 15`
   (`MAX_DIMENSION_3D`) so that `w × h × d` never overflows `u64`.
 
 ### 2D rectangular packing
 
-- **Geometric shortcuts.** Auto can prove sheet counts directly for repeated
+- **Geometric shortcuts.** The solver can prove sheet counts directly for repeated
   parts. For dense jobs of 2–24 rectangles, [Split Contour](docs/two-d/auto.md#dense-layouts-contour)
   looks for a one-sheet layout by checking which gaps the remaining parts
   can fill. For count-first work, use `solve_2d_adaptive` or
   `solve2dAdaptive` to stop as soon as the count is proven.
   See [the geometry and limits](docs/two-d/auto.md#geometric-shortcuts).
-- **Repeated parts.** Auto can reuse the [slicing engine](docs/two-d/auto.md#repeated-parts-on-several-sheets-slicing_patterns)
+- **Repeated parts.** The solver can reuse the [slicing engine](docs/two-d/auto.md#repeated-parts-on-several-sheets-slicing_patterns)
   for batches of different rectangles on one stock type. The solver
   keeps the new cut pattern only when it saves sheets or clears a shortage.
 - **Multi-sheet support.** Mix any number of sheet types with independent
   `width`, `height`, `cost`, and optional `quantity` caps.
 - **Per-item rotation control.** Each demand has its own `can_rotate` flag;
   the solver enumerates the legal orientations per item.
-- **Guillotine mode.** `guillotine_required = true` restricts the Auto
+- **Guillotine mode.** `guillotine_required = true` restricts the default
   strategy to guillotine-compatible constructions and sets
   `TwoDSolution.guillotine` on the result.
 - **Kerf-aware packing.** Each sheet type accepts an optional `kerf` gap (in
@@ -137,10 +147,10 @@ limits. Independent validators check source identity and physical results.
   declared sheet dimensions.
 - **Multistart search.** A randomized MaxRects meta-strategy (`multi_start`)
   permutes input orderings under a reproducible `seed`.
-- **Rotation search.** Exhaustive (or sampled) rotation assignment search
-  (`rotation_search`) enumerates all 2^k rotation assignments for k
-  rotatable demand types, finding globally better rotation choices than
-  greedy per-placement rotation.
+- **Rotation search.** [Rotation search](docs/two-d/rotation-search.md)
+  optimizes the orientation of each demand type under MaxRects best-area-fit.
+  Eligible exhaustive searches reuse sheet geometry across assignments.
+  Larger searches sample assignments.
 - **Usable-drop consolidation.** Set `TwoDOptions.min_usable_side` to
   filter out narrow leftover strips that are too small to reuse. The
   solver reports `SheetLayout2D.largest_usable_drop_area` (largest
@@ -254,11 +264,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   `solve2dConstrained` and `solve3dConstrained` in Node and dimension-specific
   WebAssembly builds. See [2D constraints](docs/two-d/constrained.md) and
   [3D constraints](docs/three-d/constrained.md) for limits and semantics.
-- **Count-bound-aware search.** `two_d::adaptive::solve_2d_adaptive` (JavaScript
-  `solve2dAdaptive`) can stop once a complete packing meets a conservative
-  geometric lower bound. It certifies sheet count only; ordinary Auto and its
-  secondary ranking remain unchanged. See [adaptive search](docs/two-d/adaptive.md).
-
+- **Sheet-count search.** The [adaptive APIs](docs/two-d/adaptive.md)
+  report a lower bound and whether a complete layout attains it. Use
+  `solve_2d_restarted` (`solve2dRestarted`) for multiple passes or
+  `solve_2d_refined` (`solve2dRefined`) for extra work on through-cut jobs.
+  A minimum sheet count leaves cost and offcut quality open.
 - **`serde` round-tripping.** Every request, option, solution, and metrics
   type derives `Serialize` / `Deserialize`.
 - **Reproducibility.** Randomized strategies accept a `seed`. The same inputs
@@ -349,8 +359,8 @@ Solution ranking for 3D is lexicographic on
 
 | Name | Description |
 | ---- | ----------- |
-| `auto` *(default)* | Checks repeated patterns, then tries FFD, BFD and local search as needed. Small single-stock jobs with unlimited inventory can also use column generation. |
-| `first_fit_decreasing` | Classic FFD: sort cuts by length descending, place each into the first open bin that fits, open a new bin otherwise. O(n²) deterministic. |
+| `auto` *(default)* | Checks repeated patterns, pairs and full triples, then tries FFD, BFD and local search as needed. Small single-stock jobs with unlimited inventory can also use column generation. |
+| `first_fit_decreasing` | Sort cuts by length descending, then place each in the first bar that fits. Large single-stock orders use an O(n log n) index. |
 | `best_fit_decreasing` | BFD: place each sorted cut into the open bin with the tightest fit. Typically uses fewer bins than FFD on mixed sizes. |
 | `local_search` | Multistart local search seeded from FFD/BFD, with bin-elimination repair. `multistart_runs` restarts × `improvement_rounds` swap/move rounds, driven by `seed`. |
 | `column_generation` | Uses integer lower bounds, LP-guided knapsack pricing, and capped pattern search. A matching bound or a completed search of all patterns certifies the bar count. See [search limits](docs/one-d/column-generation.md). |
@@ -420,7 +430,7 @@ Add the crate to your `Cargo.toml`:
 <!-- BEGIN GENERATED: dependency -->
 ```toml
 [dependencies]
-bin-packing = "0.6.2"
+bin-packing = "0.7.0"
 ```
 <!-- END GENERATED: dependency -->
 
@@ -638,8 +648,8 @@ fn main() -> bin_packing::Result<()> {
 - `algorithm`: see the 2D algorithm table above; defaults to `auto`.
 - `multistart_runs`: number of restarts for the multistart meta-strategy.
 - `beam_width`: beam width for the guillotine beam search backend.
-- `guillotine_required`: filters `auto` to guillotine variants. It does not
-  override an explicitly selected algorithm.
+- `guillotine_required` restricts the default solver to through-cut layouts.
+  It leaves an explicitly selected algorithm unchanged.
 - `min_usable_side`: minimum side length (in the same units as sheet
   dimensions) for a leftover drop to count as usable. A zero threshold counts
   all nonzero drops. Raise this to ignore narrow strips that are too small to
@@ -871,6 +881,32 @@ assert.equal(packing.layouts.flatMap(bin => bin.placements).length, 14);
 console.log(packing.bin_count, packing.total_waste_volume);
 ```
 
+Give both searches the same budget of up to two passes on a through-cut job.
+Both find a two-sheet layout. Only the refined search proves that one sheet
+is impossible.
+
+<!-- bin-packing:example -->
+```js
+const assert = require('node:assert/strict');
+const { solve2dRestarted, solve2dRefined } = require('@0xdoublesharp/bin-packing');
+
+const job = {
+  sheets: [{ name: 'stock', width: 4, height: 4 }],
+  demands: [[3, 1], [2, 2], [3, 2]].map(([width, height], i) => ({
+    name: `part${i}`, width, height, quantity: 1, can_rotate: false
+  }))
+};
+const options = { solver: { guillotine_required: true }, max_candidates: 2 };
+const restarted = solve2dRestarted(job, options);
+const refined = solve2dRefined(job, options);
+
+assert.equal(restarted.solution.sheet_count, 2);
+assert.equal(restarted.lower_bound, 1);
+assert.equal(refined.solution.sheet_count, 2);
+assert.equal(refined.lower_bound, 2);
+assert.equal(refined.count_optimal, true);
+```
+
 TypeScript type definitions ship alongside the JavaScript wrapper in
 [bindings/node/wrapper.d.ts](bindings/node/wrapper.d.ts). Both camelCase
 (`solve1D` / `solve2D` / `solve3D`) and lowercase (`solve1d` / `solve2d` /
@@ -962,19 +998,20 @@ line/branch coverage command.
 
 ### Formal verification (Lean 4 & MIR proofs)
 
-With [Elan](https://lean-lang.org/install/manual/) installed, run the pinned Lean 4
-verification suite (25 proof files, 51 `--verify` certificate tags, no Mathlib
-dependency):
+With [Elan](https://lean-lang.org/install/manual/) installed, run the pinned
+Lean 4 verification suite. The suite has no Mathlib dependency.
 
 ```sh
 ./scripts/check-proofs.sh
 ```
 
-This runs 326 end-to-end Rust certificate cases, checks dev and release `rustc` MIR
-refinement proofs for six core production arithmetic helpers, audits every Lean
-source file for proof escapes and `set_option` overrides, kernel-audits all local
-Lean theorems against Lean's standard axioms (`propext`, `Quot.sound`,
-`Classical.choice`), and prints pinned toolchain and lockfile SHA-256 digests.
+The script checks serialized Rust results and verifies six arithmetic helpers
+against development and release `rustc` MIR. It audits Lean sources for proof
+escapes, checks local theorems against Lean's standard axioms, and prints
+toolchain versions and lockfile hashes. Each certificate covers specific
+properties. For example, a checked 2D layout establishes placement and
+accounting rules. Proving a minimum sheet count requires a separate bound
+or exhaustive check.
 
 After building the Node.js and WebAssembly packages, verify both JavaScript bindings
 and their `node`/`wasm32` safe-integer MIR guards:
@@ -992,9 +1029,9 @@ To verify a single serialized JSON result (`dimension`, `problem`, `solution`):
 See [Lean verification](docs/testing-confidence.md#lean-verification) for the full
 module table, `--verify` tag list, and stated trusted computing base.
 
-The gate also checks generated docs, local documentation links and runnable
-Rust examples. Refresh source-derived facts with `python3 -B scripts/check-docs.py
---write`; see [documentation maintenance](docs/documentation.md).
+The [quality gate](scripts/check-quality.sh) also checks generated docs, local
+links, and runnable Rust examples. Refresh source-derived facts with
+`python3 -B scripts/check-docs.py --write`. See [documentation maintenance](docs/documentation.md).
 
 Individual Rust/text/TOML commands (the script also runs Python and docs checks):
 

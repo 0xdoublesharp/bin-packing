@@ -36,7 +36,7 @@ For a quick feature tour or a Getting Started guide, see the top-level
 - [1D minimum cost](one-d/min-cost.md): stock-price optimization under inventory
   and work limits.
 
-See [v0.6.2](releases/v0.6.2.md) for release and compatibility notes and the
+See the [changelog](../CHANGELOG.md) and [v0.7.0 release notes](releases/v0.7.0.md) for compatibility details. See the
 [testing guide](testing-confidence.md) for verification commands and proof scope.
 
 ## 1D algorithms
@@ -47,7 +47,7 @@ See [v0.6.2](releases/v0.6.2.md) for release and compatibility notes and the
 | Best-Fit Decreasing | [one-d/best-fit-decreasing.md](one-d/best-fit-decreasing.md) | No | No |
 | Multistart Local Search | [one-d/local-search.md](one-d/local-search.md) | No | Yes |
 | Column Generation | [one-d/column-generation.md](one-d/column-generation.md) | Yes † | No |
-| Counterpoint 1D (`auto`) | [one-d/auto.md](one-d/auto.md) | Sometimes | Indirectly |
+| Default bar solver (`auto`) | [one-d/auto.md](one-d/auto.md) | Sometimes | Indirectly |
 
 † Column generation proves optimality when the layout matches a certified
 integer lower bound or a complete pattern search finishes. Otherwise it
@@ -63,7 +63,7 @@ reports the best layout it found and a lower bound on the bar count.
 | Shelf heuristics — NFDH / FFDH / BFDH | [two-d/shelf.md](two-d/shelf.md) | Layout yes; flag false | No |
 | Multistart MaxRects | [two-d/multi-start.md](two-d/multi-start.md) | No | Yes |
 | Rotation Search | [two-d/rotation-search.md](two-d/rotation-search.md) | No | Sampled: Yes |
-| Counterpoint 2D (`auto`) | [two-d/auto.md](two-d/auto.md) | Optional | Indirectly |
+| Default sheet solver (`auto`) | [two-d/auto.md](two-d/auto.md) | Optional | Indirectly |
 
 ## 3D algorithms
 
@@ -77,7 +77,7 @@ reports the best layout it found and a lower bound on the bar count.
 | Volume-sorted FFD/BFD | [three-d/volume-sorted.md](three-d/volume-sorted.md) | No | No |
 | MultiStart, GRASP, LocalSearch | [three-d/meta-strategies.md](three-d/meta-strategies.md) | No | Yes |
 | Branch and Bound | [three-d/branch-and-bound.md](three-d/branch-and-bound.md) | No | No |
-| Counterpoint Ensemble (`auto`) | [three-d/auto.md](three-d/auto.md) | Optional | Indirectly |
+| Default box solver (`auto`) | [three-d/auto.md](three-d/auto.md) | Optional | Indirectly |
 
 ## Development and publication
 
