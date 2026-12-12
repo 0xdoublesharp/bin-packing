@@ -49,7 +49,7 @@ pub(crate) fn candidate(problem: &ThreeDProblem, lower: u64) -> Option<ThreeDSol
     };
     if let Some(count) = packing.sampled {
         metrics.notes.push(format!(
-            "DoubleSharp Counterpoint Ensemble combined {} patterns from {} pricing directions",
+            "Slicing search combined {} patterns from {} pricing directions",
             count,
             problem.demands.len() + 1
         ));

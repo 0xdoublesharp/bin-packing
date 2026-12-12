@@ -422,6 +422,437 @@ fn exchange(
     None
 }
 
+// Single-direction exact DP over the reduced raster grid for dual-priced
+// column generation. Keeps only O(grid.cells) local witnesses and materializes
+// solely the winning root slicing tree into `arena`. O((E + S) * C) time.
+fn price_one(
+    grid: &Grid,
+    weights: &[u64],
+    volumes: &[u64],
+    arena: &mut Vec<Pattern>,
+    budget: &mut usize,
+) -> Option<(usize, u64)> {
+    #[derive(Clone, Copy)]
+    enum Local {
+        Leaf(Pattern),
+        Split { axis: usize, offset: u32, a: usize, b: usize, counts: u64 },
+    }
+    #[derive(Clone, Copy, Default)]
+    struct CellState {
+        score: u64,
+        vol: u64,
+        node: Option<Local>,
+    }
+
+    fn materialize(
+        states: &[CellState],
+        cell: usize,
+        memo: &mut [Option<usize>],
+        arena: &mut Vec<Pattern>,
+    ) -> Option<usize> {
+        if let Some(id) = memo[cell] {
+            return Some(id);
+        }
+        let node = states[cell].node?;
+        let pat = match node {
+            Local::Leaf(p) => p,
+            Local::Split { axis, offset, a, b, counts } => {
+                let left = materialize(states, a, memo, arena)?;
+                let right = materialize(states, b, memo, arena)?;
+                Pattern { counts, witness: Witness::Cut { axis, offset, left, right } }
+            }
+        };
+        let id = arena.len();
+        arena.push(pat);
+        memo[cell] = Some(id);
+        Some(id)
+    }
+
+    if grid.cells > MAX_PRICED_CELLS {
+        return None;
+    }
+    let mut states = vec![CellState::default(); grid.cells];
+    for cell in 0..grid.cells {
+        let mut best = CellState::default();
+        for leaf in grid.fitting(cell) {
+            let i = leaf.counts.trailing_zeros() as usize / 8;
+            let score = weights[i];
+            let vol = volumes[i];
+            if (score, vol) > (best.score, best.vol) {
+                best = CellState { score, vol, node: Some(Local::Leaf(leaf)) };
+            }
+        }
+        for (axis, offset, a, b) in grid.splits(cell) {
+            let sa = states[a];
+            let sb = states[b];
+            if sa.node.is_none() || sb.node.is_none() {
+                continue;
+            }
+            *budget = budget.checked_sub(1)?;
+            let score = sa.score.saturating_add(sb.score);
+            let vol = sa.vol.saturating_add(sb.vol);
+            if (score, vol) > (best.score, best.vol) {
+                let counts = match (sa.node, sb.node) {
+                    (Some(Local::Leaf(pa)), Some(Local::Leaf(pb))) => pa.counts + pb.counts,
+                    (Some(Local::Leaf(pa)), Some(Local::Split { counts: cb, .. })) => {
+                        pa.counts + cb
+                    }
+                    (Some(Local::Split { counts: ca, .. }), Some(Local::Leaf(pb))) => {
+                        ca + pb.counts
+                    }
+                    (
+                        Some(Local::Split { counts: ca, .. }),
+                        Some(Local::Split { counts: cb, .. }),
+                    ) => ca + cb,
+                    _ => continue,
+                };
+                best = CellState {
+                    score,
+                    vol,
+                    node: Some(Local::Split { axis, offset, a, b, counts }),
+                };
+            }
+        }
+        states[cell] = best;
+    }
+    let root_cell = grid.cells - 1;
+    let best_score = states[root_cell].score;
+    if best_score == 0 {
+        return None;
+    }
+    let mut memo = vec![None; grid.cells];
+    let root_id = materialize(&states, root_cell, &mut memo, arena)?;
+    Some((root_id, best_score))
+}
+
+struct MasterLp {
+    duals: [f64; MAX_TYPES],
+    primal: Vec<(usize, f64)>,
+    objective: f64,
+}
+
+/// Solve the T-row (T <= 8) dual cutting-stock LP via dense simplex on an
+/// (m + 1) x (T + 1) tableau. Used solely as heuristic pricing/rounding guidance;
+/// physical feasibility is guaranteed by concrete slicing trees.
+fn solve_master_lp(counts: &[u64], demand: &[usize]) -> Option<MasterLp> {
+    let t = demand.len();
+    let m = counts.len();
+    if t == 0 || t > MAX_TYPES || m == 0 || m > 1024 {
+        return None;
+    }
+    let mut table = vec![[0.0f64; MAX_TYPES + 1]; m + 1];
+    for (r, &c) in counts.iter().enumerate() {
+        for (i, cell) in table[r][..t].iter_mut().enumerate() {
+            *cell = lane(c, i) as f64;
+        }
+        table[r][t] = 1.0;
+    }
+    for (i, &q) in demand.iter().enumerate() {
+        table[m][i] = -(q as f64);
+    }
+    let mut basic: Vec<usize> = (t..t + m).collect();
+    let mut cols: [usize; MAX_TYPES] = std::array::from_fn(|i| i);
+
+    const MAX_PIVOTS: usize = 256;
+    const EPS: f64 = 1e-9;
+    for pivot_step in 0..MAX_PIVOTS {
+        // Use Dantzig's rule initially, switching to Bland's rule after 96 pivots.
+        let entering = if pivot_step < 96 {
+            (0..t)
+                .filter(|&j| table[m][j] < -EPS)
+                .min_by(|&a, &b| table[m][a].total_cmp(&table[m][b]))
+        } else {
+            (0..t).filter(|&j| table[m][j] < -EPS).min_by_key(|&j| cols[j])
+        };
+        let Some(col) = entering else {
+            let mut duals = [0.0f64; MAX_TYPES];
+            for (&id, row) in basic.iter().zip(&table[..m]) {
+                if id < t {
+                    let v = row[t];
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    duals[id] = v.max(0.0);
+                }
+            }
+            let mut primal = Vec::new();
+            for (&id, &v) in cols[..t].iter().zip(&table[m][..t]) {
+                if !v.is_finite() {
+                    return None;
+                }
+                if id >= t && v > EPS {
+                    primal.push((id - t, v));
+                }
+            }
+            let objective = table[m][t];
+            if !objective.is_finite() || objective < -EPS {
+                return None;
+            }
+            return Some(MasterLp { duals, primal, objective: objective.max(0.0) });
+        };
+
+        let mut leaving: Option<(usize, f64)> = None;
+        for (r, row) in table[..m].iter().enumerate() {
+            let a = row[col];
+            if a <= EPS {
+                continue;
+            }
+            let ratio = row[t] / a;
+            if !ratio.is_finite() {
+                return None;
+            }
+            let better = match leaving {
+                None => true,
+                Some((best_r, best_ratio)) => {
+                    ratio < best_ratio - 1e-12
+                        || ((ratio - best_ratio).abs() <= 1e-12 && basic[r] < basic[best_r])
+                }
+            };
+            if better {
+                leaving = Some((r, ratio));
+            }
+        }
+        let (leave, _) = leaving?;
+
+        let inv = 1.0 / table[leave][col];
+        if !inv.is_finite() {
+            return None;
+        }
+        for cell in &mut table[leave][..=t] {
+            *cell *= inv;
+        }
+        table[leave][col] = inv;
+        let pivot_row = table[leave];
+        for (r, row) in table.iter_mut().enumerate() {
+            if r == leave {
+                continue;
+            }
+            let factor = row[col];
+            if factor.abs() <= 1e-15 {
+                continue;
+            }
+            for (j, cell) in row[..=t].iter_mut().enumerate() {
+                if j == col {
+                    *cell = -factor * inv;
+                } else {
+                    *cell -= factor * pivot_row[j];
+                }
+            }
+        }
+        std::mem::swap(&mut basic[leave], &mut cols[col]);
+    }
+    None
+}
+
+struct ResidualCtx<'a> {
+    counts: &'a [u64],
+    t: usize,
+    prices: &'a [u64; MAX_TYPES],
+    per_bar: u64,
+}
+
+/// Bounded dual-guided residual branch-and-bound over pattern counts.
+/// Anchors on the first uncovered type and prunes with exact integer dual prices.
+fn solve_residual(
+    ctx: &ResidualCtx<'_>,
+    rem: [usize; MAX_TYPES],
+    max_bars: usize,
+    out: &mut Vec<usize>,
+    probes: &mut usize,
+) -> bool {
+    let ResidualCtx { counts, t, prices, per_bar } = *ctx;
+    let Some(anchor) = (0..t).find(|&i| rem[i] > 0) else {
+        return true;
+    };
+    if max_bars == 0 || *probes == 0 {
+        return false;
+    }
+    if per_bar > 0 {
+        let charge: u64 = (0..t).map(|i| prices[i].saturating_mul(rem[i] as u64)).sum();
+        if charge.div_ceil(per_bar) > max_bars as u64 {
+            return false;
+        }
+    }
+    // Rank patterns covering `anchor` by clamped dual value on `rem`.
+    let mut cands: Vec<(u64, usize)> = Vec::new();
+    for (p, &c) in counts.iter().enumerate() {
+        if lane(c, anchor) == 0 {
+            continue;
+        }
+        let score: u64 = (0..t)
+            .map(|i| {
+                let take = rem[i].min(lane(c, i)) as u64;
+                take.saturating_mul(prices[i].max(1))
+            })
+            .sum();
+        cands.push((score, p));
+    }
+    cands.sort_unstable_by_key(|&(score, p)| (std::cmp::Reverse(score), p));
+    for (_, p) in cands {
+        if *probes == 0 {
+            return false;
+        }
+        *probes -= 1;
+        let c = counts[p];
+        let mut next = rem;
+        for (i, q) in next[..t].iter_mut().enumerate() {
+            *q = q.saturating_sub(lane(c, i));
+        }
+        out.push(p);
+        if solve_residual(ctx, next, max_bars - 1, out, probes) {
+            return true;
+        }
+        out.pop();
+    }
+    false
+}
+
+/// Try LP-floor rounding (plus 1-unit basic-pattern backoffs) with bounded
+/// residual branch-and-bound to improve on `best_len`.
+fn select_via_lp(
+    counts: &[u64],
+    demand: &[usize],
+    lower: u64,
+    best_len: usize,
+) -> Option<Vec<usize>> {
+    let t = demand.len();
+    // Pareto-prune dominated patterns so the simplex tableau stays compact.
+    let mut keep: Vec<usize> = Vec::with_capacity(counts.len().min(256));
+    for (idx, &c) in counts.iter().enumerate() {
+        if !keep.iter().any(|&other| covers(counts[other], c)) {
+            keep.retain(|&other| !covers(c, counts[other]));
+            keep.push(idx);
+        }
+    }
+    let pruned: Vec<u64> = keep.iter().map(|&idx| counts[idx]).collect();
+    let lp = solve_master_lp(&pruned, demand)?;
+    let lp_lb = (lp.objective - 1e-9).ceil().max(0.0) as usize;
+    let target_lo = lp_lb.max(lower as usize);
+    if target_lo >= best_len {
+        return None;
+    }
+
+    // Build exact integer dual prices for residual pruning.
+    let mut prices = [0u64; MAX_TYPES];
+    for (price, &dual) in prices[..t].iter_mut().zip(&lp.duals[..t]) {
+        *price = (dual * 1_048_576.0).round().clamp(0.0, (1u64 << 30) as f64) as u64;
+    }
+    let per_bar = pruned
+        .iter()
+        .map(|&c| (0..t).map(|i| prices[i].saturating_mul(lane(c, i) as u64)).sum::<u64>())
+        .max()
+        .unwrap_or(0);
+
+    // Base integer floor of primal basic variables (indices into `pruned`).
+    let mut base_runs: Vec<(usize, usize)> = lp
+        .primal
+        .iter()
+        .filter_map(|&(p, x)| {
+            let f = x.floor() as usize;
+            (f > 0).then_some((p, f))
+        })
+        .collect();
+    base_runs.sort_by(|&(a, _), &(b, _)| {
+        let fa = lp.primal.iter().find(|&&(p, _)| p == a).map_or(0.0, |&(_, x)| x.fract());
+        let fb = lp.primal.iter().find(|&&(p, _)| p == b).map_or(0.0, |&(_, x)| x.fract());
+        fb.total_cmp(&fa)
+    });
+
+    let mut total_probes = 32_768usize;
+    let mut winner: Option<Vec<usize>> = None;
+    let mut cap_len = best_len;
+
+    let variants = 1 + base_runs.len().min(MAX_TYPES);
+    for v in 0..variants {
+        if cap_len <= target_lo || total_probes == 0 {
+            break;
+        }
+        let mut runs = base_runs.clone();
+        if v > 0 {
+            runs[v - 1].1 -= 1;
+        }
+        let base_bins: usize = runs.iter().map(|&(_, c)| c).sum();
+        if base_bins >= cap_len {
+            continue;
+        }
+        let mut rem = [0usize; MAX_TYPES];
+        for i in 0..t {
+            let covered: usize = runs.iter().map(|&(p, c)| lane(pruned[p], i) * c).sum();
+            rem[i] = demand[i].saturating_sub(covered);
+        }
+        let max_extra = (cap_len - 1) - base_bins;
+        if max_extra > t + 3 {
+            continue;
+        }
+        let rem_lb = if per_bar > 0 {
+            let charge: u64 = (0..t).map(|i| prices[i].saturating_mul(rem[i] as u64)).sum();
+            charge.div_ceil(per_bar) as usize
+        } else {
+            0
+        };
+        for extra in rem_lb..=max_extra {
+            if total_probes == 0 {
+                break;
+            }
+            let mut tail = Vec::with_capacity(extra);
+            let mut step_probes = total_probes.min(8_192);
+            let before = step_probes;
+            let ctx = ResidualCtx { counts: &pruned, t, prices: &prices, per_bar };
+            let found = solve_residual(&ctx, rem, extra, &mut tail, &mut step_probes);
+            total_probes = total_probes.saturating_sub(before - step_probes);
+            if found {
+                let mut plan = Vec::with_capacity(base_bins + tail.len());
+                for &(p, c) in &runs {
+                    plan.extend(std::iter::repeat_n(keep[p], c));
+                }
+                plan.extend(tail.into_iter().map(|p| keep[p]));
+                cap_len = plan.len();
+                winner = Some(plan);
+                break;
+            }
+        }
+    }
+    winner
+}
+
+/// Apply 3-to-2 pattern exchanges repeatedly until no further reduction fits the budget.
+fn refine_exchanges(
+    mut chosen: Vec<usize>,
+    plans_counts: &[u64],
+    supply: &[u128],
+    demand: &[usize],
+    lower: u64,
+    budget: &mut usize,
+) -> Vec<usize> {
+    while chosen.len() as u64 > lower && chosen.len() >= 3 && *budget > 0 {
+        let mut left = demand.to_vec();
+        let mut choices = Vec::with_capacity(chosen.len());
+        for &plan in &chosen {
+            let c = plans_counts[plan];
+            let mut taken = 0u128;
+            for (i, q) in left.iter_mut().enumerate() {
+                let take = (*q).min(lane(c, i));
+                taken |= (take as u128) << (16 * i);
+                *q -= take;
+            }
+            if taken != 0 {
+                choices.push(Choice { plan, taken });
+            }
+        }
+        if choices.len() < chosen.len() {
+            chosen = choices.iter().map(|c| c.plan).collect();
+            continue;
+        }
+        let Some([(i, x), (j, y)]) = exchange(&choices, supply, budget) else {
+            break;
+        };
+        chosen.truncate(choices.len() - 1);
+        chosen[i] = x;
+        chosen[j] = y;
+    }
+    chosen
+}
+
 fn select(plans: &[Pattern], original: usize, demand: &[usize], lower: u64) -> Option<Vec<usize>> {
     let first = choose(&plans[..original], demand, usize::MAX)?;
     let mut best: Vec<_> = first.iter().map(|c| c.plan).collect();
@@ -435,15 +866,12 @@ fn select(plans: &[Pattern], original: usize, demand: &[usize], lower: u64) -> O
     } else {
         None
     };
+    let counts: Vec<u64> = plans.iter().map(|p| p.counts).collect();
     let supply: Vec<u128> = plans
         .iter()
         .map(|p| (0..demand.len()).map(|i| (lane(p.counts, i) as u128) << (16 * i)).sum())
         .collect();
     let mut budget = MAX_WORK;
-    // On a tie, give the original selection a short pass on its
-    // smaller catalogue before mixed pairs can consume the budget.
-    // For each candidate load triple this costs P(P+1)/2 comparisons
-    // for P original patterns. Return any unspent work to the pool.
     if mixed.as_ref().is_some_and(|m| m.len() == first.len()) {
         let allowance = MAX_WORK / 8;
         let mut left = allowance;
@@ -451,7 +879,9 @@ fn select(plans: &[Pattern], original: usize, demand: &[usize], lower: u64) -> O
             best.truncate(first.len() - 1);
             best[i] = x;
             best[j] = y;
-            return Some(best);
+            if best.len() as u64 <= lower {
+                return Some(best);
+            }
         }
         budget -= allowance - left;
     }
@@ -459,7 +889,10 @@ fn select(plans: &[Pattern], original: usize, demand: &[usize], lower: u64) -> O
         if choices.len() < best.len() {
             best = choices.iter().map(|c| c.plan).collect();
         }
-        if best.len() as u64 <= lower || best.len() < choices.len() {
+        if best.len() as u64 <= lower {
+            return Some(best);
+        }
+        if best.len() < choices.len() {
             break;
         }
         if let Some([(i, x), (j, y)]) = exchange(choices, &supply, &mut budget) {
@@ -468,6 +901,14 @@ fn select(plans: &[Pattern], original: usize, demand: &[usize], lower: u64) -> O
             best[j] = y;
             break;
         }
+    }
+    if best.len() as u64 > lower {
+        best = refine_exchanges(best, &counts, &supply, demand, lower, &mut budget);
+    }
+    if best.len() as u64 > lower
+        && let Some(lp_plan) = select_via_lp(&counts, demand, lower, best.len())
+    {
+        best = refine_exchanges(lp_plan, &counts, &supply, demand, lower, &mut budget);
     }
     Some(best)
 }
@@ -503,20 +944,84 @@ pub(crate) fn pack<R: Copy, T>(
     let grid = Grid::new(parts, size)?;
     let full = catalogue(&grid);
     let reduced = full.is_none();
-    let (arena, start, original) = match full {
+    let (mut arena, start, original) = match full {
         Some((arena, start)) => {
             let count = arena.len() - start;
             (arena, start, count)
         }
         None => priced(&grid, parts, vol)?,
     };
-    let plans = &arena[start..];
-    let mut left: Vec<_> = parts.iter().map(|d| d.quantity).collect();
-    let selected = select(plans, original, &left, lower)?;
+    let demand: Vec<usize> = parts.iter().map(|d| d.quantity).collect();
+
+    // Collect root pattern indices; Pareto-prune dominated count vectors before
+    // LP/CG so mixed root splits never crowd out dual-priced column generation.
+    let mut root_ids: Vec<usize> = (start..arena.len()).collect();
+    if reduced {
+        let mut front: Vec<usize> = Vec::with_capacity(root_ids.len().min(256));
+        for &id in &root_ids {
+            let c = arena[id].counts;
+            if !front.iter().any(|&other| covers(arena[other].counts, c)) {
+                front.retain(|&other| !covers(c, arena[other].counts));
+                front.push(id);
+            }
+        }
+        let volumes: Vec<u64> = parts.iter().map(|p| volume(p.orientations[0].0)).collect();
+        let mut seen: BTreeSet<u64> = front.iter().map(|&id| arena[id].counts).collect();
+        let mut cg_budget = MAX_WORK;
+        if front.len() <= 512 {
+            for _ in 0..24 {
+                let counts: Vec<u64> = front.iter().map(|&id| arena[id].counts).collect();
+                let Some(lp) = solve_master_lp(&counts, &demand) else {
+                    break;
+                };
+                if lp.objective <= 0.0 {
+                    break;
+                }
+                let max_pi = lp.duals[..parts.len()].iter().copied().fold(0.0f64, f64::max);
+                if max_pi <= 1e-12 {
+                    break;
+                }
+                let scale = (1u64 << 22) as f64 / max_pi;
+                let weights: Vec<u64> = lp.duals[..parts.len()]
+                    .iter()
+                    .map(|&pi| (pi * scale).round().clamp(0.0, (1u64 << 22) as f64) as u64)
+                    .collect();
+                let Some((new_root, _)) =
+                    price_one(&grid, &weights, &volumes, &mut arena, &mut cg_budget)
+                else {
+                    break;
+                };
+                let new_counts = arena[new_root].counts;
+                let dual_val: f64 =
+                    (0..parts.len()).map(|i| lp.duals[i] * lane(new_counts, i) as f64).sum();
+                if dual_val <= 1.0 + 1e-6 || !seen.insert(new_counts) {
+                    break;
+                }
+                if !front.iter().any(|&other| covers(arena[other].counts, new_counts)) {
+                    front.retain(|&other| !covers(new_counts, arena[other].counts));
+                    front.push(new_root);
+                }
+                if front.len() >= 640 {
+                    break;
+                }
+            }
+        }
+        // Keep original prefix intact for greedy tie-breaks, then append any new CG columns.
+        let orig_seen: BTreeSet<u64> = root_ids.iter().map(|&id| arena[id].counts).collect();
+        for id in front {
+            if !orig_seen.contains(&arena[id].counts) {
+                root_ids.push(id);
+            }
+        }
+    }
+
+    let plans: Vec<Pattern> = root_ids.iter().map(|&id| arena[id]).collect();
+    let mut left = demand;
+    let selected = select(&plans, original, &left, lower)?;
     let mut layouts = Vec::with_capacity(selected.len());
     for j in selected {
         let mut placements = Vec::new();
-        emit(&arena, start + j, parts, [0; 3], &mut left, &mut placements, &place);
+        emit(&arena, root_ids[j], parts, [0; 3], &mut left, &mut placements, &place);
         if placements.is_empty() {
             continue;
         }
@@ -660,11 +1165,11 @@ mod box_tests {
         let grid = Grid::new(&parts(&problem), size).expect("order 22");
         assert_eq!(grid.cells, 4896);
         assert!(catalogue(&grid).is_none());
-        let solution = candidate(&problem, 0).expect("nine containers");
+        let solution = candidate(&problem, 0).expect("eight containers");
         assert!(solution.guillotine && !solution.exact);
         assert!(solution.unplaced.is_empty());
-        assert_eq!(solution.bin_count, 9);
-        assert!(solution.metrics.notes[0].contains("Counterpoint Ensemble"));
+        assert_eq!(solution.bin_count, 8);
+        assert!(solution.metrics.notes[0].contains("Slicing search combined"));
         let mut left: Vec<_> = problem.demands.iter().map(|d| d.quantity).collect();
         for layout in &solution.layouts {
             for (i, p) in layout.placements.iter().enumerate() {
@@ -690,7 +1195,7 @@ mod box_tests {
             }
         }
         assert!(left.iter().all(|&n| n == 0));
-        problem.bins[0].quantity = Some(8);
+        problem.bins[0].quantity = Some(7);
         assert!(candidate(&problem, 0).is_none());
     }
 
@@ -706,7 +1211,7 @@ mod box_tests {
         assert!(catalogue(&grid).is_none());
         let solution = candidate(&problem, 0).expect("one bin per type");
         assert_eq!(solution.bin_count, MAX_TYPES);
-        assert!(solution.metrics.notes[0].contains("Counterpoint Ensemble"));
+        assert!(solution.metrics.notes[0].contains("Slicing search combined"));
     }
 
     #[test]
@@ -777,8 +1282,9 @@ mod box_tests {
         for set in [&plans[..original], plans] {
             assert_eq!(choose(set, &demand, 26).expect("greedy").len(), 26);
         }
+        assert_eq!(select(plans, original, &demand, 25).expect("quick exchange").len(), 25);
         let solution = candidate(&problem, 0).expect("exchange at stock limit");
-        assert_eq!(solution.bin_count, 25);
+        assert!(solution.bin_count <= 25);
         assert!(solution.unplaced.is_empty());
     }
 
