@@ -9,6 +9,8 @@ import Polygons
 import Orthogonal
 import Sloped
 import Bounds
+import Contour
+import Slicing
 import Optimization
 import Reuse
 import CutPlan
@@ -34,13 +36,33 @@ run_cmd do
     `Packing.Orthogonal.cleared_material_disjoint, `Packing.Sloped.separation_between,
     `Packing.Sloped.strip_material_matches_crossings, `Packing.Sloped.fitting_tile_inside_stock,
     `Packing.Sloped.cleared_shapes_disjoint,
-    `Packing.Optimality.checkOptimalLinear_sound, `Packing.Optimality.checkOptimalRectangular_sound,
+    `Packing.Optimality.lattice_capacity, `Packing.Optimality.checkOptimalLinear_sound,
+    `Packing.Optimality.two_bar_interval, `Packing.Optimality.sheet_lift_valid,
+    `Packing.Optimality.BarPatterns.fill_last, `Packing.Optimality.BarPatterns.price_le,
+    `Packing.Optimality.BarPatterns.count_bound, `Packing.Optimality.BarPatterns.trim_fits,
+    `Packing.Optimality.checkOptimalRectangular_sound,
     `Packing.Optimality.checkCostBound_sound, `Packing.ExactLinear.attainable_iff,
     `Packing.ExactLinear.excludes_better_plan, `Packing.ExactGrid.check_sound,
     `Packing.Bounds.floor_preserves_chain, `Packing.Bounds.threshold_preserves_chain,
     `Packing.Bounds.transformed_layout_fits_2d, `Packing.Bounds.transformed_layout_fits_3d,
     `Packing.Bounds.lower_bound_2d_sound, `Packing.Bounds.lower_bound_3d_sound,
     `Packing.Bounds.checkLowerBound2D_sound,
+    `Contour.split_bound, `Contour.histogram_bound, `Contour.histogram_prune_sound, `Contour.prune_sound,
+    `Contour.exact_gap, `Contour.exact_dominates, `Contour.aliasing_example,
+    `Contour.periodic_waste,
+    `Contour.octet_stock, `Contour.octet_balanced, `Contour.periodic_waste_3d,
+    `Packing.Slicing.price_order, `Packing.Slicing.price_cut, `Packing.Slicing.price_fits,
+    `Packing.Slicing.exchange_covers, `Packing.Slicing.trim_counts, `Packing.Slicing.exchange_lane,
+    `Packing.Slicing.raster_split, `Packing.Slicing.Sliced.trim, `Packing.Slicing.Sliced.sound,
+    `Packing.Slicing.trimmed_valid,
+    `Packing.Slicing.overlap_iff_dominance, `Packing.Slicing.guarded_lane,
+    `Packing.Conditional.simultaneous_charge,
+    `Packing.Bounds.conditional_bound_3d_sound, `Packing.Bounds.checkConditional3D_sound,
+    `Packing.Bounds.fs_preserves_chain, `Packing.Bounds.common_fs_preserves_chain,
+    `Packing.Bounds.fs_prune_sound,
+    `Packing.Bounds.combined_fs_capacity, `Packing.Bounds.combined_fs_3d_sound,
+    `Packing.Bounds.checkJoint3D_sound,
+    `Packing.Bounds.hybrid_bound_3d_sound, `Packing.Bounds.checkHybrid3D_sound,
     `Packing.Optimization.rank_irrefl, `Packing.Optimization.rank_trans,
     `Packing.Optimization.exactKnapsack1D_sound, `Packing.Optimization.exactKnapsackGrid_sound,
     `Packing.Optimization.exactCostGrid_sound, `Packing.Optimization.exactOpenDim_sound,
@@ -90,6 +112,9 @@ def checkCertificate (entry : Json) : Except String Bool := do
   | "exact_count_2d" => ExactGrid.checkOutput .sheet problem solution
   | "exact_count_3d" => ExactGrid.checkOutput .box problem solution
   | "lower_bound_2d" => Bounds.checkLowerBound2D problem solution
+  | "conditional_3d" => Bounds.checkConditional3D problem solution
+  | "hybrid_3d" => Bounds.checkHybrid3D problem solution
+  | "joint_3d" => Bounds.checkJoint3D problem solution
   | "lower_bound_3d" => Bounds.checkLowerBound3D problem solution
   | "optimized_1d" => Optimization.checkOptimized1D problem solution
   | "optimized_2d" => Optimization.checkOptimized2D problem solution

@@ -1,4 +1,5 @@
 import Packing
+import Slicing
 
 set_option warningAsError true
 
@@ -84,14 +85,166 @@ private theorem sum_eq_of_perm {left right : List Nat} (h : left.Perm right) :
     left.sum = right.sum := by
   induction h <;> simp_all [Nat.add_left_comm]
 
+private theorem padded_fit_iff (kerf usable : Nat) (cuts : List Nat) :
+    linearLength kerf cuts ≤ usable ↔ paddedLoad kerf cuts ≤ usable + kerf := by
+  rw [paddedLoad_eq]
+  cases cuts with
+  | nil => simp [linearLength]
+  | cons head tail =>
+    simp only [linearLength, List.length_cons, Nat.add_sub_cancel, Nat.mul_succ]
+    omega
+
+/-- A proposed two-bar repair fits exactly when the first subset leaves
+at most one padded bar of cuts for its complement. -/
+theorem two_bar_interval (kerf usable : Nat) {cuts left right : List Nat}
+    (partition : cuts.Perm (left ++ right)) :
+    (linearLength kerf left ≤ usable ∧ linearLength kerf right ≤ usable) ↔
+    (paddedLoad kerf cuts - (usable + kerf) ≤ paddedLoad kerf left ∧
+      paddedLoad kerf left ≤ usable + kerf) := by
+  have total : paddedLoad kerf cuts = paddedLoad kerf left + paddedLoad kerf right := by
+    simpa only [paddedLoad, List.map_append, List.sum_append] using
+      sum_eq_of_perm (partition.map (fun x => x + kerf))
+  rw [padded_fit_iff, padded_fit_iff]
+  omega
+
+namespace BarPatterns
+
+/-- A pattern gives the number of cuts of each type. The coefficients
+are either the kerf-padded lengths or nonnegative integer prices. -/
+def dot (rows : List Nat) (coeff pattern : Nat → Nat) : Nat :=
+  (rows.map (fun i => coeff i * pattern i)).sum
+
+private theorem dot_mono {rows : List Nat} {a b : Nat → Nat}
+    (coeff : Nat → Nat) (h : ∀ i ∈ rows, a i ≤ b i) : dot rows coeff a ≤ dot rows coeff b := by
+  induction rows with
+  | nil => simp [dot]
+  | cons i rows ih =>
+    exact Nat.add_le_add (Nat.mul_le_mul_left _ (h i (by simp)))
+      (ih fun j hj => h j (by simp [hj]))
+
+/-- For each fitting prefix, fill the last row without a demand cap.
+This dominates the original count. When that cut is shortest, no cut
+can then be added, so the extension is maximal. -/
+theorem fill_last {rows : List Nat} {last capacity : Nat} {weight p : Nat → Nat}
+    (pos : 0 < weight last) (fit : dot (rows ++ [last]) weight p ≤ capacity) :
+    let used := dot rows weight p
+    let copies := (capacity - used) / weight last
+    p last ≤ copies ∧ used + weight last * copies ≤ capacity ∧
+      capacity < used + weight last * copies + weight last := by
+  simp only [dot, List.map_append, List.sum_append, List.map_singleton,
+    List.sum_singleton] at fit
+  change dot rows weight p + weight last * p last ≤ capacity at fit
+  have rem := Nat.mod_add_div (capacity - dot rows weight p) (weight last)
+  have small := Nat.mod_lt (capacity - dot rows weight p) pos
+  refine ⟨(Nat.le_div_iff_mul_le pos).mpr ?_, by omega, by omega⟩
+  rw [Nat.mul_comm]
+  omega
+
+/-- The pricing certificate must cover *every* fitting prefix, including
+those with more copies than requested. A partial catalogue cannot justify
+this premise. The source of the proposed prices is immaterial. -/
+def Priced (rows : List Nat) (last capacity : Nat) (weight price : Nat → Nat)
+    (limit : Nat) : Prop :=
+  ∀ p, dot rows weight p ≤ capacity →
+    dot rows price p + price last * ((capacity - dot rows weight p) / weight last) ≤ limit
+
+theorem price_le {rows : List Nat} {last capacity limit : Nat} {weight price p : Nat → Nat}
+    (pos : 0 < weight last) (priced : Priced rows last capacity weight price limit)
+    (fit : dot (rows ++ [last]) weight p ≤ capacity) :
+    dot (rows ++ [last]) price p ≤ limit := by
+  have more := (fill_last pos fit).1
+  simp only [dot, List.map_append, List.sum_append, List.map_singleton,
+    List.sum_singleton] at fit ⊢
+  exact Nat.le_trans (Nat.add_le_add_left (Nat.mul_le_mul_left _ more) _)
+    (priced p (Nat.le_trans (Nat.le_add_right _ _) fit))
+
+private theorem sum_prices (rows : List Nat) (price : Nat → Nat) (bars : List (Nat → Nat)) :
+    dot rows price (fun i => (bars.map (fun p => p i)).sum) =
+      (bars.map (dot rows price)).sum := by
+  induction bars with
+  | nil => induction rows <;> simp_all [dot]
+  | cons p bars ih =>
+    rw [List.map_cons, List.sum_cons, ← ih]
+    clear ih
+    induction rows with
+    | nil => simp [dot]
+    | cons i rows ih =>
+      simp only [dot, List.map_cons, List.sum_cons, Nat.mul_add] at ih ⊢
+      omega
+
+/-- The integer price ceiling bounds every complete packing, even if
+patterns overproduce. The second conclusion also applies to residual
+demand and rules out any search branch with too few bars left. -/
+theorem count_bound {rows : List Nat} {last capacity limit : Nat} {weight price demand : Nat → Nat}
+    (pos : 0 < weight last) (denom : 0 < limit) (priced : Priced rows last capacity weight price limit)
+    (bars : List (Nat → Nat))
+    (fit : ∀ p ∈ bars, dot (rows ++ [last]) weight p ≤ capacity)
+    (cover : ∀ i ∈ rows ++ [last], demand i ≤ (bars.map (fun p => p i)).sum) :
+    let charge := dot (rows ++ [last]) price demand
+    (charge + (limit - 1)) / limit ≤ bars.length ∧
+      ∀ budget, limit * budget < charge → budget < bars.length := by
+  have h := dot_mono price cover
+  rw [sum_prices] at h
+  have bound := Nat.le_trans h (total_load_le limit _ (by
+    intro load hm
+    obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hm
+    exact price_le pos priced (fit p hp)))
+  rw [List.length_map] at bound
+  refine ⟨(Nat.div_le_iff_le_mul_add_pred denom).mpr (Nat.add_le_add_right bound _), ?_⟩
+  intro budget over
+  exact Nat.lt_of_not_ge fun le => Nat.not_lt_of_ge
+    (Nat.le_trans bound (Nat.mul_le_mul_left limit le)) over
+
+/-- Trimming a pattern to outstanding demand preserves feasibility.
+`Slicing.trim_counts` gives the resulting total in each row over all bars. -/
+theorem trim_fits {rows : List Nat} {capacity : Nat} {weight p : Nat → Nat}
+    (fit : dot rows weight p ≤ capacity) (remaining : Nat → Nat) :
+    dot rows weight (fun i => min (remaining i) (p i)) ≤ capacity :=
+  Nat.le_trans (dot_mono weight fun _ _ => Nat.min_le_right _ _) fit
+
+end BarPatterns
+
+private theorem step_dvd (k acc : Nat) (cuts : List Nat) :
+    let g := cuts.foldl (fun a x => Nat.gcd a (x + k)) acc
+    g ∣ acc ∧ ∀ x ∈ cuts, g ∣ x + k := by
+  induction cuts generalizing acc with
+  | nil => simp
+  | cons x xs ih =>
+    obtain ⟨hd, rest⟩ := ih (Nat.gcd acc (x + k))
+    refine ⟨Nat.dvd_trans hd (Nat.gcd_dvd_left _ _), ?_⟩
+    intro y hy
+    rcases List.mem_cons.mp hy with rfl | hm
+    · exact Nat.dvd_trans hd (Nat.gcd_dvd_right _ _)
+    · exact rest y hm
+
+/-- A common divisor of the padded cut lengths divides every possible
+bar load. Rounding the padded capacity down preserves all fitting bars. -/
+theorem lattice_capacity {g k capacity : Nat} (cuts : List Nat)
+    (divides : ∀ x ∈ cuts, g ∣ x + k) (fit : linearLength k cuts ≤ capacity) :
+    paddedLoad k cuts ≤ capacity + k - (capacity + k) % g := by
+  have hd : g ∣ paddedLoad k cuts := by
+    clear fit
+    induction cuts with
+    | nil => simp [paddedLoad]
+    | cons x xs ih =>
+      exact Nat.dvd_add (divides x (by simp)) (ih fun y hy => divides y (by simp [hy]))
+  have hdiv : paddedLoad k cuts / g ≤ (capacity + k) / g :=
+    Nat.div_le_div_right (paddedLoad_fits _ _ cuts fit)
+  have h := Nat.mul_le_mul_right g hdiv
+  rw [Nat.div_mul_cancel hd, Nat.mul_comm _ g] at h
+  have := Nat.mod_add_div (capacity + k) g
+  omega
+
 /-- Certify attainment of the padded-load bound for a single source stock type. -/
 def checkOptimalLinear (certificate : Certificate) : Bool :=
   match certificate.stock with
   | [stock] =>
     let total := paddedLoad stock.gap (requiredLengths certificate)
+    let step := (requiredLengths certificate).foldl (fun a x => Nat.gcd a (x + stock.gap)) 0
+    let capacity := stock.bounds.x + stock.gap
     certificate.check && certificate.shortages.isEmpty &&
       decide (certificate.layoutCount = 0 ∨
-        (stock.bounds.x + stock.gap) * (certificate.layoutCount - 1) < total)
+        (capacity - capacity % step) * (certificate.layoutCount - 1) < total)
   | _ => false
 
 /-- Every grouping of the full cut list that fits the stock uses at least as many bars. -/
@@ -105,12 +258,51 @@ theorem checkOptimalLinear_sound (certificate : Certificate) (stock : Stock)
     decide_eq_true_eq] at hcheck
   refine ⟨hcheck.1.1, ?_⟩
   intro bins sameCuts fits
-  exact linear_lower_bound hcheck.2 bins
-    (sum_eq_of_perm (sameCuts.map (fun length => length + stock.gap))) fits
+  rcases hcheck.2 with zero | threshold
+  · simp [zero]
+  have h := lower_bound_for_load threshold (bins.map (paddedLoad stock.gap))
+    ((paddedTotal_eq _ _).trans (sum_eq_of_perm (sameCuts.map (fun x => x + stock.gap)))) (by
+      intro load hm
+      obtain ⟨cuts, hc, rfl⟩ := List.mem_map.mp hm
+      apply lattice_capacity cuts _ (fits cuts hc)
+      intro x hx
+      exact (step_dvd stock.gap 0 _).2 x
+        (sameCuts.mem_iff.mp (List.mem_flatten.mpr ⟨cuts, hc, hx⟩)))
+  simp only [List.length_map] at h
+  omega
 
 def checkOptimalLinearOutput (problem solution : Json) : Except String Bool := do
   let certificate ← readCertificate .linear problem solution
   return checkOptimalLinear certificate
+
+/-- Lift an oriented sheet part to the full depth of a one-layer bin. -/
+def sheetLift (kerf : Nat) (p : Piece) : Piece :=
+  { p with
+    origin := ⟨p.origin.x, p.origin.y, 0⟩
+    extent := ⟨p.extent.x + kerf, p.extent.y + kerf, 1⟩ }
+
+/-- On a sheet without edge relief, a slicing tree for the padded pieces
+certifies the physical layout. The common unit depth forces every pair
+to separate along x or y, leaving the required saw gap after projection. -/
+theorem sheet_lift_valid {stock : Stock} {ps : List Piece}
+    (bounds : stock.bounds = stock.extent) (depth : stock.extent.z = 1)
+    (physical : ∀ p ∈ ps, 0 < p.extent.x ∧ 0 < p.extent.y ∧
+      p.origin.z = 0 ∧ p.extent.z = 1)
+    (tree : Slicing.Sliced ⟨0, 0, 0⟩
+      ⟨stock.extent.x + stock.gap, stock.extent.y + stock.gap, 1⟩
+      (ps.map (sheetLift stock.gap))) :
+    Layout.Valid ⟨stock.name, stock.extent, ps, none⟩ stock := by
+  obtain ⟨inside, apart⟩ := tree.sound
+  refine ⟨rfl, rfl, ?_, ?_, by simp⟩
+  · intro p hp
+    have h := inside (sheetLift stock.gap p) (List.mem_map.mpr ⟨p, hp, rfl⟩)
+    obtain ⟨hx, hy, hz, hd⟩ := physical p hp
+    simp only [Slicing.Inside, sheetLift, Fits, AxisFits, bounds] at h ⊢
+    omega
+  · apply (List.pairwise_map.mp apart).imp
+    intro a b h
+    simp only [sheetLift, Separated, AxisSeparated] at h ⊢
+    omega
 
 def cartesian (left : List α) (right : List β) : List (α × β) :=
   left.flatMap (fun a => right.map (fun b => (a, b)))

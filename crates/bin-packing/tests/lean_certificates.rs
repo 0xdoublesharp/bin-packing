@@ -80,6 +80,42 @@ fn reject(cases: &mut Vec<Value>, source: &Value, label: &str, mutate: impl FnOn
 }
 
 fn linear_cases(cases: &mut Vec<Value>) {
+    let mut repeated = bar_problem(13, 10, 27);
+    repeated.stock[0].available = Some(55);
+    repeated.stock[0].kerf = 1;
+    repeated.stock[0].trim = 2;
+    repeated.demands.extend([
+        CutDemand1D { name: "long".into(), length: 7, quantity: 23 },
+        CutDemand1D { name: "mid".into(), length: 2, quantity: 25 },
+        CutDemand1D { name: "short".into(), length: 1, quantity: 31 },
+    ]);
+    let cover = solve_1d(repeated.clone(), Default::default()).expect("repeated demand");
+    assert_eq!(cover.algorithm, "repeated_patterns");
+    assert_eq!((cover.exact, cover.stock_count), (true, 55));
+    cases.push(certificate("1d", "repeated pattern physical replay", &repeated, &cover));
+
+    let mut capped = bar_problem(9, 3, 1);
+    capped.stock[0].available = Some(2);
+    capped.stock[0].trim = 2;
+    capped.stock[0].kerf = 1;
+    capped.demands.extend([
+        CutDemand1D { name: "mid".into(), length: 2, quantity: 2 },
+        CutDemand1D { name: "short".into(), length: 1, quantity: 3 },
+    ]);
+    let repaired = solve_1d(capped.clone(), Default::default()).expect("bar exchange");
+    assert_eq!(repaired.algorithm, "local_search");
+    assert!(repaired.exact && repaired.stock_count == 2);
+    cases.push(certificate("optimal_1d", "exchange respects kerf and trim", &capped, &repaired));
+
+    let mut lattice = bar_problem(12, 3, 4);
+    lattice.stock[0].kerf = 1;
+    lattice.stock[0].trim = 2;
+    lattice.stock[0].available = None;
+    lattice.demands.push(CutDemand1D { name: "long".into(), length: 5, quantity: 1 });
+    let certified = solve_1d(lattice.clone(), Default::default()).expect("divisible bar");
+    assert_eq!((certified.stock_count, certified.exact), (3, true));
+    cases.push(certificate("optimal_1d", "unreachable bar tail", &lattice, &certified));
+
     let mut problem = OneDProblem {
         stock: vec![Stock1D {
             name: "bar".into(),
@@ -333,6 +369,39 @@ fn linear_cases(cases: &mut Vec<Value>) {
 }
 
 fn sheet_cases(cases: &mut Vec<Value>) {
+    let mut source = sheet_problem((28, 22), (17, 7), 11);
+    source.sheets[0].kerf = 2;
+    source.sheets[0].quantity = Some(9);
+    source.demands[0].can_rotate = true;
+    source.demands.extend([
+        RectDemand2D { name: "side".into(), width: 9, height: 14, quantity: 9, can_rotate: true },
+        RectDemand2D { name: "door".into(), width: 8, height: 11, quantity: 13, can_rotate: true },
+    ]);
+    let packed = solve_2d(
+        source.clone(),
+        TwoDOptions { guillotine_required: true, seed: Some(13), ..Default::default() },
+    )
+    .expect("padded sheets");
+    assert!(packed.guillotine && packed.unplaced.is_empty());
+    assert_eq!(packed.algorithm, "slicing_patterns");
+    cases.push(certificate("2d", "unit-depth slicing with kerf", &source, &packed));
+    cases.push(certificate("accounting_2d", "unit-depth sheet totals", &source, &packed));
+
+    for (width, quantity, algorithm) in [(5, 4, "contour"), (6, 5, "regular_bands")] {
+        let mut source = sheet_problem((width, 5), (3, 2), quantity);
+        source.demands[0].can_rotate = true;
+        let packed = solve_2d_adaptive(source.clone(), Default::default()).expect("one sheet");
+        assert!(packed.count_optimal);
+        assert_eq!(packed.solution.algorithm, algorithm);
+        for tag in ["optimal_2d", "accounting_2d"] {
+            cases.push(certificate(
+                tag,
+                format!("{algorithm} with mixed rotations"),
+                &source,
+                &packed.solution,
+            ));
+        }
+    }
     let problem = TwoDProblem {
         sheets: vec![Sheet2D {
             name: "sheet".into(),
@@ -478,6 +547,27 @@ fn sheet_cases(cases: &mut Vec<Value>) {
 }
 
 fn box_cases(cases: &mut Vec<Value>) {
+    for (label, stock, a, b, count) in [
+        ("three to two", (60, 52, 64), (36, 28, 24, 50), (40, 32, 20, 60), 16),
+        ("mixed final cut", (25, 21, 25), (7, 8, 3, 56), (12, 11, 4, 28), 2),
+    ] {
+        let mut p = box_problem(stock, (a.0, a.1, a.2), a.3);
+        p.bins[0].quantity = None;
+        p.demands[0].allowed_rotations = RotationMask3D::ALL;
+        p.demands.push(BoxDemand3D {
+            name: "second".into(),
+            width: b.0,
+            height: b.1,
+            depth: b.2,
+            quantity: b.3,
+            allowed_rotations: RotationMask3D::ALL,
+        });
+        let s = solve_3d(p.clone(), Default::default()).expect("slicing layout");
+        assert_eq!(s.algorithm, "slicing_patterns");
+        assert_eq!(s.bin_count, count);
+        cases.push(certificate("3d", label, &p, &s));
+        cases.push(certificate("accounting_3d", label, &p, &s));
+    }
     let mut problem = ThreeDProblem {
         bins: vec![Bin3D {
             name: "crate".into(),
@@ -565,6 +655,8 @@ fn box_cases(cases: &mut Vec<Value>) {
     problem.demands[0].quantity = 2;
     let solution =
         solve_3d(problem.clone(), ThreeDOptions::default()).expect("two cubes need two bins");
+    assert!(solution.exact);
+    assert_eq!(solution.algorithm, "regular_grid");
     assert_eq!(solution.bin_count, 2);
     assert!(solution.unplaced.is_empty());
     let exact = certificate(
@@ -1421,6 +1513,142 @@ fn bound_cases(cases: &mut Vec<Value>) {
         case["solution"] = json!(bound + 1.0);
     });
     cases.push(valid);
+
+    // Every projection can reach nine with threes, but a line containing
+    // a four reaches only eight. Raw volume and all standard scales give one.
+    let mut cubes = box_problem((9, 9, 9), (4, 4, 4), 7);
+    cubes.bins[0].quantity = None;
+    cubes.demands.push(BoxDemand3D {
+        name: "small".into(),
+        width: 3,
+        height: 3,
+        depth: 3,
+        quantity: 4,
+        allowed_rotations: RotationMask3D::XYZ,
+    });
+    let search = solve_3d(
+        cubes.clone(),
+        ThreeDOptions { algorithm: ThreeDAlgorithm::BranchAndBound, ..Default::default() },
+    )
+    .expect("conditional search");
+    assert!(search.exact && search.bin_count == 2);
+    cases.push(certificate(
+        "lower_bound_3d",
+        "conditional floor improvement",
+        &cubes,
+        &search.lower_bound,
+    ));
+    let mut slabs = box_problem((5, 6, 8), (3, 2, 4), 19);
+    slabs.bins[0].quantity = Some(2);
+    slabs.demands[0].allowed_rotations = RotationMask3D::ALL;
+    let layout = solve_3d(slabs.clone(), Default::default()).expect("paired slabs");
+    assert_eq!(layout.algorithm, "mixed_slabs");
+    let mut scaled = cubes.clone();
+    for d in &mut scaled.demands {
+        d.width = d.width.saturating_mul(101);
+        d.height = d.height.saturating_mul(101);
+        d.depth = d.depth.saturating_mul(101);
+        d.allowed_rotations = RotationMask3D::ALL;
+    }
+    scaled.bins[0].width = 909;
+    scaled.bins[0].height = 909;
+    scaled.bins[0].depth = 909;
+    for (name, p) in [("4 and 3 cubes", cubes), ("mixed slabs", slabs), ("rounded axes", scaled)] {
+        let s = solve_3d(p.clone(), Default::default()).expect("single stock");
+        cases.push(certificate("3d", name, &p, &s));
+        let bound = s.lower_bound.expect("conditional or volume bound");
+        let valid = certificate("conditional_3d", name, &p, &bound);
+        reject(cases, &valid, "overstated conditional bound", |case| {
+            case["solution"] = json!(bound + 1.0);
+        });
+        cases.push(valid);
+    }
+}
+
+fn hybrid_bound_cases(cases: &mut Vec<Value>) {
+    // Volume, conditional scales and the nine equal-k triples all give one.
+    // Independent axis choices certify two even with free rotations.
+    let mut problem = box_problem((12, 16, 20), (10, 15, 13), 1);
+    problem.bins[0].quantity = Some(2);
+    problem.demands[0].allowed_rotations = RotationMask3D::ALL;
+    for (width, height, depth) in [(12, 2, 13), (1, 4, 20), (3, 6, 9), (2, 16, 15), (1, 16, 13)] {
+        problem.demands.push(BoxDemand3D {
+            name: format!("box {width}x{height}x{depth}"),
+            width,
+            height,
+            depth,
+            quantity: 1,
+            allowed_rotations: RotationMask3D::ALL,
+        });
+    }
+    let solution = solve_3d(problem.clone(), Default::default()).expect("mixed-axis bound");
+    assert!(solution.exact && solution.bin_count == 2 && solution.unplaced.is_empty());
+    assert_eq!(solution.lower_bound, Some(2.0));
+    cases.push(certificate("3d", "mixed-axis layout", &problem, &solution));
+    cases.push(certificate("conditional_3d", "earlier volume and conditional bound", &problem, &1));
+    let valid = certificate("hybrid_3d", "mixed-axis bound", &problem, &solution.lower_bound);
+    reject(cases, &valid, "inflated mixed-axis bound", |case| {
+        case["solution"] = json!(3.0);
+    });
+    reject(cases, &valid, "empty rotation set", |case| {
+        case["problem"]["demands"][0]["allowed_rotations"] = json!(0);
+    });
+    cases.push(valid);
+    cases.push(certificate("hybrid_3d", "partially evaluated table", &problem, &1));
+
+    // Rounding at exact division points would double-charge two half-bin boxes.
+    let halves = box_problem((10, 10, 10), (5, 10, 10), 2);
+    let fitting = certificate("hybrid_3d", "exact half lengths", &halves, &1);
+    reject(cases, &fitting, "overcharged exact half lengths", |case| {
+        case["solution"] = json!(2);
+    });
+    cases.push(fitting);
+}
+
+fn joint_bound_cases(cases: &mut Vec<Value>) {
+    let mut p = box_problem((8, 9, 10), (4, 5, 4), 1);
+    p.bins[0].quantity = Some(2);
+    p.demands[0].allowed_rotations = RotationMask3D::ALL;
+    for (width, height, depth) in [(6, 7, 3), (6, 9, 6)] {
+        p.demands.push(BoxDemand3D {
+            name: format!("box {width}x{height}x{depth}"),
+            width,
+            height,
+            depth,
+            quantity: 1,
+            allowed_rotations: RotationMask3D::ALL,
+        });
+    }
+    let s = solve_3d(p.clone(), Default::default()).expect("joint rotation bound");
+    assert!(s.exact && s.bin_count == 2 && s.unplaced.is_empty());
+    assert_eq!(s.lower_bound, Some(2.0));
+    cases.push(certificate("3d", "two-bin physical layout", &p, &s));
+    let single = certificate("hybrid_3d", "individual scale maximum", &p, &1);
+    reject(cases, &single, "no single triple proves two", |case| {
+        case["solution"] = json!(2);
+    });
+    cases.push(single);
+
+    // Independent witness. The first four average exactly one bin. The
+    // repeated fifth raises the minimum across rotations to 91/90 bins.
+    let witness = json!({
+        "lower_bound": s.lower_bound,
+        "triples": [[1,1,3], [1,2,1], [2,1,1], [1,2,3], [2,1,1]],
+    });
+    let valid = certificate("joint_3d", "shared rotation", &p, &witness);
+    reject(cases, &valid, "missing final charge", |case| {
+        case["solution"]["triples"].as_array_mut().expect("array").truncate(4);
+    });
+    reject(cases, &valid, "envelope used as a scale", |case| {
+        case["solution"]["triples"][0][0] = json!(9);
+    });
+    reject(cases, &valid, "inflated joint count", |case| {
+        case["solution"]["lower_bound"] = json!(3);
+    });
+    reject(cases, &valid, "no measurements", |case| {
+        case["solution"]["triples"] = json!([]);
+    });
+    cases.push(valid);
 }
 
 fn physical_sheet(problem: TwoDProblem) -> ConstrainedProblem2D {
@@ -1699,14 +1927,33 @@ fn exact_open_cases(cases: &mut Vec<Value>) {
     let mut bars = bar_problem(8, 2, 2);
     bars.stock[0].trim = 1;
     bars.stock[0].kerf = 1;
-    open_pair(
-        cases,
-        bars,
-        solve_1d_optimized,
-        PackingObjective::OpenDimensionX,
-        "optimized_1d",
-        "exact_open_1d",
-    );
+    // The material bound now gives the exact bar length on the first
+    // evaluation. Use the same cuts on the original, longer bar as a
+    // feasible counterexample for the optimality checker.
+    let source = optimization_problem(bars);
+    let options = OptimizationOptions {
+        objective: PackingObjective::OpenDimensionX,
+        max_evaluations: 1,
+        ..OptimizationOptions::default()
+    };
+    let best = solve_1d_optimized(source.clone(), options.clone()).expect("minimum length");
+    assert!(best.report.complete && best.report.primary_optimal);
+    assert_eq!(best.report.open_extents, [6]);
+    let good = optimization_case("optimized_1d", "minimum length", &source, &options, &best);
+    let mut longer = best;
+    let length = source.packing.stock[0].length;
+    let extra = length - longer.report.open_extents[0];
+    longer.effective_problem.stock[0].length = length;
+    let layout = &mut longer.solution.layouts[0];
+    layout.stock_length = length;
+    layout.remaining_length += extra;
+    layout.waste += extra;
+    longer.solution.total_waste += u64::from(extra);
+    longer.report.open_extents[0] = length;
+    longer.report.primary_value = f64::from(length);
+    longer.report.primary_optimal = false;
+    let worse = optimization_case("optimized_1d", "nonminimal length", &source, &options, &longer);
+    exact_pair(cases, good, worse, "exact_open_1d");
     open_pair(
         cases,
         physical_sheet(sheet_problem((3, 3), (2, 1), 1)),
@@ -2413,6 +2660,8 @@ fn lean_checks_solver_certificates() {
     saw_schedule_cases(&mut cases);
     accounting_and_specialized_cases(&mut cases);
     bound_cases(&mut cases);
+    hybrid_bound_cases(&mut cases);
+    joint_bound_cases(&mut cases);
     exact_knapsack_cases(&mut cases);
     exact_cost_cases(&mut cases);
     exact_open_cases(&mut cases);

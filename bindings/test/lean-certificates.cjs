@@ -377,6 +377,39 @@ for (const [backend, api] of backends) {
   check(['lower_bound_2d'], 'DFF bound exceeds area bound', gridSheet, sheetBound);
   check(['lower_bound_2d'], 'forged inflated sheet bound', gridSheet, sheetBound + 1, false);
 
+  // Dense challenge 126 needs the perpendicular sweep. Check that the
+  // original rotation permissions and physical axes survive the return trip.
+  const dense = {
+    sheets: [{ name: 'stock', width: 72, height: 61 }],
+    demands: [
+      [30, 15], [17, 29], [20, 17], [16, 17], [15, 17], [17, 20],
+      [21, 15], [19, 20], [17, 9], [19, 26], [17, 18], [17, 24],
+    ].map(([w, h], i) => ({
+      name: String(i), width: w, height: h, quantity: 1, can_rotate: i % 2 === 0,
+    })),
+  };
+  const fitted = api.solve2d(dense, { seed: 13 });
+  assert.equal(fitted.sheet_count, 1);
+  assert.deepEqual(fitted.unplaced, []);
+  check(['2d', 'accounting_2d'], 'perpendicular sweep on a dense sheet', dense, fitted);
+
+  // No uniform scale triple closes the gap on these six freely rotating boxes.
+  const mixed = {
+    bins: [{ name: 'stock', width: 12, height: 16, depth: 20, quantity: 2 }],
+    demands: [
+      [10, 15, 13], [12, 2, 13], [1, 4, 20], [3, 6, 9], [2, 16, 15], [1, 16, 13],
+    ].map(([w, h, d], i) => ({
+      name: String(i), width: w, height: h, depth: d, quantity: 1, allowed_rotations: 63,
+    })),
+  };
+  const proven = api.solve3d(mixed, { seed: 13 });
+  assert.equal(proven.exact, true);
+  assert.equal(proven.bin_count, 2);
+  assert.equal(proven.lower_bound, proven.bin_count);
+  check(['3d', 'accounting_3d'], 'rotatable mixed-axis layout', mixed, proven);
+  check(['hybrid_3d'], 'mixed-axis certificate', mixed, proven.lower_bound);
+  check(['hybrid_3d'], 'inflated mixed-axis certificate', mixed, proven.lower_bound + 1, false);
+
   const boxOptions = { algorithm: 'branch_and_bound' };
   const boxes = api.solve3d(gridBin, boxOptions);
   assert.equal(boxes.bin_count, 2);

@@ -1,4 +1,5 @@
 import Optimality
+import Conditional
 
 set_option warningAsError true
 
@@ -10,6 +11,8 @@ inductive AxisScale where
   | identity
   | floor (divisor : Nat)
   | threshold (k : Nat)
+  | conditional (mask : Nat)
+  | feketeSchepers (k : Nat)
   deriving DecidableEq
 
 instance : BEq AxisScale := ⟨fun a b => decide (a = b)⟩
@@ -21,11 +24,24 @@ instance : LawfulBEq AxisScale where
 def applyThreshold (k capacity length : Nat) : Nat :=
   if length < k then 0 else if capacity - k < length then capacity else length
 
+/-- Fekete and Schepers' u^(k), in integer units with denominator k * capacity.
+At a division point the normalized length stays unchanged. -/
+def applyFS (k capacity x : Nat) : Nat :=
+  if (k + 1) * x % capacity = 0 then k * x else capacity * ((k + 1) * x / capacity)
+
+/-- The nine rows share Rust's denominator 840 * capacity, with k = 0
+standing for the original length. All positive k in the table divide 840. -/
+def commonFS (k capacity x : Nat) : Nat :=
+  if k = 0 ∨ (k + 1) * x % capacity = 0 then 840 * x
+  else 840 / k * (capacity * ((k + 1) * x / capacity))
+
 def AxisScale.apply (scale : AxisScale) (capacity length : Nat) : Nat :=
   match scale with
   | .identity => length
   | .floor q => length / q
   | .threshold k => applyThreshold k capacity length
+  | .conditional m => Conditional.scale m capacity length
+  | .feketeSchepers k => commonFS k capacity length
 
 def ChainPreserving (capacity : Nat) (f : Nat → Nat) : Prop :=
   ∀ xs : List Nat, xs.sum ≤ capacity → (xs.map f).sum ≤ f capacity
@@ -76,7 +92,75 @@ theorem threshold_preserves_chain {k C : Nat} (hk : 0 < k) (hhalf : 2 * k ≤ C)
     · have hshort : ¬ C - k < x := fun hlong => long ⟨x, hx, hlong⟩
       simp [applyThreshold, hsmall, hshort]
 
+private theorem sum_scaled_le (xs : List Nat) (f g : Nat → Nat) (c : Nat)
+    (h : ∀ x ∈ xs, f x ≤ c * g x) : (xs.map f).sum ≤ c * (xs.map g).sum := by
+  induction xs with
+  | nil => simp
+  | cons x xs ih =>
+    simp only [List.map_cons, List.sum_cons, Nat.mul_add]
+    exact Nat.add_le_add (h x (by simp)) (ih fun y hy => h y (by simp [hy]))
+
+/-- If the floor quotients consume all k + 1 slots, every remainder vanishes.
+In that case the scale is proportional to the original lengths throughout.
+Otherwise there are at most k slots, and each charge fits its slot allocation. -/
+theorem fs_preserves_chain (k C : Nat) : ChainPreserving C (applyFS k C) := by
+  intro xs h
+  let q := fun x => (k + 1) * x / C
+  let r := fun x => (k + 1) * x % C
+  have balance : (xs.map r).sum + C * (xs.map q).sum = (k + 1) * xs.sum := by
+    clear h
+    induction xs with
+    | nil => simp
+    | cons x xs ih =>
+      have hx : r x + C * q x = (k + 1) * x := Nat.mod_add_div _ _
+      simp only [List.map_cons, List.sum_cons, Nat.mul_add]
+      omega
+  have full : applyFS k C C = k * C := by simp [applyFS]
+  rw [full]
+  by_cases slotsFit : (xs.map q).sum ≤ k
+  · rw [Nat.mul_comm k C]
+    apply Nat.le_trans (sum_scaled_le xs _ q C ?_) (Nat.mul_le_mul_left C slotsFit)
+    intro x _
+    unfold applyFS
+    split
+    · rename_i hx
+      have e := Nat.mod_add_div ((k + 1) * x) C
+      rw [hx, Nat.zero_add] at e
+      exact e.symm ▸ Nat.mul_le_mul_right x (Nat.le_succ k)
+    · exact Nat.le_refl _
+  · have lower := Nat.mul_le_mul_left C (show k + 1 ≤ (xs.map q).sum by omega)
+    have upper := Nat.mul_le_mul_left (k + 1) h
+    rw [Nat.mul_comm C (k + 1)] at lower
+    have zero := List.sum_eq_zero_iff_forall_eq_nat.mp (show (xs.map r).sum = 0 by omega)
+    apply Nat.le_trans (sum_scaled_le xs _ id k ?_) (by simpa using Nat.mul_le_mul_left k h)
+    intro x hx
+    have exactDiv : (k + 1) * x % C = 0 := zero _ (List.mem_map_of_mem hx)
+    simp [applyFS, exactDiv]
+
 private def slots : List Nat := List.range' 1 8
+
+private def fsScales : List AxisScale := (0 :: slots).map AxisScale.feketeSchepers
+
+theorem common_fs_preserves_chain {C : Nat} {s : AxisScale} (hs : s ∈ fsScales) :
+    ChainPreserving C (s.apply C) := by
+  obtain ⟨k, hk, rfl⟩ := List.mem_map.mp hs
+  intro xs h
+  change (xs.map (commonFS k C)).sum ≤ commonFS k C C
+  rcases List.mem_cons.mp hk with rfl | hk
+  · apply Nat.le_trans (sum_scaled_le xs _ id 840 ?_)
+    · simpa [commonFS] using Nat.mul_le_mul_left 840 h
+    · intro x _
+      simp [commonFS]
+  · have table : slots.all (fun i => decide (i ≠ 0 ∧ i ∣ 840)) := by decide
+    obtain ⟨hne, hdvd⟩ := of_decide_eq_true (List.all_eq_true.mp table k hk)
+    have row (x : Nat) : commonFS k C x = 840 / k * applyFS k C x := by
+      simp only [commonFS, hne, false_or, applyFS]
+      split
+      · rw [← Nat.mul_assoc, Nat.div_mul_cancel hdvd]
+      · rfl
+    rw [row]
+    exact Nat.le_trans (sum_scaled_le xs _ (applyFS k C) (840 / k) (fun x _ => Nat.le_of_eq (row x)))
+      (Nat.mul_le_mul_left _ (fs_preserves_chain k C xs h))
 
 private def slotScales (capacity slot : Nat) : List AxisScale :=
   let k := capacity / (slot + 1)
@@ -546,20 +630,28 @@ private theorem scaleTriples_chains {xs ys zs : List AxisScale} {capacity : Axes
   obtain ⟨hmy, hmz⟩ := mem_cartesian.mp hmyz
   exact ⟨hx x hmx, hy y hmy, hz z hmz⟩
 
-private def minFittingVolume (capacity : Axes) (scales : ScaleTriple) (d : Demand) : Nat :=
+private def minFittingCharge (capacity : Axes) (charge : Axes → Nat) (d : Demand) : Nat :=
   -- Rust emits a single candidate for a square. A placement may still carry
   -- either permitted rotation label.
   let fitting := (d.orientations.map Prod.snd).eraseDups.filter
     (fun shape => decide (FitsShape capacity shape))
-  ((fitting.map (fun shape => volume (scales.transform capacity shape))).min?).getD 0
+  (fitting.map charge).min?.getD 0
 
-private theorem min_fitting_le (scales : ScaleTriple) {capacity : Axes} {d : Demand}
+private def minFittingVolume (capacity : Axes) (scales : ScaleTriple) (d : Demand) : Nat :=
+  minFittingCharge capacity (fun shape => volume (scales.transform capacity shape)) d
+
+private theorem min_charge_le (charge : Axes → Nat) {capacity : Axes} {d : Demand}
     {o : String × Axes} (ho : o ∈ d.orientations) (hfit : FitsShape capacity o.2) :
-    minFittingVolume capacity scales d ≤ volume (scales.transform capacity o.2) := by
+    minFittingCharge capacity charge d ≤ charge o.2 := by
   apply List.min?_getD_le_of_mem
   have hm : o.2 ∈ (d.orientations.map Prod.snd).eraseDups :=
     List.mem_eraseDups.mpr (List.mem_map.mpr ⟨o, ho, rfl⟩)
   exact List.mem_map.mpr ⟨o.2, List.mem_filter.mpr ⟨hm, decide_eq_true hfit⟩, rfl⟩
+
+private theorem min_fitting_le (scales : ScaleTriple) {capacity : Axes} {d : Demand}
+    {o : String × Axes} (ho : o ∈ d.orientations) (hfit : FitsShape capacity o.2) :
+    minFittingVolume capacity scales d ≤ volume (scales.transform capacity o.2) :=
+  min_charge_le (fun shape => volume (scales.transform capacity shape)) ho hfit
 
 private def geometricBound (capacity : Axes) (demands : List Demand)
     (scales : List ScaleTriple) (weight : ScaleTriple → Demand → Nat) : Nat :=
@@ -664,8 +756,45 @@ private theorem scales3d_preserve_chain {capacity : Nat} {s : AxisScale}
 def volumeBound3D (problem : ThreeDProblem) : Nat :=
   volumeBound (problem.bins.map Bin3D.toStock) (problem.demands.map BoxDemand3D.toDemand)
 
+-- Close the eligible lengths under repeated addition. Seven doubling shifts
+-- per distinct length suffice below 128. The scale checks closure itself,
+-- so neither the choice of generators nor convergence is a proof premise.
+private def axisMask (capacity : Nat) (lengths : List Nat) : Nat :=
+  let sizes := (lengths.map (· / Conditional.unit capacity)).eraseDups
+  sizes.foldl (fun mask a =>
+    (List.range 7).foldl (fun bits k =>
+      let shift := a * 2^k
+      if shift < 128 then (bits ||| (bits <<< shift)) % (2^128) else bits) mask) 1
+
+private def conditionalScales (capacity : Axes) (demands : List Demand) : ScaleTriple :=
+  let fitting := (demands.flatMap (fun d => d.orientations.map Prod.snd)).filter
+    (fun a => decide (FitsShape capacity a))
+  ⟨.conditional (axisMask capacity.x (fitting.map Axes.x)),
+   .conditional (axisMask capacity.y (fitting.map Axes.y)),
+   .conditional (axisMask capacity.z (fitting.map Axes.z))⟩
+
+def conditionalBound3D (bin : Bin3D) (demands : List BoxDemand3D) : Nat :=
+  let ds := demands.map BoxDemand3D.toDemand
+  geometricBound bin.extent ds [conditionalScales bin.extent ds] (minFittingVolume bin.extent)
+
+/-- Each copy may independently choose a fitting rotation. The minimum of the
+transformed volumes over those rotations is safe, including with capped stock. -/
+theorem conditional_bound_3d_sound (problem : ThreeDProblem) (layouts : List Layout)
+    (h : problem.Complete layouts) (bin : Bin3D) (hb : problem.bins = [bin]) :
+    conditionalBound3D bin problem.demands ≤ layouts.length := by
+  have hsingle : CompletePacking [bin.toStock] (problem.demands.map BoxDemand3D.toDemand)
+      layouts := by simpa [ThreeDProblem.Complete, hb] using h
+  apply geometric_bound_sound hsingle rfl
+  · intro s hs
+    rw [List.mem_singleton] at hs
+    subst s
+    exact ⟨Conditional.scale_preserves _ _, Conditional.scale_preserves _ _,
+      Conditional.scale_preserves _ _⟩
+  · exact fun s _ _ _ _ ho hf => min_fitting_le s ho hf
+
 def geometricBound3D (bin : Bin3D) (demands : List BoxDemand3D) : Nat :=
   let capacity := bin.extent
+  max (conditionalBound3D bin demands) <|
   geometricBound capacity (demands.map BoxDemand3D.toDemand)
     (scaleTriples (axisScales3D capacity.x) (axisScales3D capacity.y) (axisScales3D capacity.z))
     (fun scale d => volume (scale.transform capacity d.extent))
@@ -683,6 +812,8 @@ theorem lower_bound_3d_sound (problem : ThreeDProblem) (layouts : List Layout)
     obtain ⟨source, _, rfl⟩ := List.mem_map.mp hd
     exact box_orientation_volume source o ho
   · intro bin hb hxyz
+    apply Nat.max_le.mpr
+    refine ⟨conditional_bound_3d_sound problem layouts h bin hb, ?_⟩
     have hsingle : CompletePacking [bin.toStock] (problem.demands.map BoxDemand3D.toDemand)
         layouts := by simpa [ThreeDProblem.Complete, hb] using h
     apply geometric_bound_sound hsingle rfl
@@ -692,6 +823,152 @@ theorem lower_bound_3d_sound (problem : ThreeDProblem) (layouts : List Layout)
       rw [box_xyz source (hxyz source hsource), List.mem_singleton] at ho
       rw [ho]
       exact Nat.le_refl _
+
+private theorem min_fitting_mono (capacity : Axes) (d : Demand) {f g : Axes → Nat}
+    (h : ∀ a, f a ≤ g a) : minFittingCharge capacity f d ≤ minFittingCharge capacity g d := by
+  dsimp only [minFittingCharge]
+  generalize (d.orientations.map Prod.snd).eraseDups.filter
+    (fun shape => decide (FitsShape capacity shape)) = fitting
+  cases hm : (fitting.map g).min? with
+  | none =>
+    have empty := List.min?_eq_none_iff.mp hm
+    simp at empty
+    simp [empty]
+  | some n =>
+    obtain ⟨a, ha, rfl⟩ := List.mem_map.mp (List.min?_mem hm)
+    exact Nat.le_trans (List.min?_getD_le_of_mem (List.mem_map_of_mem ha)) (h a)
+
+-- Row 9 only bounds the scores of the other rows. It has no chain theorem
+-- and cannot appear in the list of scales used by the certificate.
+private def fsRow (i c x : Nat) : Nat :=
+  if i = 9 then maxLoad ((0 :: slots).map (fun k => commonFS k c x))
+  else commonFS i c x
+
+private theorem envelope_dominates {i : Nat} (hi : i < 9) (c x : Nat) :
+    fsRow i c x ≤ fsRow 9 c x := by
+  simp only [fsRow, Nat.ne_of_lt hi, ite_false, ite_true]
+  apply le_maxLoad
+  apply List.mem_map_of_mem
+  simp [slots]
+  omega
+
+def fsLoad (bin : Bin3D) (ds : List BoxDemand3D) (i j k : Nat) : Nat :=
+  let c := bin.extent
+  weightedLoad (ds.map BoxDemand3D.toDemand) (minFittingCharge c (fun a =>
+    fsRow i c.x a.x * fsRow j c.y a.y * fsRow k c.z a.z))
+
+/-- A single envelope on z, or a pair on y and z, bounds every score that
+Rust skips. The minimum over rotations is taken after multiplying the rows. -/
+theorem fs_prune_sound (bin : Bin3D) (ds : List BoxDemand3D) (i j k y bound : Nat)
+    (hj : j < 9) (hk : k < 9) (hy : y = j ∨ y = 9)
+    (h : fsLoad bin ds i y 9 ≤ volume bin.extent * 840^3 * bound) :
+    ceilDiv (fsLoad bin ds i j k) (volume bin.extent * 840^3) ≤ bound := by
+  apply ceilDiv_le
+  apply Nat.le_trans _ h
+  apply sum_map_le
+  intro d _
+  apply Nat.mul_le_mul_right
+  apply min_fitting_mono
+  intro a
+  apply Nat.mul_le_mul _ (envelope_dominates hk _ _)
+  apply Nat.mul_le_mul_left
+  rcases hy with rfl | rfl
+  · exact Nat.le_refl _
+  · exact envelope_dominates hj _ _
+
+/-- Every triple sees the same oriented box. Repeating a triple gives it
+an integer weight. Row 9 is an envelope and is excluded by the theorem. -/
+def combinedFS (c : Axes) (triples : List (Nat × Nat × Nat)) (size : Axes) : Nat :=
+  (triples.map fun (i, j, k) =>
+    volume (transform (commonFS i c.x) (commonFS j c.y) (commonFS k c.z) size)).sum
+
+def combinedFSLoad (bin : Bin3D) (ds : List BoxDemand3D) (triples : List (Nat × Nat × Nat)) : Nat :=
+  weightedLoad (ds.map BoxDemand3D.toDemand)
+    (minFittingCharge bin.extent (combinedFS bin.extent triples))
+
+def LegalFS (triples : List (Nat × Nat × Nat)) : Prop :=
+  ∀ t ∈ triples, t.1 < 9 ∧ t.2.1 < 9 ∧ t.2.2 < 9
+
+theorem combined_fs_capacity (c : Axes) (triples : List (Nat × Nat × Nat)) :
+    combinedFS c triples c = volume c * 840^3 * triples.length := by
+  induction triples with
+  | nil => simp [combinedFS]
+  | cons t ts ih =>
+    obtain ⟨i, j, k⟩ := t
+    simp only [combinedFS, List.map_cons, List.sum_cons, List.length_cons] at ih ⊢
+    rw [ih, Nat.mul_succ _ ts.length, Nat.add_comm]
+    congr 1
+    simp [commonFS, transform, volume, Nat.pow_succ, Nat.mul_assoc, Nat.mul_left_comm, Nat.mul_comm]
+
+private theorem fs_chain {i : Nat} (hi : i < 9) (c : Nat) :
+    ChainPreserving c (commonFS i c) := by
+  apply common_fs_preserves_chain (s := .feketeSchepers i)
+  apply List.mem_map_of_mem
+  simp [slots]
+  omega
+
+private theorem sum_charges (ps : List Piece) (f g : Piece → Nat) :
+    (ps.map (fun p => f p + g p)).sum = (ps.map f).sum + (ps.map g).sum := by
+  induction ps with
+  | nil => rfl
+  | cons p ps ih => simp [ih, Nat.add_assoc, Nat.add_left_comm]
+
+private theorem combined_layout_fits (bin : Bin3D) (layout : Layout) (hv : layout.Valid bin.toStock)
+    (triples : List (Nat × Nat × Nat)) (legal : LegalFS triples) :
+    (layout.pieces.map (fun p => combinedFS bin.extent triples p.extent)).sum ≤
+      combinedFS bin.extent triples bin.extent := by
+  induction triples with
+  | nil => simp [combinedFS, List.sum_eq_zero_iff_forall_eq_nat]
+  | cons t ts ih =>
+    obtain ⟨i, j, k⟩ := t
+    obtain ⟨hi, hj, hk⟩ := legal (i, j, k) (by simp)
+    simp only [combinedFS, List.map_cons, List.sum_cons]
+    rw [sum_charges]
+    apply Nat.add_le_add _ (ih fun t ht => legal t (by simp [ht]))
+    exact (transformed_layout_fits_3d bin.extent layout.pieces _ _ _
+      (fs_chain hi _) (fs_chain hj _) (fs_chain hk _) (by
+        intro p hp
+        obtain ⟨⟨px, _, bx⟩, ⟨py, _, by'⟩, ⟨pz, _, bz⟩⟩ := hv.2.2.1 p hp
+        exact ⟨⟨px, py, pz⟩, bx, by', bz⟩) hv.2.2.2.1).2.2
+
+/-- Each actual placement witnesses a fitting rotation for the entire sum.
+Taking the minimum only after summing prevents different triples from
+charging the same box in mutually incompatible orientations. -/
+theorem combined_fs_3d_sound (problem : ThreeDProblem) (layouts : List Layout)
+    (h : problem.Complete layouts) (bin : Bin3D) (hb : problem.bins = [bin])
+    (triples : List (Nat × Nat × Nat)) (legal : LegalFS triples) :
+    combinedFSLoad bin problem.demands triples ≤
+      combinedFS bin.extent triples bin.extent * layouts.length := by
+  have hs : CompletePacking [bin.toStock] (problem.demands.map BoxDemand3D.toDemand)
+      layouts := by simpa [ThreeDProblem.Complete, hb] using h
+  have valid (l : Layout) (hl : l ∈ layouts) : l.Valid bin.toStock := by
+    obtain ⟨stock, hm, hv⟩ := hs.validLayout l hl
+    exact List.mem_singleton.mp hm ▸ hv
+  let load := fun p : Piece => combinedFS bin.extent triples p.extent
+  apply Nat.le_trans (placement_load_le hs _ load ?_)
+  · exact total_placement_load_le layouts load _ fun l hl =>
+      combined_layout_fits bin l (valid l hl) triples legal
+  · intro l hl p hp d _ hm
+    obtain ⟨⟨_, ax, _⟩, ⟨_, ay, _⟩, ⟨_, az, _⟩⟩ := (valid l hl).2.2.1 p hp
+    exact min_charge_le _ (o := (p.rotation, p.extent)) hm.2 ⟨ax, ay, az⟩
+
+/-- Recompute all 9³ products independently of the solver's pruning order.
+One triple is shared by the entire demand list. Each copy may rotate. -/
+def hybridBound3D (problem : ThreeDProblem) (bin : Bin3D) : Nat :=
+  max (max (volumeBound3D problem) (conditionalBound3D bin problem.demands)) <|
+  geometricBound bin.extent (problem.demands.map BoxDemand3D.toDemand)
+    (scaleTriples fsScales fsScales fsScales) (minFittingVolume bin.extent)
+
+theorem hybrid_bound_3d_sound (problem : ThreeDProblem) (layouts : List Layout)
+    (h : problem.Complete layouts) (bin : Bin3D) (hb : problem.bins = [bin]) :
+    hybridBound3D problem bin ≤ layouts.length := by
+  refine Nat.max_le.mpr ⟨Nat.max_le.mpr ⟨(lower_bound_3d_sound _ _ h).1,
+    conditional_bound_3d_sound problem layouts h bin hb⟩, ?_⟩
+  have hsingle : CompletePacking [bin.toStock] (problem.demands.map BoxDemand3D.toDemand)
+      layouts := by simpa [ThreeDProblem.Complete, hb] using h
+  apply geometric_bound_sound hsingle rfl
+  · apply scaleTriples_chains <;> exact fun _ hm => common_fs_preserves_chain hm
+  · exact fun s _ _ _ _ ho hf => min_fitting_le s ho hf
 
 private def maxQuantity : Nat := 2^32 - 1
 
@@ -786,7 +1063,7 @@ private def ThreeDProblem.validInput (problem : ThreeDProblem) : Bool :=
   problem.bins.all (fun b => dimensionsValid (2^15) b.extent &&
     b.quantity.all (fun n => 0 < n)) &&
   problem.demands.all (fun d => dimensionsValid (2^15) d.extent &&
-    decide (0 < d.rotationMask ∧ d.rotationMask < 256)) &&
+    decide (0 < d.rotationMask ∧ d.rotationMask < 64)) &&
   totalQuantityValid demands && eachDemandFits stocks demands
 
 private def readReported3D (j : Json) : Except String Nat := do
@@ -810,6 +1087,91 @@ def checkLowerBound3D (problem output : Json) : Except String Bool := do
       decoded.demands.all (fun d => d.rotationMask == 1) &&
       reported == geometricBound3D bin decoded.demands
   | _ => return false
+
+/-- Check the exact maximum of the conditional and raw volume bounds,
+without the XYZ-only restrictions of the branch-and-bound algorithm. -/
+def checkConditional3D (problem output : Json) : Except String Bool := do
+  let decoded ← readLowerBoundProblem3D problem
+  let reported ← readReported3D output
+  match decoded.bins with
+  | [bin] => return decoded.validInput &&
+      reported == max (volumeBound3D decoded) (conditionalBound3D bin decoded.demands)
+  | _ => return false
+
+theorem checkConditional3D_sound {problem output : Json} {decoded : ThreeDProblem} {reported : Nat}
+    (hcheck : checkConditional3D problem output = .ok true)
+    (hproblem : readLowerBoundProblem3D problem = .ok decoded)
+    (houtput : readReported3D output = .ok reported) (layouts : List Layout)
+    (hpacking : decoded.Complete layouts) : reported ≤ layouts.length := by
+  simp only [checkConditional3D, hproblem, houtput, bind, Except.bind, pure, Except.pure] at hcheck
+  split at hcheck
+  · rename_i bin hb
+    simp at hcheck
+    rw [hcheck.2]
+    exact Nat.max_le.mpr ⟨(lower_bound_3d_sound _ _ hpacking).1,
+      conditional_bound_3d_sound decoded layouts hpacking bin hb⟩
+  · simp at hcheck
+
+/-- Certify a positive lower bound from volume, conditional charges or
+individual triples. Joint rotation certificates use checkJoint3D below. -/
+def checkHybrid3D (problem output : Json) : Except String Bool := do
+  let decoded ← readLowerBoundProblem3D problem
+  let reported ← readReported3D output
+  match decoded.bins with
+  | [bin] =>
+    return decoded.validInput && decide (0 < reported) && decide (reported ≤ hybridBound3D decoded bin)
+  | _ => return false
+
+theorem checkHybrid3D_sound {problem output : Json} {decoded : ThreeDProblem} {reported : Nat}
+    (hcheck : checkHybrid3D problem output = .ok true)
+    (hproblem : readLowerBoundProblem3D problem = .ok decoded)
+    (houtput : readReported3D output = .ok reported) (layouts : List Layout)
+    (hpacking : decoded.Complete layouts) : reported ≤ layouts.length := by
+  simp only [checkHybrid3D, hproblem, houtput, bind, Except.bind, pure, Except.pure] at hcheck
+  split at hcheck
+  · rename_i bin hb
+    simp at hcheck
+    exact Nat.le_trans hcheck.2 (hybrid_bound_3d_sound decoded layouts hpacking bin hb)
+  · simp at hcheck
+
+private def readJoint3D (j : Json) : Except String (Nat × List (Nat × Nat × Nat)) := do
+  let reported ← readReported3D (← j.getObjVal? "lower_bound")
+  let rows ← j.getObjValAs? (List (List Nat)) "triples"
+  let triples ← rows.mapM fun row => match row with
+    | [i, j, k] => pure (i, j, k)
+    | _ => throw "expected three scale indices per row"
+  return (reported, triples)
+
+/-- Replay only the proposed scales. Their source and order are irrelevant.
+The checker recomputes the minimum joint charge over all legal fitting rotations. -/
+def checkJoint3D (problem output : Json) : Except String Bool := do
+  let decoded ← readLowerBoundProblem3D problem
+  let (reported, ts) ← readJoint3D output
+  match decoded.bins with
+  | [bin] =>
+    return decoded.validInput && decide (0 < reported) && decide (0 < ts.length) &&
+      decide (ts.length ≤ 16) && ts.all (fun (i, j, k) => decide (i < 9 ∧ j < 9 ∧ k < 9)) &&
+      decide (reported ≤ ceilDiv (combinedFSLoad bin decoded.demands ts)
+        (volume bin.extent * 840^3 * ts.length))
+  | _ => return false
+
+theorem checkJoint3D_sound {problem output : Json} {decoded : ThreeDProblem} {reported : Nat}
+    {ts : List (Nat × Nat × Nat)}
+    (hcheck : checkJoint3D problem output = .ok true)
+    (hproblem : readLowerBoundProblem3D problem = .ok decoded)
+    (houtput : readJoint3D output = .ok (reported, ts)) (layouts : List Layout)
+    (hpacking : decoded.Complete layouts) : reported ≤ layouts.length := by
+  simp only [checkJoint3D, hproblem, houtput, bind, Except.bind, pure, Except.pure] at hcheck
+  split at hcheck
+  · rename_i bin hb
+    simp at hcheck
+    have legal : LegalFS ts := by
+      intro t ht
+      exact hcheck.1.2 t.1 t.2.1 t.2.2 ht
+    have bound := combined_fs_3d_sound decoded layouts hpacking bin hb ts legal
+    rw [combined_fs_capacity] at bound
+    exact Nat.le_trans hcheck.2 (ceilDiv_le bound)
+  · simp at hcheck
 
 end Packing.Bounds
 
