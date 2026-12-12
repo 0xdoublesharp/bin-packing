@@ -5,7 +5,7 @@
 //!
 //! - `one_d::solve_1d` — cutting stock / linear bin packing. Supports first-fit
 //!   decreasing, best-fit decreasing, multistart local search, and an exact
-//!   column-generation backend that reports an LP lower bound.
+//!   column-generation backend that certifies integer lower bounds.
 //! - `two_d::solve_2d` — rectangular sheet packing. Supports the MaxRects family
 //!   (best-area, best-short-side-fit, best-long-side-fit, bottom-left, contact-point),
 //!   the Skyline family (default and minimum-waste), Guillotine beam search with
@@ -132,6 +132,8 @@ pub mod optimization;
 #[cfg(any(feature = "one-d", feature = "two-d", feature = "three-d"))]
 mod parallel;
 #[cfg(feature = "two-d")]
+mod slicing;
+#[cfg(feature = "two-d")]
 pub mod two_d;
 
 #[cfg(feature = "three-d")]
@@ -139,3 +141,17 @@ pub mod three_d;
 
 pub use cut_plan::CutPlanError;
 pub use error::{BinPackingError, Result};
+
+/// Ordinary solvers materialize one item per copy, typically in several
+/// candidate layouts at once. Bound that allocation separately from model
+/// validation so compressed bounds can still handle all u32 quantities.
+#[cfg(any(feature = "one-d", feature = "two-d"))]
+fn check_expansion(count: usize) -> Result<()> {
+    const MAX_COPIES: usize = 1 << 20;
+    if count > MAX_COPIES {
+        return Err(BinPackingError::Unsupported(format!(
+            "packing supports at most {MAX_COPIES} expanded items, received {count}"
+        )));
+    }
+    Ok(())
+}

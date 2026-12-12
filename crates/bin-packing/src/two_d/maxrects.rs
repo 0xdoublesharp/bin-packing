@@ -114,10 +114,23 @@ pub(super) fn solve_multistart(
 
     let mut best =
         pack_with_order(problem, options, &items, "multi_start", 1, MaxRectsStrategy::BestAreaFit)?;
+    // A random key only breaks ties in (area, longest side). For positive
+    // rectangles those two values determine the unordered side pair. If
+    // every tie has the same oriented dimensions and permissions, every
+    // permutation follows exactly the same geometric decisions. The
+    // deterministic first candidate already wins all such ranking ties.
+    if !items.windows(2).any(|pair| {
+        let (a, b) = (&pair[0], &pair[1]);
+        (a.width == b.height && a.height == b.width && a.width != a.height)
+            || (a.width == b.width && a.height == b.height && a.can_rotate != b.can_rotate)
+    }) {
+        best.metrics.notes.push("no geometric ties for multistart to vary".into());
+        return Ok(best);
+    }
     let base_seed = options.seed.unwrap_or(0x4D41_5852_4543_5453);
 
     let runs = options.multistart_runs.max(1);
-    let candidates = crate::parallel::par_map_indexed(runs, |run| {
+    let candidates = crate::parallel::ordered_runs(runs, |run| {
         let mut rng = SmallRng::seed_from_u64(crate::parallel::iteration_seed(base_seed, run));
         let trial_items = multistart_ordered_items(&items, &mut rng);
         pack_with_order(
@@ -130,7 +143,7 @@ pub(super) fn solve_multistart(
         )
     });
 
-    for candidate in candidates.into_iter().flatten() {
+    for candidate in candidates.flatten() {
         if candidate.is_better_than(&best) {
             best = candidate;
         }
@@ -265,7 +278,7 @@ pub(super) fn pack_with_order(
     let layouts =
         sheets.into_iter().map(|sheet| (sheet.stock_index, sheet.placements)).collect::<Vec<_>>();
 
-    Ok(TwoDSolution::from_layouts(
+    TwoDSolution::from_layouts(
         algorithm.to_string(),
         false,
         &problem.sheets,
@@ -277,7 +290,7 @@ pub(super) fn pack_with_order(
             notes: vec![strategy.note().to_string()],
         },
         options.min_usable_side,
-    ))
+    )
 }
 
 fn choose_existing_candidate(
@@ -290,17 +303,18 @@ fn choose_existing_candidate(
 ) -> Option<PlacementCandidate> {
     let candidates = sheets.iter().enumerate().flat_map(|(sheet_index, sheet)| {
         sheet.free_rects.iter().enumerate().flat_map(move |(free_index, free)| {
-            item.orientations().filter(move |(width, height, _)| free.fits(*width, *height)).map(
-                move |(width, height, rotated)| {
+            item.orientations_on(&problem.sheets[sheet.stock_index])
+                .filter(move |(width, height, _)| free.fits(*width, *height))
+                .map(move |(width, height, rotated)| {
                     build_candidate(
+                        strategy,
                         problem,
                         sheet,
                         sheet_index,
                         free_index,
                         Oriented { width, height, rotated },
                     )
-                },
-            )
+                })
         })
     });
     if strategy != MaxRectsStrategy::DemandAware {
@@ -348,28 +362,27 @@ fn choose_new_sheet(
         })
         .flat_map(|(stock_index, sheet)| {
             let (eff_w, eff_h) = crate::two_d::model::effective_bounds(sheet);
-            item.orientations()
-                .filter(move |(width, height, _)| eff_w >= *width && eff_h >= *height)
-                .map(move |(width, height, rotated)| NewSheetCandidate {
-                    stock_index,
+            item.orientations_on(sheet).map(move |(width, height, rotated)| NewSheetCandidate {
+                stock_index,
+                width,
+                height,
+                rotated,
+                projected_fit_count: projected_fresh_sheet_fit_count(
+                    problem,
+                    sheet,
                     width,
                     height,
-                    rotated,
-                    projected_fit_count: projected_fresh_sheet_fit_count(
-                        sheet,
-                        width,
-                        height,
-                        remaining_items,
-                    ),
-                    cost: sheet.cost,
-                    area_waste: u64::from(eff_w) * u64::from(eff_h)
-                        - u64::from(width) * u64::from(height),
-                    short_side_fit: eff_w.saturating_sub(width).min(eff_h.saturating_sub(height)),
-                    long_side_fit: eff_w.saturating_sub(width).max(eff_h.saturating_sub(height)),
-                    bottom: height,
-                    left: 0,
-                    contact_score: width.saturating_add(height),
-                })
+                    remaining_items,
+                ),
+                cost: sheet.cost,
+                area_waste: u64::from(eff_w) * u64::from(eff_h)
+                    - u64::from(width) * u64::from(height),
+                short_side_fit: eff_w.saturating_sub(width).min(eff_h.saturating_sub(height)),
+                long_side_fit: eff_w.saturating_sub(width).max(eff_h.saturating_sub(height)),
+                bottom: height,
+                left: 0,
+                contact_score: width.saturating_add(height),
+            })
         });
     if strategy != MaxRectsStrategy::DemandAware {
         return candidates
@@ -419,15 +432,12 @@ fn cavity_capacity(rects: &[Rect], item: &ItemInstance2D, stock: &Sheet2D) -> u6
     rects
         .iter()
         .flat_map(|r| {
-            item.orientations().filter(|&(w, h, _)| w <= stock.width && h <= stock.height).map(
-                move |(w, h, _)| {
-                    ((u64::from(r.width) + u64::from(kerf)) / (u64::from(w) + u64::from(kerf)))
-                        .saturating_mul(
-                            (u64::from(r.height) + u64::from(kerf))
-                                / (u64::from(h) + u64::from(kerf)),
-                        )
-                },
-            )
+            item.orientations_on(stock).map(move |(w, h, _)| {
+                ((u64::from(r.width) + u64::from(kerf)) / (u64::from(w) + u64::from(kerf)))
+                    .saturating_mul(
+                        (u64::from(r.height) + u64::from(kerf)) / (u64::from(h) + u64::from(kerf)),
+                    )
+            })
         })
         .max()
         .unwrap_or(0)
@@ -464,6 +474,7 @@ struct Oriented {
 }
 
 fn build_candidate(
+    strategy: MaxRectsStrategy,
     problem: &TwoDProblem,
     sheet: &SheetState,
     sheet_index: usize,
@@ -487,7 +498,12 @@ fn build_candidate(
         long_side_fit: free.width.saturating_sub(width).max(free.height.saturating_sub(height)),
         bottom: y.saturating_add(height),
         left: x,
-        contact_score: contact_score(problem, sheet, x, y, width, height),
+        // Only the contact strategy uses this O(placements) scan.
+        contact_score: if strategy == MaxRectsStrategy::ContactPoint {
+            contact_score(problem, sheet, x, y, width, height)
+        } else {
+            0
+        },
     }
 }
 
@@ -760,13 +776,9 @@ fn compare_new_sheet_candidates(
     left: &NewSheetCandidate,
     right: &NewSheetCandidate,
 ) -> Ordering {
-    let stock_projection_ordering = if left.stock_index != right.stock_index {
-        right.projected_fit_count.cmp(&left.projected_fit_count)
-    } else {
-        Ordering::Equal
-    };
-
-    stock_projection_ordering
+    right
+        .projected_fit_count
+        .cmp(&left.projected_fit_count)
         .then_with(|| strategy.compare(left.metrics(), right.metrics()))
         .then_with(|| left.cost.total_cmp(&right.cost))
         .then_with(|| left.stock_index.cmp(&right.stock_index))

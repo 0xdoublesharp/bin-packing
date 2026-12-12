@@ -4,12 +4,11 @@
 //! kerf lines. Algorithms produce placements that satisfy the edge-gap
 //! constraint (placements are separated by at least `kerf` along every
 //! shared edge), so the accounting scans gaps between adjacent placements
-//! and sums `kerf * covered_length` for each distinct kerf band, clipped
-//! to the sheet.
+//! and measures the union of their cut bands on unused sheet material.
 
 use std::collections::BTreeMap;
 
-use super::model::{Placement2D, Sheet2D};
+use super::model::{Placement2D, Rect, Sheet2D, union_area};
 
 /// Total area lost to kerf lines on a single sheet.
 ///
@@ -17,21 +16,18 @@ use super::model::{Placement2D, Sheet2D};
 /// — a strip of width `kerf` between two groups of placements separated
 /// by exactly `kerf` along one axis — the covered length along the
 /// perpendicular axis is the intersection of the convex hulls of the two
-/// groups' perpendicular spans. Summing `kerf * covered_length` across all
-/// bands gives the kerf area. Boundary edges against the sheet itself do
+/// groups' perpendicular spans. Clip bands to the sheet, count crossings
+/// once, and exclude material occupied by parts. Boundary edges do
 /// not consume kerf (the factory edge is not a cut).
 ///
 /// Returns `0` when `sheet.kerf == 0` or when there are fewer than two
-/// placements on the sheet. Complexity: O(n log n) in the placement count:
-/// placements are grouped by matching edge coordinate, then each possible
-/// kerf band is visited once.
+/// placements on the sheet. O(n log n) time and O(n) space to collect
+/// at most 2n cut bands and measure their union with the parts.
 pub(crate) fn kerf_area_for_layout(sheet: &Sheet2D, placements: &[Placement2D]) -> u64 {
     let kerf = sheet.kerf;
     if kerf == 0 || placements.len() < 2 {
         return 0;
     }
-
-    let kerf_u64 = u64::from(kerf);
 
     // For each edge coordinate, track the convex hull of spans on the
     // perpendicular axis. A vertical band at x = gap_start..gap_start+kerf
@@ -44,8 +40,8 @@ pub(crate) fn kerf_area_for_layout(sheet: &Sheet2D, placements: &[Placement2D]) 
     let mut bottom_edges: BTreeMap<u32, SpanHull> = BTreeMap::new();
 
     for placement in placements {
-        let right = placement.x.saturating_add(placement.width);
-        let bottom = placement.y.saturating_add(placement.height);
+        let right = placement.x.saturating_add(placement.width).min(sheet.width);
+        let bottom = placement.y.saturating_add(placement.height).min(sheet.height);
 
         include_span(&mut left_edges, placement.x, placement.y, bottom);
         include_span(&mut right_edges, right, placement.y, bottom);
@@ -53,13 +49,31 @@ pub(crate) fn kerf_area_for_layout(sheet: &Sheet2D, placements: &[Placement2D]) 
         include_span(&mut bottom_edges, bottom, placement.x, right);
     }
 
-    let vertical_total = kerf_band_area(&right_edges, &left_edges, kerf, kerf_u64);
-    let horizontal_total = kerf_band_area(&bottom_edges, &top_edges, kerf, kerf_u64);
-    let total = vertical_total.saturating_add(horizontal_total);
+    let mut regions = Vec::new();
+    for (x, y, height) in bands(&right_edges, &left_edges, kerf) {
+        regions.push(Rect { x, y, width: kerf.min(sheet.width.saturating_sub(x)), height });
+    }
+    for (y, x, width) in bands(&bottom_edges, &top_edges, kerf) {
+        regions.push(Rect { x, y, width, height: kerf.min(sheet.height.saturating_sub(y)) });
+    }
+    if regions.is_empty() {
+        return 0;
+    }
 
-    // Clip to sheet area as a defensive cap.
-    let sheet_area = u64::from(sheet.width).saturating_mul(u64::from(sheet.height));
-    total.min(sheet_area)
+    // A convex hull can bridge a different part. Measuring |cuts ∪ parts|
+    // minus the disjoint parts excludes these bridges as well as crossings.
+    let mut used = 0;
+    for part in placements {
+        let rect = Rect {
+            x: part.x,
+            y: part.y,
+            width: part.width.min(sheet.width.saturating_sub(part.x)),
+            height: part.height.min(sheet.height.saturating_sub(part.y)),
+        };
+        used += rect.area();
+        regions.push(rect);
+    }
+    union_area(&regions).saturating_sub(used)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -76,35 +90,26 @@ impl SpanHull {
 }
 
 fn include_span(edges: &mut BTreeMap<u32, SpanHull>, edge: u32, lo: u32, hi: u32) {
+    // Edge relief can put the entire part past one boundary. Ignore its
+    // empty clipped span on this axis. Its other span can still mark a
+    // cut that starts inside the sheet and runs out through that edge.
+    if lo >= hi {
+        return;
+    }
     edges.entry(edge).and_modify(|span| span.include(lo, hi)).or_insert(SpanHull { lo, hi });
 }
 
-fn kerf_band_area(
-    earlier_edges: &BTreeMap<u32, SpanHull>,
-    later_edges: &BTreeMap<u32, SpanHull>,
+fn bands<'a>(
+    earlier_edges: &'a BTreeMap<u32, SpanHull>,
+    later_edges: &'a BTreeMap<u32, SpanHull>,
     kerf: u32,
-    kerf_u64: u64,
-) -> u64 {
-    let mut total = 0_u64;
-    for (gap_start, earlier) in earlier_edges {
-        let Some(later_edge) = gap_start.checked_add(kerf) else {
-            continue;
-        };
-        let Some(later) = later_edges.get(&later_edge) else {
-            continue;
-        };
-        let covered = hull_intersection(earlier.lo, earlier.hi, later.lo, later.hi);
-        total = total.saturating_add(kerf_u64.saturating_mul(covered));
-    }
-    total
-}
-
-/// Length of the intersection of the convex hulls `[a_lo, a_hi)` and
-/// `[b_lo, b_hi)`. Zero if the hulls do not overlap.
-fn hull_intersection(a_lo: u32, a_hi: u32, b_lo: u32, b_hi: u32) -> u64 {
-    let lo = a_lo.max(b_lo);
-    let hi = a_hi.min(b_hi);
-    if hi > lo { u64::from(hi - lo) } else { 0 }
+) -> impl Iterator<Item = (u32, u32, u32)> + 'a {
+    earlier_edges.iter().filter_map(move |(&start, earlier)| {
+        let later = later_edges.get(&start.checked_add(kerf)?)?;
+        let lo = earlier.lo.max(later.lo);
+        let length = earlier.hi.min(later.hi).saturating_sub(lo);
+        (length > 0).then_some((start, lo, length))
+    })
 }
 
 #[cfg(test)]
@@ -195,6 +200,69 @@ mod tests {
         let s = sheet(10, 10, 2);
         let placements = vec![place(0, 0, 2, 10), place(4, 0, 2, 10), place(8, 0, 2, 10)];
         assert_eq!(kerf_area_for_layout(&s, &placements), 40);
+    }
+
+    #[test]
+    fn crossing_bands_charge_only_physical_waste() {
+        let placements =
+            [place(0, 0, 4, 4), place(6, 0, 4, 4), place(0, 6, 4, 4), place(6, 6, 4, 4)];
+        // Two 2x10 strips intersect in 2x2. An extra empty margin must
+        // not hide double counting by merely clipping to total waste.
+        assert_eq!(kerf_area_for_layout(&sheet(14, 14, 2), &placements), 36);
+        assert_eq!(kerf_area_for_layout(&sheet(10, 10, 2), &placements), 36);
+        let mut relieved = sheet(9, 9, 2);
+        relieved.edge_kerf_relief = true;
+        assert_eq!(kerf_area_for_layout(&relieved, &placements), 32);
+    }
+
+    #[test]
+    fn relief_discards_empty_spans_but_retains_the_cut_to_the_trailing_part() {
+        let mut stock = sheet(10, 10, 2);
+        stock.edge_kerf_relief = true;
+        for (middle_width, trailing_x, expected) in [(3, 11, 30), (2, 10, 32)] {
+            let parts = [
+                place(0, 0, 4, 4),
+                place(6, 0, middle_width, 4),
+                place(trailing_x, 0, 1, 4),
+                place(0, 6, 10, 4),
+            ];
+            // At x=11 the last cut removes only x=9..10. The horizontal
+            // band spans x=0..9, giving 2*4 + 1*4 + 9*2 = 30.
+            assert_eq!(kerf_area_for_layout(&stock, &parts), expected);
+            let transposed = parts.map(|p| place(p.y, p.x, p.height, p.width));
+            assert_eq!(kerf_area_for_layout(&stock, &transposed), expected);
+        }
+    }
+
+    #[test]
+    fn shelf_solver_charges_only_the_on_sheet_portion_of_relief_cuts() {
+        use crate::two_d::{RectDemand2D, TwoDAlgorithm, TwoDOptions, TwoDProblem, solve_2d};
+
+        let mut stock = sheet(10, 10, 2);
+        stock.edge_kerf_relief = true;
+        let demands = [10, 4, 3, 1]
+            .into_iter()
+            .map(|width| RectDemand2D {
+                name: width.to_string(),
+                width,
+                height: 4,
+                quantity: 1,
+                can_rotate: false,
+            })
+            .collect();
+        let result = solve_2d(
+            TwoDProblem { sheets: vec![stock], demands },
+            TwoDOptions {
+                algorithm: TwoDAlgorithm::FirstFitDecreasingHeight,
+                ..Default::default()
+            },
+        )
+        .expect("shelf packing with relief");
+        assert_eq!(result.sheet_count, 1);
+        assert!(result.unplaced.is_empty());
+        assert!(result.layouts[0].placements.iter().any(|p| p.x == 11));
+        assert_eq!(result.layouts[0].kerf_area, 30);
+        assert_eq!(result.total_kerf_area, 30);
     }
 
     #[test]

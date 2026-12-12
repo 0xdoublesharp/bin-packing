@@ -210,7 +210,8 @@ mod tests {
             Vec::new(),
             SolverMetrics2D { iterations: 0, explored_states: 0, notes: Vec::new() },
             0,
-        );
+        )
+        .expect("fixture totals must fit");
         (problem, solution)
     }
 

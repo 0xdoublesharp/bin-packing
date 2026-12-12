@@ -29,54 +29,17 @@ fn simple_problem(algorithm: TwoDAlgorithm, kerf: u32) -> (TwoDProblem, TwoDOpti
 }
 
 fn assert_edge_gap_respected(placements: &[Placement2D], kerf: u32) {
+    // A full gap is required on at least one axis, including diagonal pairs.
+    let end = |start, length| u64::from(start) + u64::from(length) + u64::from(kerf);
     for (i, a) in placements.iter().enumerate() {
-        let a_right = a.x + a.width;
-        let a_bottom = a.y + a.height;
         for b in &placements[i + 1..] {
-            let b_right = b.x + b.width;
-            let b_bottom = b.y + b.height;
-
-            // Along x: if intervals overlap on y, they must not overlap on
-            // x AND must be at least `kerf` apart when not overlapping.
-            let y_overlap = a.y.max(b.y) < a_bottom.min(b_bottom);
-            if y_overlap {
-                let x_overlap = a.x.max(b.x) < a_right.min(b_right);
-                assert!(
-                    !x_overlap,
-                    "placements overlap on x while overlapping on y: {a:?} vs {b:?}"
-                );
-                let gap = if a_right <= b.x {
-                    b.x - a_right
-                } else if b_right <= a.x {
-                    a.x - b_right
-                } else {
-                    unreachable!("already checked non-overlap")
-                };
-                assert!(
-                    gap >= kerf,
-                    "x-adjacent placements must be at least kerf={kerf} apart, got {gap}: {a:?} vs {b:?}"
-                );
-            }
-
-            let x_overlap = a.x.max(b.x) < a_right.min(b_right);
-            if x_overlap {
-                let y_overlap = a.y.max(b.y) < a_bottom.min(b_bottom);
-                assert!(
-                    !y_overlap,
-                    "placements overlap on y while overlapping on x: {a:?} vs {b:?}"
-                );
-                let gap = if a_bottom <= b.y {
-                    b.y - a_bottom
-                } else if b_bottom <= a.y {
-                    a.y - b_bottom
-                } else {
-                    unreachable!("already checked non-overlap")
-                };
-                assert!(
-                    gap >= kerf,
-                    "y-adjacent placements must be at least kerf={kerf} apart, got {gap}: {a:?} vs {b:?}"
-                );
-            }
+            assert!(
+                end(a.x, a.width) <= u64::from(b.x)
+                    || end(b.x, b.width) <= u64::from(a.x)
+                    || end(a.y, a.height) <= u64::from(b.y)
+                    || end(b.y, b.height) <= u64::from(a.y),
+                "placements overlap or lack a gap of {kerf}: {a:?} vs {b:?}"
+            );
         }
     }
 }

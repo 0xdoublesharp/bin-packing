@@ -1,0 +1,825 @@
+//! Pack repeated box types in count space, then reconstruct a slicing layout.
+//! Every count vector has a geometric witness. Deleting leaves realizes any
+//! smaller vector. If the full set of maximal vectors costs too much, keep
+//! one tree per score in each smaller cuboid and mix scores at the final
+//! split. Search for a three-bin to two-bin exchange before placing boxes.
+
+use std::collections::BTreeSet;
+
+/// Legal orientations for a single demand row. R carries the original
+/// rotation tag even if two orientations have the same extents.
+pub(crate) struct Part<R> {
+    pub quantity: usize,
+    pub orientations: Vec<([u32; 3], R)>,
+}
+
+pub(crate) struct Packing<T> {
+    pub layouts: Vec<(usize, Vec<T>)>,
+    pub explored: usize,
+    pub sampled: Option<usize>,
+}
+
+fn volume([x, y, z]: [u32; 3]) -> u64 {
+    u64::from(x).saturating_mul(u64::from(y)).saturating_mul(u64::from(z))
+}
+
+// One byte per type. Volume limits the sum of *all* lanes of any tree to
+// 127, even before deleting surplus leaves. Thus addition has no carries
+// and subtraction with a sentinel in each byte has no borrows.
+const HIGH: u64 = 0x8080_8080_8080_8080;
+pub(crate) const MAX_TYPES: usize = 8;
+const MAX_SIDE_VALUES: usize = 64;
+const MAX_CELLS: usize = 4096;
+const MAX_NODES: usize = 32_768;
+const MAX_WORK: usize = 2_000_000;
+const MAX_PRICED_CELLS: usize = 32_768;
+
+fn covers(a: u64, b: u64) -> bool {
+    ((a | HIGH) - b) & HIGH == HIGH
+}
+
+#[derive(Clone, Copy)]
+enum Witness {
+    Box(usize, usize),
+    Cut { axis: usize, offset: u32, left: usize, right: usize },
+}
+
+#[derive(Clone, Copy)]
+struct Pattern {
+    counts: u64,
+    witness: Witness,
+}
+
+// Reject before mutating. Exhausting this budget drops the full catalogue
+// and lets the caller try the smaller sample.
+fn insert(front: &mut Vec<Pattern>, p: Pattern, budget: &mut usize) -> Option<()> {
+    *budget = budget.checked_sub(1 + front.len())?;
+    if !front.iter().any(|other| covers(other.counts, p.counts)) {
+        front.retain(|other| !covers(p.counts, other.counts));
+        front.push(p);
+    }
+    Some(())
+}
+
+// Only attainable lengths matter for compact slicing trees. The smaller
+// child uses one such length. Round the remainder down to another one.
+// Work and space depend on distinct sums, never the numeric bin dimensions.
+fn lengths(cap: u32, edges: &[[u32; 3]], axis: usize) -> Option<Vec<u32>> {
+    let mut sums = Vec::new();
+    let mut pending = BTreeSet::from([0u32]);
+    while let Some(s) = pending.pop_first() {
+        if s > 0 {
+            sums.push(s);
+        }
+        for size in edges {
+            let next = s.saturating_add(size[axis]);
+            if next <= cap && pending.insert(next) && sums.len() + pending.len() > MAX_SIDE_VALUES {
+                return None;
+            }
+        }
+    }
+    Some(raster(cap, &sums))
+}
+
+// Two attainable widths with the same largest possible complement offer
+// identical cuts to the rest of the tree. Keep only the largest such width.
+// If a parent of width floor_S(cap - u) contains children a,b, grow a to
+// x = floor_S(cap - (u+b)), then b to floor_S(cap - (u+x)). Both complements
+// are attainable sums, and the grown pair still fits the parent. Applying
+// this at each split preserves a witness for every slicing pattern.
+// The two indices move in opposite directions, so this costs O(|S|).
+fn raster(cap: u32, sums: &[u32]) -> Vec<u32> {
+    let mut values = Vec::new();
+    let mut end = sums.len();
+    for outside in std::iter::once(0).chain(sums.iter().copied()) {
+        while end > 0 && sums[end - 1] > cap - outside {
+            end -= 1;
+        }
+        if end == 0 {
+            break;
+        }
+        let width = sums[end - 1];
+        if values.last() != Some(&width) {
+            values.push(width);
+        }
+    }
+    values.reverse();
+    values
+}
+
+// A child never references the same or a later cell. Both the full and
+// the priced catalogue use the same axis grid and legal splits.
+struct Grid {
+    edges: Vec<[u32; 3]>,
+    leaves: Vec<Pattern>,
+    axes: [Vec<u32>; 3],
+    stride: [usize; 3],
+    cells: usize,
+}
+
+impl Grid {
+    fn new<R>(parts: &[Part<R>], size: [u32; 3]) -> Option<Self> {
+        let mut edges = Vec::new();
+        let mut leaves = Vec::new();
+        for (i, d) in parts.iter().enumerate() {
+            let start = edges.len();
+            for (r, &(dims, _)) in d.orientations.iter().enumerate() {
+                if (0..3).all(|a| dims[a] <= size[a]) && !edges[start..].contains(&dims) {
+                    edges.push(dims);
+                    leaves.push(Pattern { counts: 1 << (8 * i), witness: Witness::Box(i, r) });
+                }
+            }
+            if start == edges.len() {
+                return None;
+            }
+        }
+        let axes = [
+            lengths(size[0], &edges, 0)?,
+            lengths(size[1], &edges, 1)?,
+            lengths(size[2], &edges, 2)?,
+        ];
+        let stride = [1, axes[0].len(), axes[0].len() * axes[1].len()];
+        let cells = stride[2] * axes[2].len();
+
+        Some(Self { edges, leaves, axes, stride, cells })
+    }
+
+    fn fitting(&self, cell: usize) -> impl Iterator<Item = Pattern> + '_ {
+        let dims: [u32; 3] =
+            std::array::from_fn(|a| self.axes[a][cell / self.stride[a] % self.axes[a].len()]);
+        self.edges
+            .iter()
+            .zip(&self.leaves)
+            .filter_map(move |(edge, leaf)| (0..3).all(|a| edge[a] <= dims[a]).then_some(*leaf))
+    }
+
+    fn splits(&self, cell: usize) -> impl Iterator<Item = (usize, u32, usize, usize)> + '_ {
+        self.axes.iter().enumerate().flat_map(move |(axis, values)| {
+            let step = self.stride[axis];
+            let pos = cell / step % values.len();
+            let len = values[pos];
+            let base = cell - pos * step;
+            values.iter().enumerate().take_while(move |&(_, x)| *x <= len / 2).map(
+                move |(l, &offset)| {
+                    let r = values.partition_point(|&x| x <= len - offset) - 1;
+                    (axis, offset, base + l * step, base + r * step)
+                },
+            )
+        })
+    }
+}
+
+// Cartesian product of axis lengths, shortest first on each axis.
+// The flat arena stores child witnesses once, even when reused by many
+// parents. With F patterns per cell and S lengths per axis, constructing
+// a cell costs O(S F³) worst case. MAX_WORK limits the total scan work.
+fn catalogue(grid: &Grid) -> Option<(Vec<Pattern>, usize)> {
+    let cells = grid.cells;
+    if cells > MAX_CELLS {
+        return None;
+    }
+    let mut budget = MAX_WORK;
+    let mut arena: Vec<Pattern> = Vec::new();
+    let mut starts = vec![0];
+    let mut front = Vec::new();
+    for cell in 0..cells {
+        for leaf in grid.fitting(cell) {
+            insert(&mut front, leaf, &mut budget)?;
+        }
+        for (axis, offset, a, b) in grid.splits(cell) {
+            if starts[b] == starts[b + 1] {
+                continue;
+            }
+            for left in starts[a]..starts[a + 1] {
+                // Swapping equal children leaves the same count vector.
+                let first = if a == b { left } else { starts[b] };
+                for right in first..starts[b + 1] {
+                    let counts = arena[left].counts + arena[right].counts;
+                    let witness = Witness::Cut { axis, offset, left, right };
+                    insert(&mut front, Pattern { counts, witness }, &mut budget)?;
+                }
+            }
+        }
+        if arena.len() + front.len() > MAX_NODES {
+            return None;
+        }
+        arena.append(&mut front);
+        starts.push(arena.len());
+    }
+    Some((arena, starts[cells - 1]))
+}
+
+// When a full frontier is too costly, keep one winning tree per direction.
+// Direction zero maximizes volume. Each other direction first maximizes
+// copies of one type, breaking ties by volume. All scores are additive:
+// one extra copy outweighs an entire bin. At most 127 bonuses plus one
+// bin's volume (<= 2^45) fit comfortably in u64.
+#[derive(Clone, Copy, Default)]
+struct Winner {
+    score: u64,
+    id: usize,
+}
+
+// O(D * (E + S) * C) time, O(D * C) storage for D directions,
+// E orientations, S distinct sums per axis and C cuboids. No search
+// failure or score from this approximation is used as a lower bound.
+fn priced<R>(
+    grid: &Grid,
+    parts: &[Part<R>],
+    capacity: u64,
+) -> Option<(Vec<Pattern>, usize, usize)> {
+    let directions = parts.len() + 1;
+    if grid.cells > MAX_PRICED_CELLS {
+        return None;
+    }
+    let mut arena: Vec<Pattern> = Vec::new();
+    let mut states = Vec::<Winner>::with_capacity(grid.cells * directions);
+    let mut roots = vec![Vec::new(); directions];
+    // Charge nonempty split scores. Leaf proposals have a separate bound
+    // of 48 orientations times 9 directions per cell.
+    let mut work = MAX_WORK;
+    for cell in 0..grid.cells {
+        let last = cell + 1 == grid.cells;
+        let mut winners = [None; MAX_TYPES + 1];
+        let mut propose = |j: usize, score: u64, p: Pattern| {
+            if last {
+                roots[j].push(p);
+            } else if winners[j].is_none_or(|(s, _)| s < score) {
+                winners[j] = Some((score, p));
+            }
+        };
+        for leaf in grid.fitting(cell) {
+            let i = leaf.counts.trailing_zeros() as usize / 8;
+            let v = volume(parts[i].orientations[0].0);
+            for j in 0..directions {
+                propose(j, if j == i + 1 { v + capacity + 1 } else { v }, leaf);
+            }
+        }
+        for (axis, offset, a, b) in grid.splits(cell) {
+            if states[a * directions].score == 0 || states[b * directions].score == 0 {
+                continue;
+            }
+            work = work.checked_sub(directions)?;
+            for j in 0..directions {
+                let x = states[a * directions + j];
+                let y = states[b * directions + j];
+                let counts = arena[x.id].counts + arena[y.id].counts;
+                let witness = Witness::Cut { axis, offset, left: x.id, right: y.id };
+                propose(j, x.score + y.score, Pattern { counts, witness });
+            }
+        }
+        if last {
+            break;
+        }
+        let start = arena.len();
+        for winner in &winners[..directions] {
+            if let Some((score, p)) = *winner {
+                // Equal counts in this cuboid have the same price in every
+                // direction. Share one witness even if the cuts differ.
+                let id = match arena[start..].iter().position(|s| s.counts == p.counts) {
+                    Some(i) => start + i,
+                    None => {
+                        arena.push(p);
+                        arena.len() - 1
+                    }
+                };
+                states.push(Winner { score, id });
+            } else {
+                states.push(Winner::default());
+            }
+        }
+    }
+    // A suboptimal last cut may supply a much better mix for the other
+    // bins. Keep all distinct count vectors, with one concrete witness.
+    let start = arena.len();
+    let mut seen = BTreeSet::new();
+    for p in roots.into_iter().flatten() {
+        if seen.insert(p.counts) {
+            arena.push(p);
+        }
+    }
+    // A cut separates its children physically. They can optimize different
+    // scores, too. Only do this at the root (at most 3 * 32 * 9² pairs).
+    // If m positive sums fit in half a side, adding the largest of
+    // these to each gives m more distinct attainable sums above it.
+    // The 64-sum cap applies before raster reduction, so m <= 32.
+    // Preserve the original prefix so the greedy mix can never get worse.
+    let original = arena.len() - start;
+    for (axis, offset, a, b) in grid.splits(grid.cells - 1) {
+        let children = |cell: usize| &states[cell * directions..(cell + 1) * directions];
+        for x in children(a) {
+            for y in children(b) {
+                if x.score == 0 || y.score == 0 {
+                    continue;
+                }
+                let counts = arena[x.id].counts + arena[y.id].counts;
+                if seen.insert(counts) {
+                    let witness = Witness::Cut { axis, offset, left: x.id, right: y.id };
+                    arena.push(Pattern { counts, witness });
+                }
+            }
+        }
+    }
+    Some((arena, start, original))
+}
+
+fn emit<R: Copy, T>(
+    tree: &[Pattern],
+    id: usize,
+    parts: &[Part<R>],
+    mut at: [u32; 3],
+    left: &mut [usize],
+    out: &mut Vec<T>,
+    place: &impl Fn(usize, [u32; 3], R) -> T,
+) {
+    match tree[id].witness {
+        Witness::Box(i, rotation) if left[i] > 0 => {
+            out.push(place(i, at, parts[i].orientations[rotation].1));
+            left[i] -= 1;
+        }
+        Witness::Box(..) => {}
+        Witness::Cut { axis, offset, left: a, right: b } => {
+            emit(tree, a, parts, at, left, out, place);
+            at[axis] += offset;
+            emit(tree, b, parts, at, left, out, place);
+        }
+    }
+}
+
+fn lane(counts: u64, i: usize) -> usize {
+    ((counts >> (8 * i)) & 127) as usize
+}
+
+// Eight 16-bit lanes. The high bit in each is reserved for comparisons.
+// Three bins need at most 381 in a lane, even with a single repeated type.
+const GUARDS: u128 = 0x8000_8000_8000_8000_8000_8000_8000_8000;
+
+struct Choice {
+    plan: usize,
+    // Counts actually assigned, which can be smaller than the pattern.
+    taken: u128,
+}
+
+// Greedily reduce a weighted sum of squares of outstanding quantities.
+// Stop a challenger as soon as it cannot tie the incumbent.
+fn choose(plans: &[Pattern], demand: &[usize], limit: usize) -> Option<Vec<Choice>> {
+    let mut left = demand.to_vec();
+    let mut weights = Vec::with_capacity(left.len());
+    for (i, &q) in left.iter().enumerate() {
+        let cap = plans.iter().map(|p| lane(p.counts, i)).max()?;
+        if cap == 0 {
+            return None;
+        }
+        weights.push((1u64 << 32) / (cap * q) as u64);
+    }
+    let mut choices = Vec::new();
+    while left.iter().any(|&q| q != 0) {
+        if choices.len() == limit {
+            return None;
+        }
+        let (plan, p) = plans.iter().enumerate().max_by_key(|(_, p)| {
+            left.iter()
+                .enumerate()
+                .map(|(i, &q)| {
+                    let take = q.min(lane(p.counts, i));
+                    weights[i] * (take * (2 * q - take)) as u64
+                })
+                .sum::<u64>()
+        })?;
+        let mut taken = 0;
+        for (i, q) in left.iter_mut().enumerate() {
+            let take = (*q).min(lane(p.counts, i));
+            taken |= (take as u128) << (16 * i);
+            *q -= take;
+        }
+        choices.push(Choice { plan, taken });
+    }
+    Some(choices)
+}
+
+// Can two real patterns cover the last bin plus two earlier loads? A
+// guard in every lane prevents borrowing between types. Search the tail
+// first and cap comparisons independently of the number of bins.
+fn exchange(
+    choices: &[Choice],
+    supply: &[u128],
+    budget: &mut usize,
+) -> Option<[(usize, usize); 2]> {
+    let (tail, prior) = choices.split_last()?;
+    for (i, a) in prior.iter().enumerate().rev() {
+        for (j, b) in prior[..i].iter().enumerate().rev() {
+            let need = tail.taken + a.taken + b.taken;
+            for (x, &s) in supply.iter().enumerate() {
+                for (y, &t) in supply[..=x].iter().enumerate() {
+                    *budget = budget.checked_sub(1)?;
+                    if (((s + t) | GUARDS) - need) & GUARDS == GUARDS {
+                        return Some([(i, x), (j, y)]);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn select(plans: &[Pattern], original: usize, demand: &[usize], lower: u64) -> Option<Vec<usize>> {
+    let first = choose(&plans[..original], demand, usize::MAX)?;
+    let mut best: Vec<_> = first.iter().map(|c| c.plan).collect();
+    if best.len() as u64 <= lower {
+        return Some(best);
+    }
+    // The larger catalogue only needs to compete on short orders. Bound
+    // its extra greedy scoring even when a bin can hold only one item.
+    let mixed = if original < plans.len() && plans.len() * best.len() <= 131_072 {
+        choose(plans, demand, best.len())
+    } else {
+        None
+    };
+    let supply: Vec<u128> = plans
+        .iter()
+        .map(|p| (0..demand.len()).map(|i| (lane(p.counts, i) as u128) << (16 * i)).sum())
+        .collect();
+    let mut budget = MAX_WORK;
+    // On a tie, give the original selection a short pass on its
+    // smaller catalogue before mixed pairs can consume the budget.
+    // For each candidate load triple this costs P(P+1)/2 comparisons
+    // for P original patterns. Return any unspent work to the pool.
+    if mixed.as_ref().is_some_and(|m| m.len() == first.len()) {
+        let allowance = MAX_WORK / 8;
+        let mut left = allowance;
+        if let Some([(i, x), (j, y)]) = exchange(&first, &supply[..original], &mut left) {
+            best.truncate(first.len() - 1);
+            best[i] = x;
+            best[j] = y;
+            return Some(best);
+        }
+        budget -= allowance - left;
+    }
+    for choices in mixed.iter().chain(std::iter::once(&first)) {
+        if choices.len() < best.len() {
+            best = choices.iter().map(|c| c.plan).collect();
+        }
+        if best.len() as u64 <= lower || best.len() < choices.len() {
+            break;
+        }
+        if let Some([(i, x), (j, y)]) = exchange(choices, &supply, &mut budget) {
+            best = choices[..choices.len() - 1].iter().map(|c| c.plan).collect();
+            best[i] = x;
+            best[j] = y;
+            break;
+        }
+    }
+    Some(best)
+}
+
+/// Choose patterns and replay only the selected slicing trees. A sheet
+/// uses the same catalogue as a box with one fixed unit-depth layer.
+pub(crate) fn pack<R: Copy, T>(
+    parts: &[Part<R>],
+    size: [u32; 3],
+    lower: u64,
+    limit: usize,
+    place: impl Fn(usize, [u32; 3], R) -> T,
+) -> Option<Packing<T>> {
+    let vol = volume(size);
+    if !(2..=MAX_TYPES).contains(&parts.len()) || vol > (1 << 45) {
+        return None;
+    }
+    let n = parts.iter().map(|d| d.quantity).sum::<usize>();
+    if !(16..=4096).contains(&n) {
+        return None;
+    }
+    // Limit every rotation, including when the consumer uses padded sizes.
+    for part in parts {
+        if part.quantity == 0 {
+            return None;
+        }
+        for &(dims, _) in &part.orientations {
+            if vol.checked_div(volume(dims))? > 127 {
+                return None;
+            }
+        }
+    }
+    let grid = Grid::new(parts, size)?;
+    let full = catalogue(&grid);
+    let reduced = full.is_none();
+    let (arena, start, original) = match full {
+        Some((arena, start)) => {
+            let count = arena.len() - start;
+            (arena, start, count)
+        }
+        None => priced(&grid, parts, vol)?,
+    };
+    let plans = &arena[start..];
+    let mut left: Vec<_> = parts.iter().map(|d| d.quantity).collect();
+    let selected = select(plans, original, &left, lower)?;
+    let mut layouts = Vec::with_capacity(selected.len());
+    for j in selected {
+        let mut placements = Vec::new();
+        emit(&arena, start + j, parts, [0; 3], &mut left, &mut placements, &place);
+        if placements.is_empty() {
+            continue;
+        }
+        if layouts.len() >= limit {
+            return None;
+        }
+        layouts.push((0, placements));
+    }
+    if left.iter().any(|&q| q != 0) {
+        return None;
+    }
+    Some(Packing { layouts, explored: arena.len(), sampled: reduced.then_some(plans.len()) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raster_keeps_a_dominating_split_for_every_attainable_pair() {
+        for cap in 1..=18 {
+            for a in 1..=cap {
+                for b in a..=cap {
+                    let mut sums = vec![0];
+                    for s in 1..=cap {
+                        if [a, b].into_iter().any(|x| x <= s && sums.contains(&(s - x))) {
+                            sums.push(s);
+                        }
+                    }
+                    let grid = raster(cap, &sums[1..]);
+                    assert_eq!(grid.last(), sums.last());
+                    for &parent in &grid {
+                        for &left in &sums[1..] {
+                            let Some(right) = sums.iter().rev().find(|&&r| r + left <= parent)
+                            else {
+                                continue;
+                            };
+                            if *right != 0 {
+                                let grow =
+                                    |x| grid.iter().copied().find(|&t| t >= x).expect("width");
+                                assert!(grow(left) + grow(*right) <= parent);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exchange_compares_all_lanes_without_carry_and_respects_budget() {
+        for i in 0..MAX_TYPES {
+            let unit = 1u128 << (16 * i);
+            let adjacent = 1u128 << (16 * ((i + 1) % MAX_TYPES));
+            let mut loads = [127, 127, 127].map(|n| Choice { plan: 0, taken: n * unit });
+            let supply = [127 * unit, 126 * unit + adjacent];
+            // Surplus of a different type cannot cover a missing slot.
+            let mut budget = 3;
+            assert!(exchange(&loads, &supply, &mut budget).is_none());
+            assert_eq!(budget, 0);
+            loads[1].taken = 126 * unit;
+            loads[2].taken = unit;
+            assert!(exchange(&loads, &supply, &mut budget).is_none());
+            budget = 1;
+            assert!(exchange(&loads, &supply, &mut budget).is_some());
+            loads[2].taken = 2 * unit;
+            budget = 3;
+            assert!(exchange(&loads, &supply, &mut budget).is_none());
+        }
+    }
+
+    #[test]
+    fn each_byte_including_the_highest_can_reject_dominance() {
+        for i in 0..8 {
+            let one = 1u64 << (8 * i);
+            assert!(covers(127 * one, one));
+            assert!(!covers(one, 127 * one));
+            assert!(!covers(!HIGH ^ (127 * one), one));
+        }
+    }
+}
+
+#[cfg(all(test, feature = "three-d"))]
+mod box_tests {
+    use super::*;
+    use crate::three_d::{
+        ThreeDProblem,
+        patterns::{candidate, parts},
+    };
+
+    fn box_volume(w: u32, h: u32, d: u32) -> u64 {
+        volume([w, h, d])
+    }
+
+    // THPACK9 orders 21 and 22 have the same demand but different bins.
+    fn mixed_order([width, height, depth]: [u32; 3], limit: usize) -> ThreeDProblem {
+        use crate::three_d::{Bin3D, BoxDemand3D, RotationMask3D};
+        ThreeDProblem {
+            bins: vec![Bin3D {
+                name: "stock".into(),
+                width,
+                height,
+                depth,
+                quantity: Some(limit),
+                cost: 1.0,
+            }],
+            demands: [
+                (6, 8, 11, 20),
+                (5, 15, 9, 17),
+                (4, 13, 7, 13),
+                (12, 13, 8, 24),
+                (10, 14, 11, 21),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (width, height, depth, quantity))| BoxDemand3D {
+                name: i.to_string(),
+                width,
+                height,
+                depth,
+                quantity,
+                allowed_rotations: RotationMask3D::ALL,
+            })
+            .collect(),
+        }
+    }
+
+    #[test]
+    fn compression_fits_a_mixed_catalogue_within_the_scan_budget() {
+        let problem = mixed_order([17, 16, 20], 20);
+        let solution = candidate(&problem, 0).expect("THPACK9 order 21");
+        assert!(solution.unplaced.is_empty());
+        assert!(solution.bin_count <= 20);
+        assert_eq!(solution.layouts.iter().map(|b| b.placements.len()).sum::<usize>(), 95);
+    }
+
+    #[test]
+    fn priced_patterns_preserve_inventory_and_stock_limits_beyond_the_full_grid() {
+        let size = [23, 18, 30];
+        let mut problem = mixed_order(size, 9);
+        let grid = Grid::new(&parts(&problem), size).expect("order 22");
+        assert_eq!(grid.cells, 4896);
+        assert!(catalogue(&grid).is_none());
+        let solution = candidate(&problem, 0).expect("nine containers");
+        assert!(solution.guillotine && !solution.exact);
+        assert!(solution.unplaced.is_empty());
+        assert_eq!(solution.bin_count, 9);
+        assert!(solution.metrics.notes[0].contains("Counterpoint Ensemble"));
+        let mut left: Vec<_> = problem.demands.iter().map(|d| d.quantity).collect();
+        for layout in &solution.layouts {
+            for (i, p) in layout.placements.iter().enumerate() {
+                let source = p.name.parse::<usize>().expect("row index");
+                let d = &problem.demands[source];
+                left[source] -= 1;
+                assert!(d.allowed_rotations.contains(p.rotation));
+                assert_eq!(
+                    p.rotation.apply(d.width, d.height, d.depth),
+                    (p.width, p.height, p.depth)
+                );
+                assert!(
+                    p.x + p.width <= size[0]
+                        && p.y + p.height <= size[1]
+                        && p.z + p.depth <= size[2]
+                );
+                assert!(!layout.placements[..i].iter().any(|q| p.x < q.x + q.width
+                    && q.x < p.x + p.width
+                    && p.y < q.y + q.height
+                    && q.y < p.y + p.height
+                    && p.z < q.z + q.depth
+                    && q.z < p.z + p.depth));
+            }
+        }
+        assert!(left.iter().all(|&n| n == 0));
+        problem.bins[0].quantity = Some(8);
+        assert!(candidate(&problem, 0).is_none());
+    }
+
+    #[test]
+    fn full_catalogue_exhaustion_keeps_the_small_sample_available() {
+        let size = [4; 3];
+        let mut problem = mixed_order(size, MAX_TYPES);
+        let mut d = problem.demands[0].clone();
+        (d.width, d.height, d.depth, d.quantity) = (1, 1, 1, 64);
+        problem.demands = vec![d; MAX_TYPES];
+        let grid = Grid::new(&parts(&problem), size).expect("unit grid");
+        assert_eq!(grid.cells, 64);
+        assert!(catalogue(&grid).is_none());
+        let solution = candidate(&problem, 0).expect("one bin per type");
+        assert_eq!(solution.bin_count, MAX_TYPES);
+        assert!(solution.metrics.notes[0].contains("Counterpoint Ensemble"));
+    }
+
+    #[test]
+    fn priced_rejects_excess_split_work_and_oversized_grids() {
+        for side in [32, 33] {
+            let size = [side; 3];
+            let mut problem = mixed_order(size, 20);
+            let mut d = problem.demands[0].clone();
+            (d.width, d.height, d.depth) = (6, 7, 7);
+            problem.demands = vec![d; MAX_TYPES];
+            // The unit edge makes every axis length attainable. At 32
+            // the grid fits exactly but the nonempty cuts cost too much.
+            let thin = &mut problem.demands[0];
+            (thin.width, thin.height, thin.depth) = (1, 17, 17);
+            let grid = Grid::new(&parts(&problem), size).expect("dense raster");
+            assert_eq!(grid.cells, (side as usize).pow(3));
+            assert_eq!(grid.cells > MAX_PRICED_CELLS, side == 33);
+            assert!(priced(&grid, &parts(&problem), box_volume(side, side, side)).is_none());
+        }
+    }
+
+    #[test]
+    fn mixed_root_recovers_a_pattern_that_neither_score_selects() {
+        let size = [4, 1, 1];
+        let mut problem = mixed_order(size, 9);
+        problem.demands.truncate(2);
+        for d in &mut problem.demands {
+            (d.width, d.height, d.depth, d.quantity) = (2, 1, 1, 9);
+        }
+        let grid = Grid::new(&parts(&problem), size).expect("two slots");
+        let (arena, start, original) = priced(&grid, &parts(&problem), 4).expect("root");
+        let plans = &arena[start..];
+        assert!(plans[..original].iter().all(|p| p.counts != 0x0101));
+        assert!(plans[original..].iter().any(|p| p.counts == 0x0101));
+        assert_eq!(choose(&plans[..original], &[9, 9], 10).expect("uniform").len(), 10);
+        assert_eq!(select(plans, original, &[9, 9], 9).expect("mixed").len(), 9);
+    }
+
+    #[test]
+    fn mixed_tie_cannot_starve_a_quick_original_exchange() {
+        use crate::three_d::{BoxDemand3D, RotationMask3D};
+        let size = [23, 22, 18];
+        let mut problem = mixed_order(size, 25);
+        problem.demands = [
+            (5, 6, 14, 59),
+            (14, 13, 10, 54),
+            (14, 11, 8, 38),
+            (4, 10, 4, 28),
+            (4, 9, 7, 31),
+            (6, 7, 6, 15),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (width, height, depth, quantity))| BoxDemand3D {
+            name: i.to_string(),
+            width,
+            height,
+            depth,
+            quantity,
+            allowed_rotations: RotationMask3D::ALL,
+        })
+        .collect();
+        let grid = Grid::new(&parts(&problem), size).expect("grid");
+        let (arena, start, original) =
+            priced(&grid, &parts(&problem), box_volume(23, 22, 18)).expect("sample");
+        let plans = &arena[start..];
+        let demand: Vec<_> = problem.demands.iter().map(|d| d.quantity).collect();
+        for set in [&plans[..original], plans] {
+            assert_eq!(choose(set, &demand, 26).expect("greedy").len(), 26);
+        }
+        let solution = candidate(&problem, 0).expect("exchange at stock limit");
+        assert_eq!(solution.bin_count, 25);
+        assert!(solution.unplaced.is_empty());
+    }
+
+    #[test]
+    fn projected_scores_match_full_frontiers_with_fixed_and_rotated_boxes() {
+        use crate::three_d::RotationMask3D;
+
+        for width in 4..=9 {
+            for height in 4..=8 {
+                let size = [width, height, 5];
+                let mut problem = mixed_order(size, 20);
+                problem.demands.truncate(3);
+                for (d, (w, h, z)) in
+                    problem.demands.iter_mut().zip([(3, 2, 2), (2, 4, 3), (2, 2, 5)])
+                {
+                    (d.width, d.height, d.depth) = (w, h, z);
+                }
+                problem.demands[1].allowed_rotations = RotationMask3D::XYZ;
+                let grid = Grid::new(&parts(&problem), size).expect("small grid");
+                let volume = box_volume(width, height, 5);
+                let (full, f) = catalogue(&grid).expect("full");
+                let (sample, s, _) = priced(&grid, &parts(&problem), volume).expect("priced");
+                for j in 0..=problem.demands.len() {
+                    let score = |p: &Pattern| {
+                        let used = problem
+                            .demands
+                            .iter()
+                            .enumerate()
+                            .map(|(i, d)| {
+                                lane(p.counts, i) as u64 * box_volume(d.width, d.height, d.depth)
+                            })
+                            .sum::<u64>();
+                        let copies = j.checked_sub(1).map_or(0, |i| lane(p.counts, i));
+                        (copies, used)
+                    };
+                    assert_eq!(
+                        sample[s..].iter().map(score).max(),
+                        full[f..].iter().map(score).max()
+                    );
+                }
+            }
+        }
+    }
+}

@@ -13,7 +13,7 @@ use crate::{BinPackingError, Result};
 pub const MAX_DIMENSION_3D: u32 = 1 << 15;
 
 /// Maximum number of bins a 3D solution may consume. Solvers that would
-/// produce more bins than this should abort with `InvalidInput`.
+/// produce more bins than this return `Unsupported`.
 pub const MAX_BIN_COUNT_3D: usize = 1 << 15;
 
 /// Maximum allowed per-demand quantity and total expanded item count. Keeps the
@@ -345,19 +345,16 @@ pub struct ThreeDSolution {
     /// (e.g. `"extreme_points_residual_space"`), never the literal string
     /// `"auto"`. Mirrors the 1D / 2D convention.
     pub algorithm: String,
-    /// Whether the bin count is proven optimal. Set to `true` only by
-    /// `branch_and_bound` when a feasible incumbent matches its valid lower
-    /// bound before the node budget is exhausted. Completing the restricted
-    /// placement search alone does not prove optimality. Other algorithms
-    /// leave this as `false`.
+    /// Whether a complete packing reaches a proven minimum bin count.
+    /// Auto on single stock and the restricted branch-and-bound solver
+    /// can certify this by matching a lower bound.
     pub exact: bool,
     /// Optional lower bound on the optimal objective (number of bins).
-    /// Populated only by `branch_and_bound` from its integer conservative-scale
-    /// bounds; `None` for every other algorithm in v1.
+    /// Comes from a single-stock capacity proof or the conservative
+    /// scales in `branch_and_bound`.
     pub lower_bound: Option<f64>,
-    /// Whether the layouts are guillotine-compatible. Set to `true` by
-    /// `guillotine_3d*` and by `layer_building_guillotine`; `false` by
-    /// every other algorithm.
+    /// Whether the layouts are guillotine-compatible. Set by `regular_grid`, `mixed_slabs`,
+    /// `guillotine_3d*`, and `layer_building_guillotine`.
     pub guillotine: bool,
     /// Number of bins consumed.
     pub bin_count: usize,
@@ -405,16 +402,16 @@ pub struct ThreeDOptions {
     /// Beam width for the guillotine beam search backend.
     #[serde(default = "default_beam_width")]
     pub beam_width: usize,
-    /// Maximum number of demand types for the Auto mode to attempt the exact backend.
+    /// Reserved for compatibility. Select `BranchAndBound` explicitly for 3D exact search.
     #[serde(default = "default_auto_exact_max_types")]
     pub auto_exact_max_types: usize,
-    /// Maximum total quantity for the Auto mode to attempt the exact backend.
+    /// Reserved for compatibility. Auto skips the 3D exact backend.
     #[serde(default = "default_auto_exact_max_quantity")]
     pub auto_exact_max_quantity: usize,
     /// Maximum number of branch-and-bound nodes the exact backend may expand.
     #[serde(default = "default_branch_and_bound_node_limit")]
     pub branch_and_bound_node_limit: usize,
-    /// Whether layouts must be guillotine-compatible.
+    /// Restrict Auto to guillotine-compatible layouts and disable joint repair.
     #[serde(default)]
     pub guillotine_required: bool,
     /// Optional seed for reproducible randomized algorithms.
@@ -509,13 +506,15 @@ impl ItemInstance3D {
     /// allowed by `allowed_rotations`, deduplicating rotations that produce
     /// identical extents (e.g. a cube collapses all six rotations into one).
     pub(crate) fn orientations(&self) -> impl Iterator<Item = (Rotation3D, u32, u32, u32)> + '_ {
-        let mut seen: Vec<(u32, u32, u32)> = Vec::with_capacity(6);
+        let mut seen = [(0, 0, 0); 6];
+        let mut count = 0;
         self.allowed_rotations.iter().filter_map(move |rotation| {
             let extents = rotation.apply(self.width, self.height, self.depth);
-            if seen.contains(&extents) {
+            if seen[..count].contains(&extents) {
                 None
             } else {
-                seen.push(extents);
+                seen[count] = extents;
+                count += 1;
                 Some((rotation, extents.0, extents.1, extents.2))
             }
         })
@@ -602,6 +601,12 @@ impl ThreeDProblem {
                 return Err(BinPackingError::InvalidInput(format!(
                     "demand `{}` quantity {} exceeds the supported maximum of {MAX_QUANTITY}",
                     demand.name, demand.quantity
+                )));
+            }
+            if demand.allowed_rotations.0 & !RotationMask3D::ALL.0 != 0 {
+                return Err(BinPackingError::InvalidInput(format!(
+                    "demand `{}` has unknown rotation bits",
+                    demand.name
                 )));
             }
             if demand.allowed_rotations.is_empty() {
@@ -860,6 +865,17 @@ mod tests {
         let problem =
             ThreeDProblem { bins: vec![sample_bin("b", 10, 10, 10)], demands: vec![demand] };
         assert!(matches!(problem.validate(), Err(crate::BinPackingError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn validate_rejects_unknown_rotation_bits_even_with_a_valid_rotation() {
+        for bits in [64, 65, 128, 255] {
+            let mut demand = sample_demand("a", 1, 1, 1, 1);
+            demand.allowed_rotations = serde_json::from_value(json!(bits)).expect("wire mask");
+            let problem =
+                ThreeDProblem { bins: vec![sample_bin("b", 10, 10, 10)], demands: vec![demand] };
+            assert!(matches!(problem.validate(), Err(crate::BinPackingError::InvalidInput(_))));
+        }
     }
 
     #[test]

@@ -48,6 +48,19 @@ where
     (0..count).map(f).collect()
 }
 
+/// Yield runs in seed order while retaining at most one batch of layouts.
+/// Keeps auxiliary storage independent of the user-supplied restart count.
+pub(crate) fn ordered_runs<T, F>(count: usize, f: F) -> impl Iterator<Item = T>
+where
+    T: Send,
+    F: Fn(usize) -> T + Send + Sync,
+{
+    const BATCH: usize = 32;
+    (0..count).step_by(BATCH).flat_map(move |start| {
+        par_map_indexed((count - start).min(BATCH), |offset| f(start + offset))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -56,6 +69,12 @@ mod tests {
     #[test]
     fn use_parallel_returns_consistent_value() {
         assert_eq!(use_parallel(), core_count() > 1);
+    }
+
+    #[test]
+    fn ordered_runs_preserve_indices_across_batches_without_preallocating_all_runs() {
+        assert_eq!(ordered_runs(67, |i| i).collect::<Vec<_>>(), (0..67).collect::<Vec<_>>());
+        assert_eq!(ordered_runs(usize::MAX, |i| i).next(), Some(0));
     }
 
     #[test]

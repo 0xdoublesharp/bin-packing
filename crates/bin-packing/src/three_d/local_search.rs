@@ -1,32 +1,11 @@
-//! Standalone local-search meta-strategy for 3D bin packing.
+//! First-improving local search for 3D bin packing.
 //!
-//! Seeds from the FFD volume heuristic and explores a
-//! move/rotate/swap neighbourhood with bin-elimination repair after
-//! each pass. Runs `options.multistart_runs` outer restarts, each
-//! calling [`improve`] for `options.improvement_rounds` inner passes.
-//!
-//! The [`improve`] helper is kept with a stable signature so Task 14
-//! (GRASP) can reuse it as its improvement phase.
-//!
-//! Neighbourhood moves considered per pass:
-//!
-//! - **Move**: for each placed item, try every `(extreme-point,
-//!   rotation)` in every *other* currently open bin. A candidate is
-//!   feasible iff it fits inside the destination bin and does not
-//!   overlap any remaining placement in that bin.
-//! - **Rotate**: for each placed item, try every other allowed
-//!   rotation in its *current* bin.
-//! - **Swap**: for each pair of placed items in *different* bins,
-//!   swap their positions. Both destinations must remain overlap-free.
-//!
-//! Acceptance is **first improving**: any move that strictly beats the
-//! current best under [`ThreeDSolution::is_better_than`] is taken and
-//! the pass restarts. If no improving move is found, bin-elimination
-//! repair runs: the bin with the smallest `used_volume` is targeted;
-//! if every one of its items can be relocated into other bins, the
-//! bin is dropped and the pass repeats.
+//! Starting from FFD or a GRASP construction, try to relocate singleton
+//! bins, then empty the least-used bin as a unit. A move may rotate a box.
+//! With mixed prices, also test other moves and swaps when sorting the
+//! layouts can change the floating-point cost sum.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use rand::{SeedableRng, rngs::SmallRng, seq::SliceRandom};
 
@@ -42,17 +21,8 @@ use crate::Result;
 /// Default PRNG seed when `options.seed` is `None`.
 const DEFAULT_SEED: u64 = 0;
 
-/// Solve a 3D packing problem with the standalone local-search
-/// meta-strategy.
-///
-/// Seeds an initial solution via the FFD heuristic, then runs
-/// `options.multistart_runs` outer restarts, each calling [`improve`]
-/// for `options.improvement_rounds` inner passes. Returns the best
-/// solution seen across restarts under
-/// [`ThreeDSolution::is_better_than`].
-///
-/// The returned solution's `algorithm` field is overwritten to
-/// `"local_search"` regardless of what the FFD seed reported.
+/// Improve the FFD seed, restarting from the sorted layouts after each
+/// successful run. Without a change the next run would replay the same moves.
 ///
 /// # Errors
 ///
@@ -61,23 +31,15 @@ pub(super) fn solve_local_search(
     problem: &ThreeDProblem,
     options: &ThreeDOptions,
 ) -> Result<ThreeDSolution> {
-    let seed_solution = solve_first_fit_decreasing_volume(problem, options)?;
-    let mut rng = SmallRng::seed_from_u64(options.seed.unwrap_or(DEFAULT_SEED));
-    let restarts = options.multistart_runs.max(1);
-
-    let mut best = seed_solution.clone();
-    best.algorithm = "local_search".to_string();
-
-    // Restarts are sequential: each builds on the current best, so later
-    // restarts benefit from earlier improvements. This is inherently
-    // iterative and not suitable for parallelisation.
-    let mut total_passes: usize = 0;
-    for _ in 0..restarts {
-        let candidate = improve(best.clone(), problem, options, &mut rng);
-        total_passes = total_passes.saturating_add(options.improvement_rounds);
-        if candidate.is_better_than(&best) {
-            best = candidate;
-        }
+    let mut best = solve_first_fit_decreasing_volume(problem, options)?;
+    let mut restarts = 0;
+    let mut total_passes = 0usize;
+    for _ in 0..options.multistart_runs.max(1) {
+        let (candidate, passes) = improve_passes(&best, problem, options.improvement_rounds);
+        restarts += usize::from(passes != 0);
+        total_passes = total_passes.saturating_add(passes);
+        let Some(candidate) = candidate else { break };
+        best = candidate;
     }
 
     best.algorithm = "local_search".to_string();
@@ -88,56 +50,58 @@ pub(super) fn solve_local_search(
     Ok(best)
 }
 
-/// Apply the local-search improvement phase to `initial`.
-///
-/// Runs up to `options.improvement_rounds` passes over the
-/// move/rotate/swap neighbourhood with bin-elimination repair after
-/// each pass. Returns the best solution found (no worse than
-/// `initial` under [`ThreeDSolution::is_better_than`]).
-///
-/// This helper is exposed so Task 14 (GRASP) can consume it as its
-/// improvement phase; its signature must remain stable.
+/// Apply one run of deterministic local search to a GRASP construction.
 pub(super) fn improve(
     initial: ThreeDSolution,
     problem: &ThreeDProblem,
     options: &ThreeDOptions,
     _rng: &mut SmallRng,
 ) -> ThreeDSolution {
-    // Decompose the incoming solution into a mutable working
-    // representation. If decomposition fails (e.g. a placement name
-    // cannot be matched to a demand), return the initial solution
-    // untouched — local search never regresses.
-    let Some(mut working) = WorkingState::from_solution(&initial, problem) else {
-        return initial;
-    };
-
-    let mut best = initial;
-    let rounds = options.improvement_rounds;
-    for _ in 0..rounds {
-        // Each `try_*_once` call commits the first strictly improving
-        // move it finds into `working` and returns the snapshot of
-        // the new solution. If none of the move/rotate/swap
-        // neighbourhoods produce an improvement, fall back to
-        // bin-elimination repair. When every neighbourhood reports
-        // `None`, the current configuration is a local optimum and
-        // the loop terminates early.
-        let improved_snapshot = try_move_once(&mut working, problem, &best)
-            .or_else(|| try_rotate_once(&mut working, problem, &best))
-            .or_else(|| try_swap_once(&mut working, problem, &best))
-            .or_else(|| try_bin_elimination(&mut working, problem, &best));
-        match improved_snapshot {
-            Some(snapshot) => best = snapshot,
-            None => break,
-        }
-    }
-
-    // If the best snapshot doesn't match the working state (e.g. the
-    // last tentative move didn't strictly improve), we already
-    // retained `best` via the `is_better_than` gate above, so just
-    // return it. Preserve the algorithm field as `local_search`.
-    let mut out = best;
+    let (candidate, _) = improve_passes(&initial, problem, options.improvement_rounds);
+    let mut out = candidate.unwrap_or(initial);
     out.algorithm = "local_search".to_string();
     out
+}
+
+/// Return only strict improvements and count actual passes. Rotating in
+/// place preserves every ranking key, including layout order. Other moves
+/// that leave all bins open preserve unplaced demand, bin count, and waste.
+/// Equal prices also preserve the exact sequence of cost summands. Mixed
+/// prices can round differently after sorting by used volume.
+fn improve_passes(
+    initial: &ThreeDSolution,
+    problem: &ThreeDProblem,
+    rounds: usize,
+) -> (Option<ThreeDSolution>, usize) {
+    if rounds == 0 || initial.bin_count < 2 {
+        return (None, 0);
+    }
+    let equal_prices = initial.layouts.windows(2).all(|pair| pair[0].cost == pair[1].cost);
+    // Closing a bin needs at least its entire volume in aggregate free space.
+    if equal_prices
+        && initial.layouts.iter().all(|layout| {
+            volume_u64(layout.width, layout.height, layout.depth) > initial.total_waste_volume
+        })
+    {
+        return (None, 0);
+    }
+    let Some(mut working) = WorkingState::from_solution(initial, problem) else {
+        return (None, 0);
+    };
+    let mut best = None;
+    let mut passes = 0;
+    while passes < rounds && working.bins.len() >= 2 {
+        passes += 1;
+        let current = best.as_ref().unwrap_or(initial);
+        let next = try_move_once(&mut working, problem, current, equal_prices)
+            .or_else(|| {
+                if equal_prices { None } else { try_swap_once(&mut working, problem, current) }
+            })
+            .or_else(|| try_bin_elimination(&mut working, problem, current));
+        let Some(snapshot) = next else { break };
+        best = Some(snapshot);
+    }
+    (best, passes)
 }
 
 /// Seeded bounded destroy-and-repair. `exploratory` can retain neutral
@@ -156,7 +120,7 @@ pub(super) fn repair_target_bins(
     if options.guillotine_required || initial.bin_count < 2 || options.improvement_rounds == 0 {
         return initial;
     }
-    let Some(mut exploratory) = WorkingState::for_repair(&initial, problem) else {
+    let Some(mut exploratory) = WorkingState::from_solution(&initial, problem) else {
         return initial;
     };
     let mut metrics = initial.metrics.clone();
@@ -418,27 +382,36 @@ struct WorkingState {
 }
 
 impl WorkingState {
-    /// Decompose a [`ThreeDSolution`] into a [`WorkingState`]. Returns
-    /// `None` if any layout bin-name or placement name cannot be
-    /// resolved against `problem`.
-    fn from_solution(solution: &ThreeDSolution, problem: &ThreeDProblem) -> Option<Self> {
-        let remaining = problem.demands.iter().map(|demand| demand.quantity).collect();
-        Self::from_remaining(solution, problem, remaining)
-    }
-
     /// Reserve exact unplaced demand records before matching ambiguous names.
-    /// Failure leaves the incumbent untouched; no identity is guessed.
-    fn for_repair(solution: &ThreeDSolution, problem: &ThreeDProblem) -> Option<Self> {
+    /// Failure leaves the incumbent untouched.
+    fn from_solution(solution: &ThreeDSolution, problem: &ThreeDProblem) -> Option<Self> {
         let mut remaining: Vec<_> = problem.demands.iter().map(|demand| demand.quantity).collect();
-        for unplaced in &solution.unplaced {
-            let index = problem.demands.iter().enumerate().position(|(i, demand)| {
-                remaining[i] >= unplaced.quantity
-                    && demand.name == unplaced.name
-                    && (demand.width, demand.height, demand.depth)
-                        == (unplaced.width, unplaced.height, unplaced.depth)
-                    && demand.allowed_rotations == unplaced.allowed_rotations
-            })?;
-            remaining[index] -= unplaced.quantity;
+        if !solution.unplaced.is_empty() {
+            // Count shortages once, then reserve matching rows in input
+            // order. A scan per unplaced copy is quadratic on capped stock.
+            fn key(d: &BoxDemand3D) -> (&str, u32, u32, u32, RotationMask3D) {
+                (&d.name, d.width, d.height, d.depth, d.allowed_rotations)
+            }
+            let mut missing = HashMap::new();
+            for d in &solution.unplaced {
+                // build_solution emits one record per unplaced copy and
+                // solution_from_bins consumes the same representation.
+                if d.quantity != 1 {
+                    return None;
+                }
+                let n = missing.entry(key(d)).or_insert(0usize);
+                *n = n.checked_add(1)?;
+            }
+            for (d, count) in problem.demands.iter().zip(&mut remaining) {
+                if let Some(needed) = missing.get_mut(&key(d)) {
+                    let reserved = (*count).min(*needed);
+                    *count -= reserved;
+                    *needed -= reserved;
+                }
+            }
+            if missing.values().any(|&n| n != 0) {
+                return None;
+            }
         }
         Self::from_remaining(solution, problem, remaining)
     }
@@ -446,20 +419,19 @@ impl WorkingState {
     fn from_remaining(
         solution: &ThreeDSolution,
         problem: &ThreeDProblem,
-        mut remaining_by_demand: Vec<usize>,
+        mut remaining: Vec<usize>,
     ) -> Option<Self> {
+        let mut assigned = Vec::new();
+        for p in solution.layouts.iter().flat_map(|layout| &layout.placements) {
+            let row = assign_source(p, &problem.demands, &mut remaining, &mut assigned, &mut 0)?;
+            assigned.push((row, p));
+        }
+        let mut sources = assigned.into_iter();
         let mut bins: Vec<WorkingBin> = Vec::with_capacity(solution.layouts.len());
         for layout in &solution.layouts {
             let bin_index = problem.bins.iter().position(|bin| bin.name == layout.bin_name)?;
             let mut items: Vec<WorkingItem> = Vec::with_capacity(layout.placements.len());
-            for placement in &layout.placements {
-                let demand_index =
-                    problem.demands.iter().enumerate().position(|(index, demand)| {
-                        remaining_by_demand[index] > 0
-                            && placement_matches_demand(placement, demand)
-                    })?;
-                remaining_by_demand[demand_index] =
-                    remaining_by_demand[demand_index].saturating_sub(1);
+            for (demand_index, placement) in sources.by_ref().take(layout.placements.len()) {
                 let demand = &problem.demands[demand_index];
                 items.push(WorkingItem {
                     demand_index,
@@ -517,6 +489,42 @@ impl WorkingState {
     }
 }
 
+// Duplicate rows can have different allowed orientations. If a flexible
+// row is taken, follow an alternating path to reassign its earlier copy.
+// The source name and unrotated dimensions are invariant along this path.
+// Hence a rotation identifies a whole class of interchangeable placements.
+// Only a conflict scans previous copies, at most once per rotation.
+fn assign_source(
+    p: &Placement3D,
+    rows: &[BoxDemand3D],
+    remaining: &mut [usize],
+    assigned: &mut [(usize, &Placement3D)],
+    seen: &mut u8,
+) -> Option<usize> {
+    let bit = 1 << p.rotation.bit();
+    if *seen & bit != 0 {
+        return None;
+    }
+    *seen |= bit;
+    if let Some(i) = rows
+        .iter()
+        .enumerate()
+        .position(|(i, d)| remaining[i] > 0 && placement_matches_demand(p, d))
+    {
+        remaining[i] -= 1;
+        return Some(i);
+    }
+    while let Some((slot, &(i, other))) = assigned.iter().enumerate().find(|(_, (i, other))| {
+        *seen & (1 << other.rotation.bit()) == 0 && placement_matches_demand(p, &rows[*i])
+    }) {
+        if let Some(replacement) = assign_source(other, rows, remaining, assigned, seen) {
+            assigned[slot].0 = replacement;
+            return Some(i);
+        }
+    }
+    None
+}
+
 fn placement_matches_demand(placement: &Placement3D, demand: &BoxDemand3D) -> bool {
     if placement.name != demand.name || !demand.allowed_rotations.contains(placement.rotation) {
         return false;
@@ -570,22 +578,31 @@ fn candidate_extreme_points(placements: &[Placement3D], bin: &Bin3D) -> Vec<(u32
     eps.into_iter().collect()
 }
 
-/// Attempt a single improving *move* across all placed items. Returns
-/// `true` if a move was committed.
-///
-/// Iterates items in each bin and, for every other open bin, tries
-/// every `(extreme-point, rotation)` feasible placement. Accepts the
-/// first move that strictly improves the current best.
+/// When a move must empty its source, only singletons small enough
+/// for at least one destination can improve the solution.
 fn try_move_once(
     working: &mut WorkingState,
     problem: &ThreeDProblem,
     current_best: &ThreeDSolution,
+    must_empty: bool,
 ) -> Option<ThreeDSolution> {
+    let max_free = current_best.layouts.iter().map(|l| l.waste_volume).max()?;
     let bin_count = working.bins.len();
     for src_bin in 0..bin_count {
         let item_count = working.bins[src_bin].items.len();
+        if must_empty && item_count != 1 {
+            continue;
+        }
         for src_item in 0..item_count {
-            let item_snapshot = working.bins[src_bin].items[src_item].clone();
+            let item_snapshot = &working.bins[src_bin].items[src_item];
+            if volume_u64(
+                item_snapshot.original_w,
+                item_snapshot.original_h,
+                item_snapshot.original_d,
+            ) > max_free
+            {
+                continue;
+            }
             for dst_bin in 0..bin_count {
                 if dst_bin == src_bin {
                     continue;
@@ -635,65 +652,6 @@ fn try_move_once(
                             return Some(snapshot);
                         }
                     }
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Attempt a single improving *rotate* across all placed items.
-fn try_rotate_once(
-    working: &mut WorkingState,
-    problem: &ThreeDProblem,
-    current_best: &ThreeDSolution,
-) -> Option<ThreeDSolution> {
-    let bin_count = working.bins.len();
-    for bin_idx in 0..bin_count {
-        let item_count = working.bins[bin_idx].items.len();
-        for item_idx in 0..item_count {
-            let item_snapshot = working.bins[bin_idx].items[item_idx].clone();
-            let others: Vec<Placement3D> = working.placements_in_bin_excluding(bin_idx, item_idx);
-            let bin_type = &problem.bins[working.bins[bin_idx].bin_index];
-            let current_rotation = item_snapshot.placement.rotation;
-            for (rotation, w, h, d) in item_snapshot.orientations() {
-                if rotation == current_rotation {
-                    continue;
-                }
-                let anchor_x = item_snapshot.placement.x;
-                let anchor_y = item_snapshot.placement.y;
-                let anchor_z = item_snapshot.placement.z;
-                if !placement_feasible(
-                    anchor_x,
-                    anchor_y,
-                    anchor_z,
-                    w,
-                    h,
-                    d,
-                    bin_type.width,
-                    bin_type.height,
-                    bin_type.depth,
-                    &others,
-                ) {
-                    continue;
-                }
-                let mut trial = working.clone();
-                let new_placement = Placement3D {
-                    name: item_snapshot.name.clone(),
-                    x: anchor_x,
-                    y: anchor_y,
-                    z: anchor_z,
-                    width: w,
-                    height: h,
-                    depth: d,
-                    rotation,
-                };
-                trial.bins[bin_idx].items[item_idx].placement = new_placement;
-                if let Some(snapshot) = trial.to_solution(problem)
-                    && snapshot.is_better_than(current_best)
-                {
-                    *working = trial;
-                    return Some(snapshot);
                 }
             }
         }
@@ -868,6 +826,10 @@ fn try_bin_elimination(
         })
         .map(|(idx, _)| idx);
     let target_bin = target?;
+    // The move pass already tried every destination for each singleton.
+    if working.bins[target_bin].items.len() == 1 {
+        return None;
+    }
 
     // Tentatively work on a clone: if all items from the target bin
     // can be relocated elsewhere, commit the clone.
@@ -1279,7 +1241,7 @@ mod tests {
             false,
         )
         .expect("fixture");
-        let working = WorkingState::for_repair(&initial, &problem).expect("decompose");
+        let working = WorkingState::from_solution(&initial, &problem).expect("decompose");
         assert!(
             working.bins.iter().flat_map(|bin| &bin.items).all(|item| item.demand_index == 1),
             "the sole strict demand is already represented by unplaced"
@@ -1397,6 +1359,195 @@ mod tests {
         let solution = solve_local_search(&problem, &options).expect("solve");
         assert!(solution.unplaced.is_empty());
         assert_eq!(solution.bin_count, 3);
+        assert_eq!(solution.metrics.iterations, 0, "no free volume");
+    }
+
+    #[test]
+    fn local_search_stops_after_a_deterministic_stall() {
+        let mut problem = multi_bin_problem();
+        problem.bins[0].width = 9;
+        let mut options = options_with_seed(7);
+        options.multistart_runs = 100;
+        let result = solve_local_search(&problem, &options).expect("solve");
+        assert_eq!(result.bin_count, 3);
+        assert_eq!(result.metrics.iterations, 1);
+        options.improvement_rounds = 0;
+        let disabled = solve_local_search(&problem, &options).expect("disabled");
+        assert_eq!(disabled.metrics.iterations, 0);
+        assert_eq!(disabled.layouts, result.layouts);
+    }
+
+    fn strip_placement(name: &str, x: u32, width: u32) -> Placement3D {
+        Placement3D {
+            name: name.into(),
+            x,
+            y: 0,
+            z: 0,
+            width,
+            height: 1,
+            depth: 1,
+            rotation: Rotation3D::Xyz,
+        }
+    }
+
+    #[test]
+    fn local_search_moves_a_whole_bin_at_the_volume_limit() {
+        let mut problem = joint_repair_problem();
+        problem.demands.retain(|d| d.width == 6 || d.width == 2);
+        problem.demands[1].quantity = 2;
+        let seed = build_solution(
+            "fixture",
+            &problem.bins,
+            vec![
+                (0, vec![strip_placement("same", 0, 6)]),
+                (0, vec![strip_placement("same", 0, 2), strip_placement("same", 3, 2)]),
+            ],
+            vec![],
+            SolverMetrics3D::default(),
+            false,
+        )
+        .expect("seed");
+        // Leave neither a 6-wide gap for the singleton nor enough space for
+        // an alternate first move. Both smaller items must move together.
+        let (candidate, passes) = improve_passes(&seed, &problem, 4);
+        let solution = candidate.expect("evacuate second bin");
+        assert_eq!((passes, solution.bin_count), (1, 1));
+        assert_eq!(solution.layouts[0].placements[0].width, 6);
+        assert_joint_geometry(&problem, &solution);
+    }
+
+    #[test]
+    fn shortage_reservations_span_duplicate_rows_in_input_order() {
+        let mut p = multi_bin_problem();
+        p.bins[0].quantity = Some(2);
+        let cube = BoxDemand3D { quantity: 1, ..p.demands[0].clone() };
+        p.demands = vec![cube; 1024];
+        let mut seed = solve_first_fit_decreasing_volume(&p, &options_with_seed(0)).expect("seed");
+        assert_eq!(seed.unplaced.len(), 1022);
+        let state = WorkingState::from_solution(&seed, &p).expect("reserve duplicates");
+        assert_eq!(state.bins[0].items[0].demand_index, 1022);
+        assert_eq!(state.bins[1].items[0].demand_index, 1023);
+        seed.unplaced[0].quantity = 2;
+        assert!(WorkingState::from_solution(&seed, &p).is_none());
+        seed.unplaced[0].quantity = 1;
+        seed.unplaced[0].name = "unknown".into();
+        assert!(WorkingState::from_solution(&seed, &p).is_none());
+    }
+
+    #[test]
+    fn reassigns_a_flexible_row_when_only_it_allows_a_later_rotation() {
+        let mut p = trivial_problem();
+        let flexible = &mut p.demands[0];
+        (flexible.width, flexible.height, flexible.depth) = (1, 2, 3);
+        flexible.allowed_rotations = RotationMask3D::ALL;
+        let strict = BoxDemand3D { allowed_rotations: RotationMask3D::XYZ, ..flexible.clone() };
+        p.demands.push(strict);
+        let a = Placement3D {
+            name: p.demands[0].name.clone(),
+            x: 0,
+            y: 0,
+            z: 0,
+            width: 1,
+            height: 2,
+            depth: 3,
+            rotation: Rotation3D::Xyz,
+        };
+        let b = Placement3D { x: 1, width: 3, depth: 1, rotation: Rotation3D::Zyx, ..a.clone() };
+        let seed = build_solution(
+            "fixture",
+            &p.bins,
+            vec![(0, vec![a, b])],
+            vec![],
+            SolverMetrics3D::default(),
+            false,
+        )
+        .expect("seed");
+        let state = WorkingState::from_solution(&seed, &p).expect("augment matching");
+        assert_eq!(state.bins[0].items[0].demand_index, 1);
+        assert_eq!(state.bins[0].items[1].demand_index, 0);
+    }
+
+    #[test]
+    fn local_search_respects_unplaced_rotation_masks_when_moving_singletons() {
+        let mut problem = trivial_problem();
+        let bin = &mut problem.bins[0];
+        (bin.width, bin.height, bin.depth) = (3, 2, 1);
+        let item = &mut problem.demands[0];
+        (item.width, item.height, item.depth) = (1, 2, 1);
+        let mut strict = item.clone();
+        strict.allowed_rotations = RotationMask3D::XYZ;
+        problem.demands.push(strict);
+        problem.demands.push(BoxDemand3D {
+            name: "blocker".into(),
+            width: 3,
+            height: 1,
+            depth: 1,
+            quantity: 1,
+            allowed_rotations: RotationMask3D::XYZ,
+        });
+        // Only the 2×1 rotation fits above the blocker. The first demand
+        // permits that rotation but may already be accounted for as unplaced.
+        for unplaced in [0, 1] {
+            let seed = build_solution(
+                "fixture",
+                &problem.bins,
+                vec![
+                    (0, vec![strip_placement("blocker", 0, 3)]),
+                    (0, vec![Placement3D { height: 2, ..strip_placement("a", 0, 1) }]),
+                ],
+                vec![box_demand_to_instance(&problem.demands[unplaced])],
+                SolverMetrics3D::default(),
+                false,
+            )
+            .expect("seed");
+            let (candidate, _) = improve_passes(&seed, &problem, 1);
+            if unplaced == 0 {
+                assert!(candidate.is_none(), "the placed copy cannot rotate");
+            } else {
+                let moved = candidate.expect("rotate the flexible singleton");
+                assert_eq!(moved.bin_count, 1);
+                assert_eq!(moved.unplaced, seed.unplaced);
+                assert_eq!(moved.layouts[0].placements[1].width, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn local_search_preserves_mixed_price_rounding_order() {
+        let mut problem = joint_repair_problem();
+        let expensive = (1u64 << 53) as f64;
+        problem.bins[0].width = 8;
+        problem.bins.push(Bin3D {
+            name: "expensive".into(),
+            width: 10,
+            cost: expensive,
+            ..problem.bins[0].clone()
+        });
+        for (demand, width) in problem.demands.iter_mut().zip([4, 4, 7, 6]) {
+            demand.width = width;
+            demand.quantity = 1;
+        }
+        let seed = build_solution(
+            "fixture",
+            &problem.bins,
+            vec![
+                (0, vec![strip_placement("same", 0, 4), strip_placement("same", 4, 4)]),
+                (0, vec![strip_placement("same", 0, 7)]),
+                (1, vec![strip_placement("same", 0, 6)]),
+            ],
+            vec![],
+            SolverMetrics3D::default(),
+            false,
+        )
+        .expect("seed");
+        // Sorting by used volume changes (1 + 1) + 2^53 to (2^53 + 1) + 1.
+        let (candidate, _) = improve_passes(&seed, &problem, 1);
+        let moved = candidate.expect("cost improved by reordering");
+        assert_eq!(moved.bin_count, seed.bin_count);
+        assert_eq!(moved.total_waste_volume, seed.total_waste_volume);
+        assert_eq!(seed.total_cost, expensive + 2.0);
+        assert_eq!(moved.total_cost, expensive);
+        assert_joint_geometry(&problem, &moved);
     }
 
     #[test]

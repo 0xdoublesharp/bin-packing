@@ -12,8 +12,8 @@
 //!    [`solve_with_scoring_on_items`].
 //!
 //! 2. **Improvement** — the constructed solution is handed to
-//!    [`super::local_search::improve`], which explores move/rotate/swap
-//!    neighbourhoods until a local optimum is reached.
+//!    [`super::local_search::improve`], which tries to empty bins until
+//!    no move improves the score or the pass budget is exhausted.
 //!
 //! [`ThreeDOptions::multistart_runs`] controls how many GRASP iterations are
 //! executed (minimum 1). The best solution across all iterations under
@@ -103,7 +103,7 @@ pub(super) fn solve_grasp(
     let base_seed = options.seed.unwrap_or(DEFAULT_SEED);
     let runs = options.multistart_runs.max(1);
 
-    let iteration_results = crate::parallel::par_map_indexed(runs, |run| {
+    let iteration_results = crate::parallel::ordered_runs(runs, |run| {
         let mut rng = SmallRng::seed_from_u64(crate::parallel::iteration_seed(base_seed, run));
         // Phase 1: greedy randomized construction via RCL ordering.
         let ordered_items = rcl_order(base_items.clone(), &mut rng);

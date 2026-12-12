@@ -28,8 +28,8 @@ use super::model::{
     Bin3D, ItemInstance3D, Placement3D, Rotation3D, SolverMetrics3D, ThreeDOptions, ThreeDProblem,
     ThreeDSolution,
 };
-use crate::Result;
 use crate::two_d::{ItemInstance2D, Placement2D, TwoDAlgorithm, TwoDOptions, place_into_sheet};
+use crate::{BinPackingError, Result};
 
 /// Solve with layer-building and the `auto` 2D inner backend.
 ///
@@ -168,13 +168,15 @@ fn solve_with_inner(
 
     let two_d_options = TwoDOptions::default();
 
-    while let Some(next) = pending.first() {
+    while !pending.is_empty() {
         // Pick the smallest bin type (by volume) that can fit the first
         // pending item in its chosen orientation. Tiebreak on `Bin3D`
         // declaration order. Honour `Bin3D.quantity` caps.
-        let Some(bin_index) = select_bin_for_item(problem, next, &bin_quantity_used) else {
-            // No feasible bin: this item and all remaining items become
-            // unplaced.
+        let Some(bin_index) =
+            pending.iter().find_map(|item| select_bin_for_item(problem, item, &bin_quantity_used))
+        else {
+            // An exhausted stock type need not block items fitting other types.
+            // Only stop when no remaining item has a compatible bin.
             for item in pending.drain(..) {
                 unplaced.push(item.item);
             }
@@ -192,57 +194,24 @@ fn solve_with_inner(
         // Keep stuffing layers into this bin until something forces us to
         // open a new bin.
         loop {
-            // Drop any item that cannot fit this bin in its flat
-            // orientation — push it onto the unplaced list. This can
-            // happen when `select_bin_for_item` chose a bin large enough
-            // for the *first* item but later items are larger along some
-            // axis.
-            pending.retain(|oi| {
-                if oi.x_extent <= bin.width && oi.y_extent <= bin.height && oi.z_extent <= bin.depth
-                {
-                    true
-                } else {
-                    unplaced.push(oi.item.clone());
-                    false
-                }
-            });
-
-            let Some(first) = pending.first() else {
+            // Keep incompatible items pending for other bin types. The first
+            // eligible item is tallest because pending retains its sort order.
+            let remaining_height = bin.height.saturating_sub(layer_y_offset);
+            let mut eligible = pending
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| {
+                    item.y_extent <= remaining_height && bin_contains_item(bin, item)
+                })
+                .peekable();
+            let Some((_, first)) = eligible.peek() else {
                 break;
             };
-
             let layer_height = first.y_extent;
-            if layer_y_offset.saturating_add(layer_height) > bin.height {
-                // No room for even the first pending item as a fresh
-                // layer in this bin. Close the bin and open another.
-                break;
-            }
-
-            // Collect every pending item whose min y-extent fits under
-            // this layer's thickness into a candidate list, preserving
-            // the sort order.
-            let mut layer_item_indices: Vec<usize> = Vec::new();
-            for (idx, oi) in pending.iter().enumerate() {
-                if oi.y_extent <= layer_height {
-                    layer_item_indices.push(idx);
-                }
-            }
 
             // Build the synthetic 2D input. The 2D `height` axis maps
             // onto the 3D depth axis.
-            let items_2d: Vec<ItemInstance2D> = layer_item_indices
-                .iter()
-                .map(|&idx| {
-                    let oi = &pending[idx];
-                    ItemInstance2D {
-                        fixed_rotation: None,
-                        name: format!("__layer_item_{idx}__"),
-                        width: oi.x_extent,
-                        height: oi.z_extent,
-                        can_rotate: false,
-                    }
-                })
-                .collect();
+            let items_2d = layer_items(eligible, bin, inner);
 
             let (placements_2d, _leftover_2d) =
                 place_into_sheet(&items_2d, bin.width, bin.depth, inner, &two_d_options)?;
@@ -260,47 +229,17 @@ fn solve_with_inner(
             // Map each synthetic 2D placement name back to the exact
             // pending item index. Demand names are not required to be
             // unique, so name-based occurrence matching is not safe here.
-            let mut consumed_indices: Vec<usize> = Vec::with_capacity(placements_2d.len());
+            let mut consumed_mask = vec![false; pending.len()];
             for p2d in &placements_2d {
-                let pending_idx = match parse_layer_item_index(&p2d.name) {
-                    Some(idx) => idx,
-                    None => {
-                        // Defensive: the 2D backend returned a name we
-                        // did not submit. Skip rather than panic. The
-                        // debug_assert catches this in test builds.
-                        debug_assert!(
-                            false,
-                            "place_into_sheet returned an unknown name `{}`",
-                            p2d.name
-                        );
-                        continue;
-                    }
-                };
-                if pending_idx >= pending.len() {
-                    debug_assert!(
-                        false,
-                        "place_into_sheet returned an out-of-range layer item `{}`",
-                        p2d.name
-                    );
-                    continue;
-                }
-                consumed_indices.push(pending_idx);
-
-                let oi = &pending[pending_idx];
-                bin_ok_placements.push(build_placement(p2d, oi, layer_y_offset));
+                let idx = parse_layer_item_index(&p2d.name)
+                    .filter(|&i| i < pending.len() && !consumed_mask[i])
+                    .ok_or_else(|| BinPackingError::InvalidSolution {
+                        reason: "layer backend returned an unknown or repeated item".into(),
+                    })?;
+                consumed_mask[idx] = true;
+                bin_ok_placements.push(build_placement(p2d, &pending[idx], layer_y_offset));
             }
 
-            // Build a "consumed" bitmap over the current `pending` slice
-            // so we can drop the placed items in a single `retain` pass
-            // rather than O(n) shifts per removal.
-            consumed_indices.sort_unstable();
-            consumed_indices.dedup();
-            let mut consumed_mask: Vec<bool> = vec![false; pending.len()];
-            for idx in consumed_indices {
-                if idx < consumed_mask.len() {
-                    consumed_mask[idx] = true;
-                }
-            }
             let mut retain_cursor: usize = 0;
             pending.retain(|_| {
                 let keep = !consumed_mask[retain_cursor];
@@ -310,38 +249,15 @@ fn solve_with_inner(
 
             layer_y_offset = layer_y_offset.saturating_add(layer_height);
 
-            // If the bin is now full (no room for the next item's layer
-            // thickness) fall through and the outer loop will open a new
-            // bin.
-            if let Some(next_pending) = pending.first()
-                && layer_y_offset.saturating_add(next_pending.y_extent) > bin.height
-            {
+            if layer_y_offset == bin.height {
                 break;
             }
         }
 
         if bin_ok_placements.is_empty() {
-            // We opened a bin but couldn't place anything. Roll back the
-            // quantity-used counter so we don't consume a bin slot for
-            // nothing, and push the offending first item to `unplaced`
-            // to guarantee forward progress. Swap-remove the front item
-            // by draining the first element — the remainder's order does
-            // not matter for unplacement bookkeeping.
-            bin_quantity_used[bin_index] = bin_quantity_used[bin_index].saturating_sub(1);
-            if !pending.is_empty() {
-                let stuck = pending.swap_remove(0);
-                unplaced.push(stuck.item);
-                // The swap perturbs ordering, so re-sort by min y-extent
-                // desc to preserve the layer-building invariant.
-                pending.sort_by(|a, b| {
-                    b.y_extent.cmp(&a.y_extent).then_with(|| {
-                        let area_a = surface_area_u64(a.x_extent, a.z_extent);
-                        let area_b = surface_area_u64(b.x_extent, b.z_extent);
-                        area_b.cmp(&area_a)
-                    })
-                });
-            }
-            continue;
+            return Err(BinPackingError::InvalidSolution {
+                reason: "layer backend could not place any compatible item in an empty bin".into(),
+            });
         }
 
         bin_placements.push((bin_index, bin_ok_placements));
@@ -363,6 +279,50 @@ fn solve_with_inner(
 
     let guillotine = matches!(inner, TwoDAlgorithm::Guillotine);
     build_solution(name, &problem.bins, bin_placements, unplaced, metrics, guillotine)
+}
+
+/// O(n) in eligible items. With fixed orientations and one sheet, the
+/// stable 2D sorts keep each consecutive run together. After a failed copy
+/// every further copy in that run fails in the same state, including on
+/// each guillotine beam branch. Keep one beyond the area bound so Auto
+/// cannot switch to a complete-sheet shortcut. All candidates lose the
+/// same number of unplaced items, preserving their ranking.
+/// Revisit this if single-stock 2D selection starts looking ahead at the
+/// remaining demand or Auto randomizes ties between identical footprints.
+fn layer_items<'a>(
+    eligible: impl Iterator<Item = (usize, &'a OrientedItem)> + Clone,
+    bin: &Bin3D,
+    inner: TwoDAlgorithm,
+) -> Vec<ItemInstance2D> {
+    // Auto's multistart can shuffle transposed footprints tied on area
+    // and longest side. Preserve its entire random-key sequence if both
+    // wide and tall footprints are present.
+    let trim = inner != TwoDAlgorithm::Auto
+        || eligible.clone().all(|(_, item)| item.x_extent >= item.z_extent)
+        || eligible.clone().all(|(_, item)| item.x_extent <= item.z_extent);
+    let floor = surface_area_u64(bin.width, bin.depth);
+    let mut previous = None;
+    let mut run_area = 0_u64;
+    let mut items = Vec::new();
+    for (idx, item) in eligible {
+        let footprint = (item.x_extent, item.z_extent);
+        if previous != Some(footprint) {
+            previous = Some(footprint);
+            run_area = 0;
+        }
+        if trim && run_area > floor {
+            continue;
+        }
+        run_area = run_area.saturating_add(surface_area_u64(item.x_extent, item.z_extent));
+        items.push(ItemInstance2D {
+            fixed_rotation: None,
+            name: format!("__layer_item_{idx}__"),
+            width: item.x_extent,
+            height: item.z_extent,
+            can_rotate: false,
+        });
+    }
+    items
 }
 
 /// Convert a 2D placement on the bin floor into a 3D placement at the
@@ -506,6 +466,49 @@ mod tests {
     }
 
     #[test]
+    fn trimming_a_run_preserves_partial_sheet_order_and_indices() {
+        let problem = problem_one_box();
+        let bin = &problem.bins[0];
+        let item = problem.expanded_items().pop().expect("one item");
+        let square =
+            OrientedItem { item, rotation: Rotation3D::Xyz, x_extent: 4, y_extent: 4, z_extent: 4 };
+        let mut pending = vec![OrientedItem { x_extent: 6, ..square.clone() }; 10];
+        pending.push(square);
+        let full: Vec<_> = pending
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| ItemInstance2D {
+                name: format!("__layer_item_{idx}__"),
+                width: item.x_extent,
+                height: item.z_extent,
+                fixed_rotation: None,
+                can_rotate: false,
+            })
+            .collect();
+        for inner in [
+            TwoDAlgorithm::Auto,
+            TwoDAlgorithm::MaxRects,
+            TwoDAlgorithm::Skyline,
+            TwoDAlgorithm::Guillotine,
+            TwoDAlgorithm::BestFitDecreasingHeight,
+        ] {
+            let trimmed = layer_items(pending.iter().enumerate(), bin, inner);
+            assert_eq!(trimmed.len(), 6);
+            assert_eq!(trimmed[5], full[10]);
+            let pack = |items: &[ItemInstance2D]| {
+                place_into_sheet(items, bin.width, bin.depth, inner, &TwoDOptions::default())
+                    .expect("pack layer")
+                    .0
+            };
+            assert_eq!(pack(&trimmed), pack(&full), "{inner:?}");
+        }
+        // A transposed tie can make multistart depend on the input length.
+        pending[10].z_extent = 6;
+        let tied = layer_items(pending.iter().enumerate(), bin, TwoDAlgorithm::Auto);
+        assert_eq!(tied.len(), pending.len());
+    }
+
+    #[test]
     fn layer_building_places_single_box() {
         let solution = solve_layer_building(&problem_one_box(), &ThreeDOptions::default())
             .expect("solve layer_building");
@@ -521,6 +524,37 @@ mod tests {
         assert_eq!(placement.width, 4);
         assert_eq!(placement.height, 4);
         assert_eq!(placement.depth, 4);
+    }
+
+    #[test]
+    fn layer_building_preserves_items_for_other_bin_types() {
+        let problem = ThreeDProblem {
+            bins: [(1, 4, Some(1)), (3, 1, None)]
+                .map(|(width, height, quantity)| Bin3D {
+                    name: width.to_string(),
+                    width,
+                    height,
+                    depth: 1,
+                    cost: 1.0,
+                    quantity,
+                })
+                .to_vec(),
+            demands: [(1, 4, 2), (3, 1, 1)]
+                .map(|(width, height, quantity)| BoxDemand3D {
+                    name: "same".into(),
+                    width,
+                    height,
+                    depth: 1,
+                    quantity,
+                    allowed_rotations: RotationMask3D::XYZ,
+                })
+                .to_vec(),
+        };
+        let result = solve_layer_building(&problem, &ThreeDOptions::default()).expect("solve");
+        assert_eq!(result.bin_count, 2);
+        assert_eq!(result.unplaced.len(), 1);
+        assert_eq!(result.unplaced[0].height, 4);
+        assert_eq!(result.total_waste_volume, 0);
     }
 
     #[test]

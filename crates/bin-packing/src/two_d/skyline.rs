@@ -116,7 +116,7 @@ fn solve_with_strategy(
     let layouts =
         sheets.into_iter().map(|sheet| (sheet.stock_index, sheet.placements)).collect::<Vec<_>>();
 
-    Ok(TwoDSolution::from_layouts(
+    TwoDSolution::from_layouts(
         algorithm,
         false,
         &problem.sheets,
@@ -128,7 +128,7 @@ fn solve_with_strategy(
             notes: vec![strategy.note().to_string()],
         },
         options.min_usable_side,
-    ))
+    )
 }
 
 fn choose_existing_candidate(
@@ -187,22 +187,20 @@ fn choose_new_sheet(
             sheet.quantity.map(|quantity| usage_counts[*index] < quantity).unwrap_or(true)
         })
         .flat_map(|(stock_index, sheet)| {
-            let (eff_w, eff_h) = effective_bounds(sheet);
-            item.orientations()
-                .filter(move |(width, height, _)| eff_w >= *width && eff_h >= *height)
-                .map(move |(width, height, rotated)| NewSheetCandidate {
-                    stock_index,
+            item.orientations_on(sheet).map(move |(width, height, rotated)| NewSheetCandidate {
+                stock_index,
+                width,
+                height,
+                rotated,
+                projected_fit_count: projected_fresh_sheet_fit_count(
+                    problem,
+                    sheet,
                     width,
                     height,
-                    rotated,
-                    projected_fit_count: projected_fresh_sheet_fit_count(
-                        sheet,
-                        width,
-                        height,
-                        remaining_items,
-                    ),
-                    cost: sheet.cost,
-                })
+                    remaining_items,
+                ),
+                cost: sheet.cost,
+            })
         })
         .min_by(|left, right| {
             // A fresh sheet places the item flush in the bottom-left corner, so there
@@ -210,13 +208,9 @@ fn choose_new_sheet(
             // Those invariants make both SkylineStrategy variants collapse to picking
             // the candidate with the smallest top, then smallest cost, then the
             // sheet's own dimensions as tie-breakers.
-            let stock_projection_ordering = if left.stock_index != right.stock_index {
-                right.projected_fit_count.cmp(&left.projected_fit_count)
-            } else {
-                Ordering::Equal
-            };
-
-            stock_projection_ordering
+            right
+                .projected_fit_count
+                .cmp(&left.projected_fit_count)
                 .then_with(|| strategy.compare(0, left.height, 0, 0, right.height, 0))
                 .then_with(|| left.cost.total_cmp(&right.cost))
                 .then_with(|| {
@@ -251,13 +245,15 @@ fn skyline_fit(
     let sheet_def = &problem.sheets[sheet.stock_index];
     let (eff_w, eff_h) = effective_bounds(sheet_def);
     let x = sheet.nodes[node_index].x;
-    if x.saturating_add(width) > eff_w {
+    if width > sheet_def.width || height > sheet_def.height || x.saturating_add(width) > eff_w {
         return None;
     }
 
-    // First pass: determine the baseline y such that the item clears every node
-    // whose horizontal extent overlaps the item's footprint.
-    let mut width_left = width;
+    // The skyline stores each earlier part expanded to the right and
+    // bottom by kerf. Test the same expanded span for the new part so
+    // diagonal near-misses also have a full gap on at least one axis.
+    // Clipping at the stock edge allows a flush last placement.
+    let mut width_left = width.saturating_add(sheet_def.kerf).min(eff_w.saturating_sub(x));
     let mut y = sheet.nodes[node_index].y;
     let mut index = node_index;
 
@@ -276,55 +272,6 @@ fn skyline_fit(
         index += 1;
         if index >= sheet.nodes.len() {
             return None;
-        }
-    }
-
-    // Kerf-adjacency guard.
-    //
-    // The skyline's monotone data structure only records raised-top y per
-    // column; it does not remember each placement's full body y-range.
-    // A new placement might land with an x-gap < kerf against an existing
-    // placement on the same sheet, if that placement was placed to the
-    // right with its LEFT edge just past this placement's right edge (the
-    // right-inflation on the old placement doesn't reserve any x-gap on
-    // its OWN left side).
-    //
-    // Guard by scanning the sheet's existing placements directly: reject
-    // the fit if any existing placement shares a y-range overlap with the
-    // new placement and sits within `kerf` units of either side on x.
-    let kerf = sheet_def.kerf;
-    if kerf > 0 {
-        let new_left = x;
-        let new_right = x.saturating_add(width);
-        let new_top = y;
-        let new_bottom = y.saturating_add(height);
-        for existing in &sheet.placements {
-            let e_left = existing.x;
-            let e_right = existing.x.saturating_add(existing.width);
-            let e_top = existing.y;
-            let e_bottom = existing.y.saturating_add(existing.height);
-
-            // y-ranges must physically overlap for an x-gap violation to
-            // matter.
-            let y_overlap = new_top < e_bottom && e_top < new_bottom;
-            if !y_overlap {
-                continue;
-            }
-
-            // x-ranges must NOT overlap (the skyline first-pass already
-            // prevents mutual x-overlap at the footprint). But if the gap
-            // is less than kerf, reject.
-            let x_gap = if new_right <= e_left {
-                e_left - new_right
-            } else if e_right <= new_left {
-                new_left - e_right
-            } else {
-                // x-overlap: caller would double-place. Reject.
-                return None;
-            };
-            if x_gap < kerf {
-                return None;
-            }
         }
     }
 
@@ -481,6 +428,43 @@ mod tests {
         SheetState, SkylineNode, SkylineStrategy, skyline_fit, solve_skyline,
         solve_skyline_min_waste,
     };
+
+    #[test]
+    fn skyline_keeps_a_full_gap_at_diagonal_corners() {
+        let problem = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "sheet".into(),
+                width: 14,
+                height: 12,
+                cost: 1.0,
+                quantity: None,
+                kerf: 2,
+                edge_kerf_relief: false,
+            }],
+            demands: Vec::new(),
+        };
+        // The part at x=6..10, y=0..3 ends one unit above the
+        // baseline on the left. A width-5 placement at (0,4)
+        // would have only a one-unit gap on both axes.
+        let sheet = SheetState {
+            stock_index: 0,
+            nodes: vec![
+                SkylineNode { x: 0, y: 4, width: 6 },
+                SkylineNode { x: 6, y: 5, width: 6 },
+                SkylineNode { x: 12, y: 0, width: 2 },
+            ],
+            placements: vec![super::Placement2D {
+                name: "right".into(),
+                x: 6,
+                y: 0,
+                width: 4,
+                height: 3,
+                rotated: false,
+            }],
+        };
+        assert_eq!(skyline_fit(&problem, &sheet, 0, 5, 1).expect("raised fit").y, 5);
+        assert_eq!(skyline_fit(&problem, &sheet, 0, 4, 1).expect("flush fit").y, 4);
+    }
 
     #[test]
     fn skyline_rotates_item_when_helpful() {

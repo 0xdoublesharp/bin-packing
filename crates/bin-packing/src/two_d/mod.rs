@@ -7,6 +7,7 @@ pub mod adaptive;
 mod bounded_search;
 mod bounds;
 pub mod constrained;
+mod contour;
 pub mod cut_plan;
 mod drops;
 mod guillotine;
@@ -15,6 +16,8 @@ mod maxrects;
 mod model;
 pub mod optimization;
 mod pattern_pool;
+mod patterns;
+pub(crate) mod regular;
 pub mod reuse;
 mod rotation_search;
 pub mod saw_plan;
@@ -38,15 +41,21 @@ use crate::Result;
 /// [`TwoDAlgorithm::Auto`] to let the solver try several strategies and return the best
 /// result.
 ///
+/// The solver expands up to 1,048,576 requested copies. Larger inputs
+/// return [`BinPackingError::Unsupported`](crate::BinPackingError::Unsupported).
+///
 /// # Errors
 ///
 /// Returns [`BinPackingError::InvalidInput`](crate::BinPackingError::InvalidInput) for
 /// malformed problems and
 /// [`BinPackingError::Infeasible2D`](crate::BinPackingError::Infeasible2D) when at least
-/// one demand cannot fit any declared sheet (even with rotation).
+/// one demand cannot fit any declared sheet (even with rotation). Returns
+/// [`BinPackingError::Unsupported`](crate::BinPackingError::Unsupported) when
+/// aggregate waste or cost cannot be represented by the solution fields.
 pub fn solve_2d(problem: TwoDProblem, options: TwoDOptions) -> Result<TwoDSolution> {
     problem.validate()?;
     problem.ensure_feasible_demands()?;
+    crate::check_expansion(problem.demands.iter().map(|d| d.quantity).sum())?;
 
     match options.algorithm {
         TwoDAlgorithm::MaxRects => maxrects::solve_maxrects(&problem, &options),
@@ -144,10 +153,43 @@ fn run_candidates_2d(
 }
 
 fn solve_auto(problem: TwoDProblem, options: TwoDOptions) -> Result<TwoDSolution> {
-    if options.guillotine_required {
-        return solve_auto_guillotine(problem, options);
+    let shortcut = structural_candidate(&problem, &options);
+    if let Some((solution, true)) = shortcut {
+        return Ok(solution);
     }
+    let ensemble = if options.guillotine_required {
+        solve_auto_guillotine(&problem, &options)
+    } else {
+        solve_auto_unrestricted(&problem, &options)
+    };
+    // A regular or contour witness already settles sheet count. Otherwise
+    // the shared slicing engine may close a count gap or rescue a shortage.
+    if shortcut.is_none()
+        && let Some(s) = patterns::challenger(&problem, &options, ensemble.as_ref().ok())
+    {
+        return Ok(s);
+    }
+    match (ensemble, shortcut) {
+        (Ok(best), Some((other, _))) if other.is_better_than(&best) => Ok(other),
+        (Err(_), Some((other, _))) => Ok(other),
+        (result, _) => result,
+    }
+}
 
+// Both shortcuts return complete minimum-count layouts. Only skip the
+// ensemble when the remaining ranking keys are also settled. An optional
+// candidate with unrepresentable aggregate totals cannot displace a valid one.
+fn structural_candidate(
+    problem: &TwoDProblem,
+    options: &TwoDOptions,
+) -> Option<(TwoDSolution, bool)> {
+    if let Ok(Some(result)) = regular::candidate(problem, options) {
+        return Some(result);
+    }
+    contour::candidate(problem, options)
+}
+
+fn solve_auto_unrestricted(problem: &TwoDProblem, options: &TwoDOptions) -> Result<TwoDSolution> {
     let candidates: Vec<SolverFn2D> = vec![
         maxrects::solve_maxrects,
         maxrects::solve_maxrects_bssf,
@@ -162,7 +204,7 @@ fn solve_auto(problem: TwoDProblem, options: TwoDOptions) -> Result<TwoDSolution
         rotation_search::solve_rotation_search,
     ];
 
-    let results = run_candidates_2d(&candidates, &problem, &options);
+    let results = run_candidates_2d(&candidates, problem, options);
     let mut best: Option<TwoDSolution> = None;
     let mut last_error: Option<crate::BinPackingError> = None;
     for result in results {
@@ -185,7 +227,7 @@ fn solve_auto(problem: TwoDProblem, options: TwoDOptions) -> Result<TwoDSolution
     }
 }
 
-fn solve_auto_guillotine(problem: TwoDProblem, options: TwoDOptions) -> Result<TwoDSolution> {
+fn solve_auto_guillotine(problem: &TwoDProblem, options: &TwoDOptions) -> Result<TwoDSolution> {
     let candidates: Vec<SolverFn2D> = vec![
         guillotine::solve_guillotine,
         guillotine::solve_guillotine_bssf,
@@ -196,7 +238,7 @@ fn solve_auto_guillotine(problem: TwoDProblem, options: TwoDOptions) -> Result<T
         guillotine::solve_guillotine_max_area_split,
     ];
 
-    let results = run_candidates_2d(&candidates, &problem, &options);
+    let results = run_candidates_2d(&candidates, problem, options);
     let mut best: Option<TwoDSolution> = None;
     let mut last_error: Option<crate::BinPackingError> = None;
     for result in results {
@@ -251,8 +293,8 @@ pub(crate) fn place_into_sheet(
     // `ensure_feasible_demands` and bubble up `Infeasible2D` — but we owe
     // the caller a partial answer, so route them straight into `leftover`.
     let mut leftover: Vec<ItemInstance2D> = Vec::new();
-    let mut feasible_items: Vec<(usize, &ItemInstance2D)> = Vec::new();
-    for (index, item) in items.iter().enumerate() {
+    let mut feasible_items = Vec::new();
+    for item in items {
         // Defensive check: zero dimensions cannot have come from an
         // expanded demand (validation rejects them upstream), but we still
         // refuse to forward them to `solve_2d`.
@@ -262,19 +304,11 @@ pub(crate) fn place_into_sheet(
             continue;
         }
 
-        // Synthetic name collision guard. Real callers should not pass
-        // names matching the placeholder pattern.
-        debug_assert!(
-            !item.name.starts_with("__item_"),
-            "place_into_sheet: item name `{}` collides with synthetic placeholder",
-            item.name,
-        );
-
         let fits_default = item.width <= sheet_width && item.height <= sheet_height;
         let fits_rotated =
             item.can_rotate && item.height <= sheet_width && item.width <= sheet_height;
         if fits_default || fits_rotated {
-            feasible_items.push((index, item));
+            feasible_items.push(item);
         } else {
             leftover.push(item.clone());
         }
@@ -287,6 +321,8 @@ pub(crate) fn place_into_sheet(
     // Build a synthetic single-sheet problem and reuse the existing solver
     // dispatch. The synthetic name `__item_<feasible_index>__` lets us
     // recover the original `ItemInstance2D` after `solve_2d` returns.
+    // All names are replaced before dispatch, so matching user labels
+    // (including names that look like placeholders) cannot collide.
     let problem = TwoDProblem {
         sheets: vec![Sheet2D {
             name: "__placement_sheet__".to_string(),
@@ -300,7 +336,7 @@ pub(crate) fn place_into_sheet(
         demands: feasible_items
             .iter()
             .enumerate()
-            .map(|(feasible_idx, (_, item))| RectDemand2D {
+            .map(|(feasible_idx, item)| RectDemand2D {
                 name: format!("__item_{feasible_idx}__"),
                 width: item.width,
                 height: item.height,
@@ -321,7 +357,7 @@ pub(crate) fn place_into_sheet(
         if let Some(idx_str) =
             placement.name.strip_prefix("__item_").and_then(|rest| rest.strip_suffix("__"))
             && let Ok(feasible_idx) = idx_str.parse::<usize>()
-            && let Some((_, item)) = feasible_items.get(feasible_idx)
+            && let Some(item) = feasible_items.get(feasible_idx)
         {
             placement.name = item.name.clone();
         }
@@ -332,7 +368,7 @@ pub(crate) fn place_into_sheet(
         if let Some(idx_str) =
             demand.name.strip_prefix("__item_").and_then(|rest| rest.strip_suffix("__"))
             && let Ok(feasible_idx) = idx_str.parse::<usize>()
-            && let Some((_, item)) = feasible_items.get(feasible_idx)
+            && let Some(item) = feasible_items.get(feasible_idx)
         {
             leftover.push((*item).clone());
         }
@@ -344,6 +380,91 @@ pub(crate) fn place_into_sheet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relief_never_uses_a_part_wider_than_its_stock() {
+        let small = Sheet2D {
+            name: "small".into(),
+            width: 10,
+            height: 10,
+            cost: 1.0,
+            quantity: None,
+            kerf: 1,
+            edge_kerf_relief: true,
+        };
+        let sold_out =
+            Sheet2D { name: "wide".into(), width: 11, quantity: Some(0), ..small.clone() };
+        let wide = RectDemand2D {
+            name: "wide part".into(),
+            width: 11,
+            height: 2,
+            quantity: 1,
+            can_rotate: false,
+        };
+        let first = RectDemand2D { name: "first".into(), width: 10, height: 8, ..wide.clone() };
+        for algorithm in [
+            TwoDAlgorithm::Auto,
+            TwoDAlgorithm::Guillotine,
+            TwoDAlgorithm::MaxRects,
+            TwoDAlgorithm::Skyline,
+            TwoDAlgorithm::BestFitDecreasingHeight,
+            TwoDAlgorithm::RotationSearch,
+        ] {
+            let options = TwoDOptions { algorithm, ..TwoDOptions::default() };
+            // Only exhausted stock could supply this part. Neither opening a
+            // fresh small sheet nor appending a row to one can make it fit.
+            for demands in [vec![wide.clone()], vec![first.clone(), wide.clone()]] {
+                let problem =
+                    TwoDProblem { sheets: vec![small.clone(), sold_out.clone()], demands };
+                let result = solve_2d(problem, options.clone()).expect("partial packing");
+                assert_eq!(
+                    result.unplaced.as_slice(),
+                    std::slice::from_ref(&wide),
+                    "{algorithm:?}"
+                );
+            }
+            let problem = TwoDProblem {
+                sheets: vec![Sheet2D { height: 12, ..small.clone() }],
+                demands: vec![RectDemand2D { can_rotate: true, ..wide.clone() }],
+            };
+            let result = solve_2d(problem, options).expect("only the rotation fits");
+            assert!(result.layouts[0].placements[0].rotated, "{algorithm:?}");
+        }
+    }
+
+    #[test]
+    fn aggregate_limits_apply_to_actual_waste_and_cost() {
+        let size = 1 << 30;
+        let part = size / 2 + 1;
+        let mut problem = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "large".into(),
+                width: size,
+                height: size,
+                cost: 1.0,
+                quantity: None,
+                kerf: 0,
+                edge_kerf_relief: false,
+            }],
+            demands: vec![RectDemand2D {
+                name: "part".into(),
+                width: part,
+                height: part,
+                quantity: 22,
+                can_rotate: false,
+            }],
+        };
+        let options = TwoDOptions { algorithm: TwoDAlgorithm::MaxRects, ..TwoDOptions::default() };
+        assert!(matches!(solve_2d(problem.clone(), options.clone()),
+            Err(crate::BinPackingError::Unsupported(reason)) if reason.contains("waste")));
+        problem.demands[0].width = size;
+        problem.demands[0].height = size;
+        let result = solve_2d(problem.clone(), options.clone()).expect("large exact fills");
+        assert_eq!((result.sheet_count, result.total_waste_area), (22, 0));
+        problem.sheets[0].cost = f64::MAX;
+        assert!(matches!(solve_2d(problem, options),
+            Err(crate::BinPackingError::Unsupported(reason)) if reason.contains("cost")));
+    }
 
     #[test]
     fn auto_respects_guillotine_requirement_and_can_take_multistart_candidate() {
@@ -752,6 +873,8 @@ mod tests {
         .expect("multistart");
 
         assert_eq!(multistart.algorithm, "multi_start");
+        assert_eq!(multistart.metrics.iterations, 1);
+        assert!(multistart.metrics.notes.iter().any(|s| s.contains("no geometric ties")));
     }
 
     #[test]
@@ -811,6 +934,28 @@ mod tests {
                 assert!(placement.y + placement.height <= 10);
             }
         }
+    }
+
+    #[test]
+    fn placeholder_like_names_are_valid_user_labels() {
+        let item = ItemInstance2D {
+            fixed_rotation: None,
+            name: "__item_1__".into(),
+            width: 4,
+            height: 3,
+            can_rotate: false,
+        };
+        let other = ItemInstance2D { name: "__item_0__".into(), ..item.clone() };
+        let (placed, leftover) = place_into_sheet(
+            &[item, other],
+            4,
+            3,
+            TwoDAlgorithm::MaxRects,
+            &TwoDOptions::default(),
+        )
+        .expect("labels are unrestricted");
+        assert_eq!(placed[0].name, "__item_1__");
+        assert_eq!(leftover[0].name, "__item_0__");
     }
 
     #[test]

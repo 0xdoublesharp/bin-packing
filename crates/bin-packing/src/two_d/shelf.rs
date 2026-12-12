@@ -122,7 +122,7 @@ fn solve_shelf(
     let layouts =
         sheets.into_iter().map(|sheet| (sheet.stock_index, sheet.placements)).collect::<Vec<_>>();
 
-    Ok(TwoDSolution::from_layouts(
+    TwoDSolution::from_layouts(
         algorithm,
         false,
         &problem.sheets,
@@ -134,7 +134,7 @@ fn solve_shelf(
             notes: vec!["decreasing-height shelf packing heuristic".to_string()],
         },
         options.min_usable_side,
-    ))
+    )
 }
 
 fn choose_existing_shelf(
@@ -271,8 +271,8 @@ fn new_shelf_candidate(
     let y = base_y.saturating_add(gap);
 
     let (eff_w, eff_h) = crate::two_d::model::effective_bounds(sheet_def);
-    item.orientations()
-        .filter(|(width, height, _)| *width <= eff_w && y.saturating_add(*height) <= eff_h)
+    item.orientations_on(sheet_def)
+        .filter(|(_, height, _)| y.saturating_add(*height) <= eff_h)
         .map(|(width, height, rotated)| NewShelfCandidate {
             sheet_index,
             width,
@@ -299,23 +299,21 @@ fn choose_new_sheet(
         })
         .flat_map(|(stock_index, sheet)| {
             let (eff_w, eff_h) = crate::two_d::model::effective_bounds(sheet);
-            item.orientations()
-                .filter(move |(width, height, _)| *width <= eff_w && *height <= eff_h)
-                .map(move |(width, height, rotated)| NewSheetCandidate {
-                    stock_index,
+            item.orientations_on(sheet).map(move |(width, height, rotated)| NewSheetCandidate {
+                stock_index,
+                width,
+                height,
+                rotated,
+                projected_fit_count: projected_fresh_sheet_fit_count(
+                    problem,
+                    sheet,
                     width,
                     height,
-                    rotated,
-                    projected_fit_count: projected_fresh_sheet_fit_count(
-                        sheet,
-                        width,
-                        height,
-                        remaining_items,
-                    ),
-                    waste: u64::from(eff_w) * u64::from(eff_h)
-                        - u64::from(width) * u64::from(height),
-                    cost: sheet.cost,
-                })
+                    remaining_items,
+                ),
+                waste: u64::from(eff_w) * u64::from(eff_h) - u64::from(width) * u64::from(height),
+                cost: sheet.cost,
+            })
         })
         .min_by(compare_new_sheet_candidates)
 }
@@ -396,13 +394,9 @@ fn compare_new_shelf_candidates(left: &NewShelfCandidate, right: &NewShelfCandid
 }
 
 fn compare_new_sheet_candidates(left: &NewSheetCandidate, right: &NewSheetCandidate) -> Ordering {
-    let stock_projection_ordering = if left.stock_index != right.stock_index {
-        right.projected_fit_count.cmp(&left.projected_fit_count)
-    } else {
-        Ordering::Equal
-    };
-
-    stock_projection_ordering
+    right
+        .projected_fit_count
+        .cmp(&left.projected_fit_count)
         .then_with(|| left.waste.cmp(&right.waste))
         .then_with(|| left.cost.total_cmp(&right.cost))
         .then_with(|| left.stock_index.cmp(&right.stock_index))

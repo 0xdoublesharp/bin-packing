@@ -26,8 +26,8 @@ use super::model::{
     Bin3D, ItemInstance3D, Placement3D, Rotation3D, SolverMetrics3D, ThreeDOptions, ThreeDProblem,
     ThreeDSolution,
 };
-use crate::Result;
 use crate::two_d::{self, ItemInstance2D, TwoDAlgorithm, TwoDOptions};
+use crate::{BinPackingError, Result};
 
 /// A vertical stack of items with a shared footprint.
 #[derive(Debug, Clone)]
@@ -40,6 +40,8 @@ struct Stack {
     /// in sync with `items` so the stacking loop can test
     /// `accumulated_height + item_y_extent <= bin.height` in O(1).
     accumulated_height: u32,
+    /// Tallest declared bin that also accepts this footprint.
+    height_cap: u32,
     /// `(item, chosen rotation, y_extent under that rotation)` triples in
     /// stack order (bottom first).
     items: Vec<StackEntry>,
@@ -65,6 +67,7 @@ struct FlatItem {
     flat_y_extent: u32,
     flat_z_extent: u32,
     flat_area: u64,
+    height_cap: u32,
 }
 
 /// Solve a 3D problem using column / stack building.
@@ -79,53 +82,12 @@ pub(super) fn solve_column_building(
     problem: &ThreeDProblem,
     _options: &ThreeDOptions,
 ) -> Result<ThreeDSolution> {
-    // 1. Orient each item flat (minimise y-extent, tiebreak by rotation
-    //    declaration order) and compute its floor footprint area.
-    let mut flat_items: Vec<FlatItem> = problem
-        .expanded_items()
-        .into_iter()
-        .map(|item| pick_flat_orientation(item, &problem.bins))
-        .collect();
-
-    // 2. Sort by footprint area descending (stable) so stacks with large
-    //    bases open first.
-    flat_items.sort_by_key(|item| std::cmp::Reverse(item.flat_area));
-
-    // 3. Build the stacks. We don't know which bin each stack will land in
-    //    yet, so the per-bin height cap uses the *maximum* available bin
-    //    height: a stack that fits the tallest bin type may still have to
-    //    be rejected later if every tall bin is exhausted, at which point
-    //    its items spill to `unplaced`.
-    let max_bin_height = problem.bins.iter().map(|bin| bin.height).max().unwrap_or(0);
-    let mut stacks: Vec<Stack> = Vec::new();
-    let mut leftover_items: Vec<ItemInstance3D> = Vec::new();
-    for flat in flat_items {
-        if let Some(target) = pick_stack_for(&stacks, &flat, max_bin_height) {
-            push_onto_stack(&mut stacks[target.index], &flat, target.rotation);
-        } else if flat.flat_y_extent <= max_bin_height {
-            stacks.push(Stack {
-                footprint_x: flat.flat_x_extent,
-                footprint_z: flat.flat_z_extent,
-                accumulated_height: flat.flat_y_extent,
-                items: vec![StackEntry {
-                    item: flat.item,
-                    rotation: flat.flat_rotation,
-                    y_extent: flat.flat_y_extent,
-                    x_extent: flat.flat_x_extent,
-                    z_extent: flat.flat_z_extent,
-                }],
-            });
-        } else {
-            // No declared bin is tall enough to receive this item in its
-            // flat orientation. Send it straight to `unplaced`.
-            leftover_items.push(flat.item);
-        }
-    }
-
-    // 4. Multi-bin 2D packing of stack footprints.
+    let mut leftover_items = Vec::new();
+    let bins: Vec<_> = problem.bins.iter().collect();
+    let mut pending =
+        build_stacks(problem.expanded_items().into_iter(), &bins, &mut leftover_items);
     let mut bin_placements: Vec<BinPlacements> = Vec::new();
     let mut bin_quantity_used: Vec<usize> = vec![0; problem.bins.len()];
-    let mut pending: Vec<Stack> = stacks;
 
     while !pending.is_empty() {
         check_bin_count_cap(bin_placements.len())?;
@@ -182,18 +144,23 @@ pub(super) fn solve_column_building(
             &TwoDOptions::default(),
         )?;
 
-        // Convert 2D placements into vertical columns of `Placement3D`.
-        let mut layout: Vec<Placement3D> = Vec::new();
+        // Move each column once, keeping the prior queue order: columns
+        // excluded from the floor, then the inner solver's leftovers.
+        let mut slots: Vec<_> = pending.into_iter().map(Some).collect();
+        let mut take_stack = |index| -> Result<Stack> {
+            slots.get_mut(index).and_then(Option::take).ok_or_else(|| {
+                BinPackingError::InvalidSolution {
+                    reason: "column backend returned an unknown or repeated stack".into(),
+                }
+            })
+        };
+        let mut layout = Vec::new();
         for p2d in placements_2d {
-            let Some(stack_index) = parse_stack_index(&p2d.name) else {
-                debug_assert!(false, "place_into_sheet returned unexpected name {}", p2d.name);
-                continue;
-            };
-            let stack = &pending[stack_index];
+            let stack = take_stack(parse_stack_index(&p2d.name)?)?;
             let mut cursor_y: u32 = 0;
-            for entry in &stack.items {
+            for entry in stack.items {
                 layout.push(Placement3D {
-                    name: entry.item.name.clone(),
+                    name: entry.item.name,
                     x: p2d.x,
                     y: cursor_y,
                     z: p2d.y,
@@ -205,45 +172,42 @@ pub(super) fn solve_column_building(
                 cursor_y = cursor_y.saturating_add(entry.y_extent);
             }
         }
-
-        // Anything `place_into_sheet` couldn't fit on this bin floor goes
-        // back into the next-bin queue. We identify them by parsing the
-        // leftover `ItemInstance2D.name` fields.
-        let mut carried_back: Vec<usize> = Vec::new();
-        for item_2d in unplaced_2d {
-            if let Some(stack_index) = parse_stack_index(&item_2d.name) {
-                carried_back.push(stack_index);
-            } else {
-                debug_assert!(false, "place_into_sheet returned unexpected leftover name");
-            }
+        let mut next_pending = Vec::with_capacity(carry_indices.len() + unplaced_2d.len());
+        for index in carry_indices {
+            next_pending.push(take_stack(index)?);
         }
-
-        // Rebuild `pending` from: (a) stacks that never entered this bin
-        // attempt, and (b) staged stacks that didn't fit on the sheet.
-        // `placed_indices` are dropped (consumed by `layout`).
-        let mut next_pending: Vec<Stack> =
-            Vec::with_capacity(carry_indices.len() + carried_back.len());
-        for index in &carry_indices {
-            next_pending.push(pending[*index].clone());
+        for item in unplaced_2d {
+            next_pending.push(take_stack(parse_stack_index(&item.name)?)?);
         }
-        for index in &carried_back {
-            next_pending.push(pending[*index].clone());
-        }
-
-        if layout.is_empty() {
-            // `place_into_sheet` refused every staged stack even though
-            // `stack_fits_bin` said they should fit. Bail out defensively
-            // — the remaining stacks will become `unplaced` below.
-            debug_assert!(false, "place_into_sheet placed nothing despite pre-filtering");
-            pending = next_pending;
-            break;
+        if layout.is_empty() || slots.iter().any(Option::is_some) {
+            return Err(BinPackingError::InvalidSolution {
+                reason: "column backend produced an empty or incomplete layout".into(),
+            });
         }
 
         bin_placements.push((bin_index, layout));
+
+        // Only stock exhaustion can invalidate a pending column. Keep those
+        // still feasible intact. Rebuild the others from their source items
+        // so they can split across shorter bins or use a different rotation.
+        if bin.quantity == Some(bin_quantity_used[bin_index]) && !next_pending.is_empty() {
+            let available: Vec<_> = problem
+                .bins
+                .iter()
+                .zip(&bin_quantity_used)
+                .filter_map(|(bin, &used)| bin.quantity.is_none_or(|cap| used < cap).then_some(bin))
+                .collect();
+            let stranded = next_pending
+                .extract_if(.., |stack| !available.iter().any(|bin| stack_fits_bin(stack, bin)))
+                .flat_map(|stack| stack.items)
+                .map(|entry| entry.item);
+            let rebuilt = build_stacks(stranded, &available, &mut leftover_items);
+            next_pending.extend(rebuilt);
+        }
         pending = next_pending;
     }
 
-    // 5. Any stack still pending becomes unplaced items.
+    // Any stack still pending becomes unplaced items.
     for stack in pending {
         for entry in stack.items {
             leftover_items.push(entry.item);
@@ -265,46 +229,67 @@ pub(super) fn solve_column_building(
     build_solution("column_building", &problem.bins, bin_placements, leftover_items, metrics, false)
 }
 
-/// Pick the rotation that minimises the y-extent (i.e. orients the item
-/// flat). Tiebreak by rotation declaration order. `item.allowed_rotations`
-/// is non-empty (enforced by `ThreeDProblem::validate`), so
-/// `orientations()` always yields at least one entry; the
-/// [`debug_assert`] below is a defensive guard that triggers in tests if
-/// the invariant ever breaks.
-fn pick_flat_orientation(item: ItemInstance3D, bins: &[Bin3D]) -> FlatItem {
-    // Seed with a sentinel chosen from the declared extents. The first
-    // iteration of the loop unconditionally replaces it, so these values
-    // are only ever observed if `orientations()` is unexpectedly empty.
-    let mut chosen: Option<(Rotation3D, u32, u32, u32)> = None;
-    let mut fallback: Option<(Rotation3D, u32, u32, u32)> = None;
-    for (rotation, x_extent, y_extent, z_extent) in item.orientations() {
-        let replace_fallback = match fallback {
-            None => true,
-            Some((_, _, current_y, _)) => y_extent < current_y,
-        };
-        if replace_fallback {
-            fallback = Some((rotation, x_extent, y_extent, z_extent));
-        }
-        if !bins
-            .iter()
-            .any(|bin| x_extent <= bin.width && y_extent <= bin.height && z_extent <= bin.depth)
-        {
+/// Build columns using only available stock. Each item checks at most
+/// six orientations per bin and per existing stack, for O(n * (bins + n))
+/// work on n input items. No source items or names are cloned.
+fn build_stacks(
+    items: impl Iterator<Item = ItemInstance3D>,
+    bins: &[&Bin3D],
+    leftover: &mut Vec<ItemInstance3D>,
+) -> Vec<Stack> {
+    let mut flat_items = Vec::new();
+    for item in items {
+        // Preserve rotation declaration order among equally flat choices.
+        // A tall, narrow bin cannot raise the cap for a wider footprint.
+        let chosen = item
+            .orientations()
+            .filter_map(|(rotation, x, y, z)| {
+                let height_cap = bins
+                    .iter()
+                    .filter(|bin| x <= bin.width && z <= bin.depth)
+                    .map(|bin| bin.height)
+                    .max()?;
+                (y <= height_cap).then_some((rotation, x, y, z, height_cap))
+            })
+            .min_by_key(|&(_, _, y, _, _)| y);
+        let Some((flat_rotation, flat_x_extent, flat_y_extent, flat_z_extent, height_cap)) = chosen
+        else {
+            leftover.push(item);
             continue;
-        }
-        let replace = match chosen {
-            None => true,
-            Some((_, _, current_y, _)) => y_extent < current_y,
         };
-        if replace {
-            chosen = Some((rotation, x_extent, y_extent, z_extent));
+        flat_items.push(FlatItem {
+            item,
+            flat_rotation,
+            flat_x_extent,
+            flat_y_extent,
+            flat_z_extent,
+            flat_area: surface_area_u64(flat_x_extent, flat_z_extent),
+            height_cap,
+        });
+    }
+    flat_items.sort_by_key(|item| std::cmp::Reverse(item.flat_area));
+
+    let mut stacks = Vec::new();
+    for flat in flat_items {
+        if let Some(target) = pick_stack_for(&stacks, &flat) {
+            push_onto_stack(&mut stacks[target.index], flat.item, target.rotation);
+        } else {
+            stacks.push(Stack {
+                height_cap: flat.height_cap,
+                footprint_x: flat.flat_x_extent,
+                footprint_z: flat.flat_z_extent,
+                accumulated_height: flat.flat_y_extent,
+                items: vec![StackEntry {
+                    item: flat.item,
+                    rotation: flat.flat_rotation,
+                    y_extent: flat.flat_y_extent,
+                    x_extent: flat.flat_x_extent,
+                    z_extent: flat.flat_z_extent,
+                }],
+            });
         }
     }
-
-    debug_assert!(chosen.is_some(), "validated item `{}` has no allowed rotation", item.name);
-    let (flat_rotation, flat_x_extent, flat_y_extent, flat_z_extent) =
-        chosen.or(fallback).unwrap_or((Rotation3D::Xyz, item.width, item.height, item.depth));
-    let flat_area = surface_area_u64(flat_x_extent, flat_z_extent);
-    FlatItem { item, flat_rotation, flat_x_extent, flat_y_extent, flat_z_extent, flat_area }
+    stacks
 }
 
 /// Selected stack + the rotation under which `flat.item`'s extents match
@@ -328,18 +313,18 @@ struct ChosenRotation {
 ///
 /// 1. *Some* allowed rotation of the item produces `(x_extent, z_extent)`
 ///    matching the stack's footprint exactly, and
-/// 2. `stack.accumulated_height + item_y_extent <= bin_height_cap`.
+/// 2. `stack.accumulated_height + item_y_extent <= stack.height_cap`.
 ///
 /// Among all accepting stacks, the one with the smallest
 /// `accumulated_height` wins. Tiebreaks fall back to stack creation order.
-fn pick_stack_for(stacks: &[Stack], flat: &FlatItem, bin_height_cap: u32) -> Option<StackMatch> {
+fn pick_stack_for(stacks: &[Stack], flat: &FlatItem) -> Option<StackMatch> {
     let mut best: Option<(StackMatch, u32)> = None;
     for (index, stack) in stacks.iter().enumerate() {
         let Some(chosen) = matching_rotation(&flat.item, stack.footprint_x, stack.footprint_z)
         else {
             continue;
         };
-        if stack.accumulated_height.saturating_add(chosen.y_extent) > bin_height_cap {
+        if stack.accumulated_height.saturating_add(chosen.y_extent) > stack.height_cap {
             continue;
         }
         let accept = match &best {
@@ -369,12 +354,12 @@ fn matching_rotation(
     None
 }
 
-/// Append `flat.item` to `stack` under the rotation identified by
+/// Append `item` to `stack` under the rotation identified by
 /// [`pick_stack_for`].
-fn push_onto_stack(stack: &mut Stack, flat: &FlatItem, rotation: ChosenRotation) {
+fn push_onto_stack(stack: &mut Stack, item: ItemInstance3D, rotation: ChosenRotation) {
     stack.accumulated_height = stack.accumulated_height.saturating_add(rotation.y_extent);
     stack.items.push(StackEntry {
-        item: flat.item.clone(),
+        item,
         rotation: rotation.rotation,
         y_extent: rotation.y_extent,
         x_extent: rotation.x_extent,
@@ -424,10 +409,13 @@ fn select_next_bin(
 }
 
 /// Recover the stack index from the synthetic `__stack_<index>__` name.
-fn parse_stack_index(name: &str) -> Option<usize> {
+fn parse_stack_index(name: &str) -> Result<usize> {
     name.strip_prefix("__stack_")
         .and_then(|rest| rest.strip_suffix("__"))
         .and_then(|s| s.parse::<usize>().ok())
+        .ok_or_else(|| BinPackingError::InvalidSolution {
+            reason: "column backend returned an invalid stack identifier".into(),
+        })
 }
 
 #[cfg(test)]
@@ -471,6 +459,68 @@ mod tests {
         let solution = solve_column_building(&problem, &ThreeDOptions::default()).expect("solve");
         assert_eq!(solution.algorithm, "column_building");
         assert!(!solution.guillotine);
+    }
+
+    #[test]
+    fn column_height_limit_respects_footprint() {
+        let mut problem = single_box_problem();
+        problem.bins[0].height = 4;
+        problem.bins.push(Bin3D {
+            name: "narrow".into(),
+            width: 1,
+            height: 12,
+            depth: 10,
+            cost: 1.0,
+            quantity: None,
+        });
+        problem.demands[0].quantity = 2;
+        let solution = solve_column_building(&problem, &ThreeDOptions::default()).expect("solve");
+        assert!(solution.unplaced.is_empty());
+        assert_eq!(solution.bin_count, 1);
+        assert_eq!(solution.layouts[0].placements.len(), 2);
+        assert!(solution.layouts[0].placements.iter().all(|p| p.y == 0));
+    }
+
+    #[test]
+    fn exhausted_stock_splits_columns_and_respects_the_next_cap_and_rotations() {
+        for (width, height, quantity, rotations, missing) in [
+            (10, 5, None, RotationMask3D::XYZ, 0),
+            (10, 5, Some(1), RotationMask3D::XYZ, 1),
+            (5, 10, None, RotationMask3D::ALL, 0),
+            (5, 10, None, RotationMask3D::XYZ, 2),
+        ] {
+            let mut problem = single_box_problem();
+            problem.bins[0].quantity = Some(1);
+            problem.bins.push(Bin3D {
+                name: "alternate".into(),
+                width,
+                height,
+                depth: 10,
+                cost: 1.0,
+                quantity,
+            });
+            problem.demands[0] = BoxDemand3D {
+                name: "box".into(),
+                width: 10,
+                height: 5,
+                depth: 10,
+                quantity: 4,
+                allowed_rotations: rotations,
+            };
+            let result = solve_column_building(&problem, &ThreeDOptions::default()).expect("solve");
+            assert_eq!(result.unplaced.len(), missing);
+            assert_eq!(result.bin_count, 3 - missing);
+            assert_eq!(result.total_waste_volume, 0);
+            assert_eq!(result.layouts.iter().filter(|l| l.bin_name == "b").count(), 1);
+            for layout in &result.layouts {
+                assert_eq!(layout.placements.len(), if layout.bin_name == "b" { 2 } else { 1 });
+                for p in &layout.placements {
+                    assert_eq!(p.name, "box");
+                    assert!(rotations.contains(p.rotation));
+                    assert_eq!(p.rotation.apply(10, 5, 10), (p.width, p.height, p.depth));
+                }
+            }
+        }
     }
 
     #[test]

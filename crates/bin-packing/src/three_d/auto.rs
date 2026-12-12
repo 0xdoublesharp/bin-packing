@@ -1,9 +1,10 @@
 //! Auto-strategy for 3D bin packing.
 //!
-//! Runs a tiered multi-strategy sweep and returns the best solution under
+//! Checks grids, mixed slabs and slicing patterns for repeated boxes. A single-stock count
+//! proof can stop the sweep early. Otherwise rank the full ensemble under
 //! [`ThreeDSolution::is_better_than`].
 //!
-//! **Tier 1 — fast sweep** (always): six deterministic construction
+//! **Tier 1 — fast sweep**: six deterministic construction
 //! heuristics are run (in parallel when the `parallel` feature is
 //! enabled) and the best result is kept.
 //!
@@ -16,7 +17,10 @@
 //! algorithm preserved and a diagnostic note added to
 //! `solution.metrics.notes`.
 
-use super::model::{ThreeDOptions, ThreeDProblem, ThreeDSolution};
+use super::common::{build_solution, check_bin_count_cap, volume_u64};
+use super::model::{
+    ItemInstance3D, Placement3D, SolverMetrics3D, ThreeDOptions, ThreeDProblem, ThreeDSolution,
+};
 use crate::Result;
 
 /// Run each solver function against `(problem, options)`, parallelising with
@@ -45,111 +49,248 @@ pub(super) fn solve_auto(
     problem: &ThreeDProblem,
     options: &ThreeDOptions,
 ) -> Result<ThreeDSolution> {
-    if options.guillotine_required {
-        return solve_auto_guillotine(problem, options);
+    let (grid, grid_bound) = regular_grid(problem)?;
+    if let Some(grid) = grid {
+        return Ok(grid);
     }
-
-    // Tier 1: fast deterministic construction heuristics.
-    // Tier 2 (multistart_runs > 0): meta-strategies appended to the pool.
-    let mut all_candidates: Vec<SolverFn> = vec![
-        super::extreme_points::solve_extreme_points,
-        super::extreme_points::solve_extreme_points_residual_space,
-        super::extreme_points::solve_extreme_points_contact_point,
-        super::guillotine::solve_guillotine_3d,
-        super::layer::solve_layer_building,
-        super::sorted::solve_first_fit_decreasing_volume,
-    ];
-    if options.multistart_runs > 0 {
-        all_candidates.push(super::multi_start::solve_multi_start);
-        all_candidates.push(super::local_search::solve_local_search);
+    let lower = grid_bound.max(super::conditional::lower_bound(problem));
+    if let Some(mixed) = super::slabs::mixed_slabs(problem, lower)? {
+        return Ok(mixed);
     }
-
-    let results = run_candidates(&all_candidates, problem, options);
-    let total = results.len();
-
-    // Collect successful results, tracking last error for fallback.
-    let mut best: Option<ThreeDSolution> = None;
-    let mut last_error: Option<crate::BinPackingError> = None;
-
-    for result in results {
-        match result {
-            Ok(sol) => {
-                let is_better = best.as_ref().is_none_or(|b| sol.is_better_than(b));
-                if is_better {
-                    best = Some(sol);
-                }
-            }
-            Err(e) => {
-                last_error = Some(e);
-            }
-        }
-    }
-
-    match best {
-        Some(mut sol) => {
-            let winning_alg = sol.algorithm.clone();
-            sol.metrics
-                .notes
-                .push(format!("auto: tried {total} algorithms, best was {winning_alg}"));
-            Ok(sol)
-        }
-        None => Err(last_error.unwrap_or_else(|| {
-            crate::BinPackingError::Unsupported(
-                "auto: no candidate algorithms were run".to_string(),
-            )
-        })),
-    }
+    solve_portfolio::<true>(problem, options, lower)
 }
 
 type SolverFn = fn(&ThreeDProblem, &ThreeDOptions) -> Result<ThreeDSolution>;
 
-fn solve_auto_guillotine(
+fn solve_portfolio<const HYBRID: bool>(
     problem: &ThreeDProblem,
     options: &ThreeDOptions,
+    lower: u64,
 ) -> Result<ThreeDSolution> {
-    let candidates: Vec<SolverFn> = vec![
-        super::guillotine::solve_guillotine_3d,
-        super::guillotine::solve_guillotine_3d_best_short_side_fit,
-        super::guillotine::solve_guillotine_3d_best_long_side_fit,
-        super::guillotine::solve_guillotine_3d_shorter_leftover_axis,
-        super::guillotine::solve_guillotine_3d_longer_leftover_axis,
-        super::guillotine::solve_guillotine_3d_min_volume_split,
-        super::guillotine::solve_guillotine_3d_max_volume_split,
-        super::layer::solve_layer_building_guillotine,
-    ];
-
-    let total = candidates.len();
-    let results = run_candidates(&candidates, problem, options);
-
-    let mut best: Option<ThreeDSolution> = None;
-    let mut last_error: Option<crate::BinPackingError> = None;
-
-    for result in results {
-        match result {
-            Ok(sol) if sol.guillotine => {
-                if best.as_ref().is_none_or(|current| sol.is_better_than(current)) {
-                    best = Some(sol);
+    let candidates: &[SolverFn] = if options.guillotine_required {
+        &[
+            super::guillotine::solve_guillotine_3d,
+            super::guillotine::solve_guillotine_3d_best_short_side_fit,
+            super::guillotine::solve_guillotine_3d_best_long_side_fit,
+            super::guillotine::solve_guillotine_3d_shorter_leftover_axis,
+            super::guillotine::solve_guillotine_3d_longer_leftover_axis,
+            super::guillotine::solve_guillotine_3d_min_volume_split,
+            super::guillotine::solve_guillotine_3d_max_volume_split,
+            super::layer::solve_layer_building_guillotine,
+        ]
+    } else {
+        let all: &[SolverFn] = &[
+            super::extreme_points::solve_extreme_points,
+            super::extreme_points::solve_extreme_points_residual_space,
+            super::extreme_points::solve_extreme_points_contact_point,
+            super::guillotine::solve_guillotine_3d,
+            super::layer::solve_layer_building,
+            super::sorted::solve_first_fit_decreasing_volume,
+            super::multi_start::solve_multi_start,
+            super::local_search::solve_local_search,
+        ];
+        if options.multistart_runs > 0 { all } else { &all[..6] }
+    };
+    // With one stock type, a complete packing at the bound also settles
+    // waste and cost. Keep the original first winner even on exact ties.
+    let eligible = |s: &ThreeDSolution| !options.guillotine_required || s.guillotine;
+    // Compute the stronger bound at most once. If the first constructor
+    // leaves items behind, defer it until we have a complete packing.
+    let mut stronger = None;
+    let mut certify = |s: &mut ThreeDSolution| {
+        if lower == 0 || !s.unplaced.is_empty() {
+            return;
+        }
+        let count = s.bin_count as u64;
+        let bound = if HYBRID && count > lower {
+            *stronger
+                .get_or_insert_with(|| super::hybrid::strengthen::<true>(problem, lower, count))
+        } else {
+            lower
+        };
+        s.exact = count == bound;
+        s.lower_bound = Some(bound as f64);
+    };
+    let mut best = None;
+    let mut last_error = None;
+    let mut remaining = candidates;
+    if lower > 0 {
+        remaining = &candidates[1..];
+        match candidates[0](problem, options) {
+            Ok(mut s) if eligible(&s) => {
+                certify(&mut s);
+                if s.exact && s.unplaced.is_empty() {
+                    s.metrics.notes.push(format!(
+                        "auto: tried 1 algorithm, {} reached the bin count bound {}",
+                        s.algorithm, s.bin_count
+                    ));
+                    return Ok(s);
                 }
+                best = Some(s);
             }
-            Ok(_sol) => {}
-            Err(err) => last_error = Some(err),
+            Ok(_) => {}
+            Err(e) => last_error = Some(e),
         }
     }
-
-    match best {
-        Some(mut sol) => {
-            let winning_alg = sol.algorithm.clone();
-            sol.metrics.notes.push(format!(
-                "auto: tried {total} guillotine algorithms, best was {winning_alg}",
+    let mut tried = candidates.len();
+    if let Some(mut s) = super::patterns::candidate(problem, lower) {
+        tried += 1;
+        certify(&mut s);
+        if s.exact {
+            s.metrics.notes.push(format!(
+                "auto: tried 2 algorithms, slicing_patterns reached the bin count bound {}",
+                s.bin_count
             ));
-            Ok(sol)
+            return Ok(s);
         }
-        None => Err(last_error.unwrap_or_else(|| {
-            crate::BinPackingError::Unsupported(
-                "auto: no guillotine-compatible candidate succeeded".to_string(),
-            )
-        })),
+        if best.as_ref().is_none_or(|b| s.is_better_than(b)) {
+            best = Some(s);
+        }
     }
+    for result in run_candidates(remaining, problem, options) {
+        match result {
+            Ok(sol) if eligible(&sol) && best.as_ref().is_none_or(|b| sol.is_better_than(b)) => {
+                best = Some(sol);
+            }
+            Ok(_) => {}
+            Err(e) => last_error = Some(e),
+        }
+    }
+    let mut sol = best.ok_or_else(|| {
+        last_error.unwrap_or_else(|| {
+            crate::BinPackingError::Unsupported("auto: no compatible candidate succeeded".into())
+        })
+    })?;
+    certify(&mut sol);
+    let kind = if options.guillotine_required { "guillotine " } else { "" };
+    sol.metrics
+        .notes
+        .push(format!("auto: tried {} {kind}algorithms, best was {}", tried, sol.algorithm));
+    Ok(sol)
+}
+
+// For one side p of the repeated box, split residues on each axis into
+// frequent and rare (one fewer occurrence). Select one of each on every
+// axis. In this octet the bin's alternating sum is 1*1*1 = 1. Every box
+// contributes zero because it spans p on some axis, even after rotation.
+// At least one cell of even rare parity is empty. Across all octets a
+// hole in a class of size m covers 1/m of the octets. The smallest of
+// the four class sizes therefore bounds waste. A zero size is vacuous.
+fn residue_waste([w, h, d]: [u32; 3], p: u32) -> u64 {
+    let (x, y, z) = (w % p, h % p, d % p);
+    volume_u64(x, y, z)
+        .min(volume_u64(x, p - y, p - z))
+        .min(volume_u64(p - x, y, p - z))
+        .min(volume_u64(p - x, p - y, z))
+}
+
+// Compact each axis along the original separating precedences. Longest-path
+// coordinates are sums of permitted extents, hence multiples of their GCD.
+// Every pair retains a separating axis. Rounding the bin down to this lattice
+// therefore preserves feasibility, even for mixtures of different rotations.
+// With one fitting orientation the volume quotient is exactly the grid size.
+// At most six orientations, O(log(max dimension)) arithmetic, O(quantity) output.
+fn regular_grid(problem: &ThreeDProblem) -> Result<(Option<ThreeDSolution>, u64)> {
+    let ([bin], [demand]) = (problem.bins.as_slice(), problem.demands.as_slice()) else {
+        return Ok((None, 0));
+    };
+    if demand.quantity < 2 {
+        return Ok((None, 0));
+    }
+    let item = ItemInstance3D {
+        demand_index: 0,
+        name: demand.name.clone(),
+        width: demand.width,
+        height: demand.height,
+        depth: demand.depth,
+        allowed_rotations: demand.allowed_rotations,
+    };
+    let mut step = [0; 3];
+    let mut best = None;
+    let mut capacity = 0;
+    for (rotation, w, h, d) in item.orientations() {
+        let slots = volume_u64(bin.width / w, bin.height / h, bin.depth / d);
+        if slots == 0 {
+            continue;
+        }
+        for (a, mut b) in step.iter_mut().zip([w, h, d]) {
+            while b != 0 {
+                (*a, b) = (b, *a % b);
+            }
+        }
+        if slots > capacity {
+            capacity = slots;
+            best = Some((rotation, w, h, d));
+        }
+    }
+    let Some((rotation, width, height, depth)) = best else {
+        return Ok((None, 0));
+    };
+    let compact = [
+        bin.width - bin.width % step[0],
+        bin.height - bin.height % step[1],
+        bin.depth - bin.depth % step[2],
+    ];
+    let volume = volume_u64(compact[0], compact[1], compact[2]);
+    let unit = volume_u64(width, height, depth);
+    let mut upper = volume / unit;
+    if upper > capacity {
+        // Different periods may charge the same empty cells.
+        let waste = [width, height, depth].map(|p| residue_waste(compact, p));
+        upper = (volume - waste[0].max(waste[1]).max(waste[2])) / unit;
+        debug_assert!(capacity <= upper);
+    }
+    let lower = (demand.quantity as u64).div_ceil(upper);
+    let required = (demand.quantity as u64).div_ceil(capacity) as usize;
+    let used = required.min(bin.quantity.unwrap_or(required));
+    // An optimal bin count need not prove the best partial packing in a
+    // shortage. In that case require the grid to attain the capacity bound.
+    if required != lower as usize || (used < required && capacity < upper) {
+        return Ok((None, lower));
+    }
+    check_bin_count_cap(used.saturating_sub(1))?;
+    let across = bin.width / width;
+    let deep = bin.depth / depth;
+    let mut remaining = demand.quantity;
+    let mut layouts = Vec::with_capacity(used);
+    for _ in 0..used {
+        // A prefix of a grid splits into horizontal layers, rows, then boxes.
+        let count = capacity.min(remaining as u64) as u32;
+        let placements = (0..count)
+            .map(|index| Placement3D {
+                name: demand.name.clone(),
+                x: (index % across).saturating_mul(width),
+                y: (index / across / deep).saturating_mul(height),
+                z: (index / across % deep).saturating_mul(depth),
+                width,
+                height,
+                depth,
+                rotation,
+            })
+            .collect();
+        layouts.push((0, placements));
+        remaining -= count as usize;
+    }
+    let metrics = SolverMetrics3D {
+        iterations: 1,
+        notes: vec![format!(
+            "auto: tried 1 algorithm, regular_grid fits {capacity} per bin with upper bound {upper}"
+        )],
+        ..Default::default()
+    };
+    let mut solution = build_solution(
+        "regular_grid",
+        &problem.bins,
+        layouts,
+        vec![item; remaining],
+        metrics,
+        true,
+    )?;
+    if remaining == 0 {
+        solution.exact = true;
+        solution.lower_bound = Some(required as f64);
+    }
+    Ok((Some(solution), lower))
 }
 
 #[cfg(test)]
@@ -176,6 +317,112 @@ mod tests {
                 allowed_rotations: RotationMask3D::ALL,
             }],
         }
+    }
+
+    #[test]
+    fn repeated_grid_proves_nonidentity_rotation_and_partial_last_layer() {
+        use crate::three_d::{Rotation3D, common::placements_overlap};
+
+        let mut problem = simple_problem();
+        let bin = &mut problem.bins[0];
+        (bin.width, bin.height, bin.depth) = (15, 7, 11);
+        let demand = &mut problem.demands[0];
+        (demand.width, demand.height, demand.depth) = (3, 5, 7);
+        demand.allowed_rotations = RotationMask3D::ZXY;
+        demand.quantity = 9;
+        let options = ThreeDOptions { guillotine_required: true, ..Default::default() };
+        let sol = solve_auto(&problem, &options).expect("grid");
+        assert_eq!(sol.algorithm, "regular_grid");
+        assert!(sol.exact && sol.guillotine);
+        assert_eq!((sol.bin_count, sol.lower_bound), (2, Some(2.0)));
+        assert_eq!(sol.layouts[0].placements.len(), 8);
+        assert_eq!(sol.layouts[1].placements.len(), 1);
+        assert_eq!(sol.metrics.explored_states, 0);
+        for layout in &sol.layouts {
+            for (i, p) in layout.placements.iter().enumerate() {
+                assert_eq!(p.rotation, Rotation3D::Zxy);
+                assert_eq!((p.width, p.height, p.depth), (7, 3, 5));
+                assert!(p.x + p.width <= 15 && p.y + p.height <= 7 && p.z + p.depth <= 11);
+                assert!(layout.placements[..i].iter().all(|q| !placements_overlap(p, q)));
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_grid_tightens_volume_with_rotations_and_respects_inventory() {
+        let mut problem = simple_problem();
+        let bin = &mut problem.bins[0];
+        (bin.width, bin.height, bin.depth) = (7, 5, 2);
+        let demand = &mut problem.demands[0];
+        (demand.width, demand.height, demand.depth) = (4, 2, 2);
+        demand.quantity = 4;
+        // Raw volume allows four. The two fitting rotations compact to
+        // 6 × 4 × 2, where the better of the two grids holds exactly three.
+        let sol = solve_auto(&problem, &Default::default()).expect("rotatable grid");
+        assert!(sol.exact);
+        assert_eq!((sol.bin_count, sol.lower_bound), (2, Some(2.0)));
+        assert_eq!(sol.layouts[0].placements.len(), 3);
+
+        problem.bins[0].quantity = Some(1);
+        let partial = crate::three_d::solve_3d(problem, Default::default()).expect("shortage");
+        assert!(!partial.exact);
+        assert_eq!(partial.bin_count, 1);
+        assert_eq!(partial.unplaced.len(), 1);
+        assert_eq!(partial.bin_requirements[0].additional_quantity_needed, 1);
+    }
+
+    #[test]
+    fn periodic_holes_rule_out_seven_boxes_even_with_all_rotations() {
+        // 7*8*9 = 7*(3*4*6). With p=6 the four positive residue
+        // classes have sizes 6, 12, 30 and 60. Six boxes fit as 6x4x3.
+        let mut p = simple_problem();
+        let bin = &mut p.bins[0];
+        (bin.width, bin.height, bin.depth) = (7, 8, 9);
+        let d = &mut p.demands[0];
+        (d.width, d.height, d.depth, d.quantity) = (3, 4, 6, 13);
+        assert_eq!(residue_waste([7, 8, 9], 6), 6);
+        let s = solve_auto(&p, &Default::default()).expect("periodic grid");
+        assert_eq!(s.algorithm, "regular_grid");
+        assert_eq!((s.bin_count, s.lower_bound), (3, Some(3.0)));
+        assert!(s.exact && s.unplaced.is_empty());
+        assert_eq!(s.layouts[0].placements.len(), 6);
+    }
+
+    #[test]
+    fn repeated_grid_requires_a_proof_for_the_requested_inventory() {
+        let mut problem = simple_problem();
+        let bin = &mut problem.bins[0];
+        (bin.width, bin.height, bin.depth) = (8, 5, 1);
+        let demand = &mut problem.demands[0];
+        (demand.width, demand.height, demand.depth) = (3, 2, 1);
+        // Both grids hold four, but mixing rotations can hold six.
+        demand.quantity = 5;
+        assert!(regular_grid(&problem).expect("no count proof").0.is_none());
+        problem.demands[0].quantity = 7;
+        let sol = solve_auto(&problem, &Default::default()).expect("count proved");
+        assert!(sol.exact);
+        assert_eq!(sol.bin_count, 2);
+        problem.bins[0].quantity = Some(1);
+        assert!(regular_grid(&problem).expect("no capacity proof").0.is_none());
+    }
+
+    #[test]
+    fn repeated_grid_keeps_large_capacities_wide_and_checks_bin_cap_first() {
+        use crate::three_d::{MAX_BIN_COUNT_3D, MAX_DIMENSION_3D};
+
+        let mut problem = simple_problem();
+        let bin = &mut problem.bins[0];
+        bin.width = MAX_DIMENSION_3D;
+        bin.height = MAX_DIMENSION_3D;
+        bin.depth = MAX_DIMENSION_3D;
+        let demand = &mut problem.demands[0];
+        (demand.width, demand.height, demand.depth) = (1, 1, 1);
+        demand.quantity = 2;
+        let sol = solve_auto(&problem, &Default::default()).expect("more than u32 slots");
+        assert_eq!(sol.layouts[0].placements.len(), 2);
+        let mut problem = simple_problem();
+        problem.demands[0].quantity = MAX_BIN_COUNT_3D * 8 + 1;
+        assert!(matches!(regular_grid(&problem), Err(crate::BinPackingError::Unsupported(_))));
     }
 
     #[test]
@@ -266,3 +513,7 @@ mod tests {
         assert_eq!(first.unplaced.len(), second.unplaced.len());
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/volume_comparison.rs"]
+mod comparison;

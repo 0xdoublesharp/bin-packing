@@ -1,0 +1,131 @@
+//! Share the box slicing catalogue by lifting a sheet to unit depth.
+use crate::slicing::{self, Part};
+
+use super::{Placement2D, SolverMetrics2D, TwoDOptions, TwoDProblem, TwoDSolution, lower_bound_2d};
+
+/// Try repeated parts only when a complete layout could still save sheets.
+/// The two ordinary ensembles remain incumbents. In particular the pattern
+/// catalogue cannot certify a count for the unrestricted packing problem.
+pub(super) fn challenger(
+    problem: &TwoDProblem,
+    options: &TwoDOptions,
+    incumbent: Option<&TwoDSolution>,
+) -> Option<TwoDSolution> {
+    let [sheet] = problem.sheets.as_slice() else { return None };
+    let rows = &problem.demands;
+    if sheet.edge_kerf_relief
+        || !(2..=slicing::MAX_TYPES).contains(&rows.len())
+        || !(16..=4096).contains(&rows.iter().map(|d| d.quantity).sum::<usize>())
+    {
+        return None;
+    }
+    let mut limit = sheet.quantity.unwrap_or(usize::MAX);
+    if let Some(best) = incumbent.filter(|s| s.unplaced.is_empty()) {
+        limit = limit.min(best.sheet_count.saturating_sub(1));
+    }
+    let lower = lower_bound_2d(problem).ok()?;
+    if limit < lower {
+        return None;
+    }
+
+    // Padding both stock and parts on the trailing edges leaves no gap
+    // at the outside wall. Rotation preserves depth, so disjoint boxes
+    // must separate along x or y. Each cut projects to a guillotine cut.
+    let k = sheet.kerf;
+    let size = [sheet.width + k, sheet.height + k, 1];
+    let parts: Vec<_> = rows
+        .iter()
+        .map(|d| {
+            let (w, h) = (d.width + k, d.height + k);
+            let mut orientations = vec![([w, h, 1], false)];
+            if d.can_rotate && w != h {
+                orientations.push(([h, w, 1], true));
+            }
+            Part { quantity: d.quantity, orientations }
+        })
+        .collect();
+    let packing = slicing::pack(&parts, size, lower as u64, limit, |i, [x, y, _], rotated| {
+        let d = &rows[i];
+        let (width, height) = if rotated { (d.height, d.width) } else { (d.width, d.height) };
+        Placement2D { name: d.name.clone(), x, y, width, height, rotated }
+    })?;
+    let metrics = SolverMetrics2D {
+        iterations: packing.layouts.len(),
+        explored_states: packing.explored,
+        notes: packing
+            .sampled
+            .map(|n| format!("sampled {n} slicing patterns"))
+            .into_iter()
+            .collect(),
+    };
+    TwoDSolution::from_layouts(
+        "slicing_patterns",
+        true,
+        &problem.sheets,
+        packing.layouts,
+        Vec::new(),
+        metrics,
+        options.min_usable_side,
+    )
+    .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::two_d::{
+        RectDemand2D, Sheet2D, bounded_search::validate_solution, cut_plan::plan_cuts, solve_2d,
+        solve_auto_guillotine,
+    };
+
+    #[test]
+    fn unit_depth_cuts_save_a_sheet_and_keep_the_blade_gap() {
+        for k in [0, 1, 2] {
+            let mut p = TwoDProblem {
+                sheets: vec![Sheet2D {
+                    name: "sheet".into(),
+                    width: 30 - k,
+                    height: 24 - k,
+                    kerf: k,
+                    quantity: None,
+                    cost: 1.0,
+                    edge_kerf_relief: false,
+                }],
+                demands: [(19, 9, 11), (11, 16, 9), (10, 13, 13)]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (w, h, quantity))| RectDemand2D {
+                        name: i.to_string(),
+                        width: w - k,
+                        height: h - k,
+                        quantity,
+                        can_rotate: true,
+                    })
+                    .collect(),
+            };
+            let o = TwoDOptions { guillotine_required: true, seed: Some(13), ..Default::default() };
+            let old = solve_auto_guillotine(&p, &o).expect("original ensemble");
+            assert_eq!(old.sheet_count, 10);
+            for required in [true, false] {
+                let new =
+                    solve_2d(p.clone(), TwoDOptions { guillotine_required: required, ..o.clone() })
+                        .expect("auto");
+                assert_eq!(new.algorithm, "slicing_patterns");
+                assert!(new.guillotine && new.unplaced.is_empty());
+                assert_eq!(new.sheet_count, 9);
+                validate_solution(&p, &new).expect("orientation, inventory, kerf and geometry");
+                plan_cuts(&new, &Default::default()).expect("cuttable");
+                assert!(challenger(&p, &o, Some(&new)).is_none());
+            }
+            p.sheets[0].quantity = Some(9);
+            let tight = solve_2d(p.clone(), o.clone()).expect("last sheet");
+            assert!(tight.unplaced.is_empty());
+            validate_solution(&p, &tight).expect("stock cap");
+            p.sheets[0].quantity = Some(8);
+            assert!(challenger(&p, &o, None).is_none());
+            p.sheets[0].quantity = None;
+            p.sheets[0].edge_kerf_relief = true;
+            assert!(challenger(&p, &o, None).is_none());
+        }
+    }
+}

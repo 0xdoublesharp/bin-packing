@@ -11,18 +11,22 @@ mod auto;
 mod bounds;
 mod column;
 mod common;
+mod conditional;
 pub mod constrained;
 mod dblf;
 mod exact;
 mod extreme_points;
 mod grasp;
 mod guillotine;
+mod hybrid;
 mod layer;
 pub mod loading;
 mod local_search;
 mod model;
 mod multi_start;
 pub mod optimization;
+pub(crate) mod patterns;
+mod slabs;
 mod sorted;
 mod wall;
 
@@ -40,6 +44,9 @@ use crate::Result;
 /// [`ThreeDAlgorithm::Auto`] to let the solver try several strategies and return the
 /// best result.
 ///
+/// The solver expands up to 1,048,576 requested copies. Larger inputs
+/// return [`BinPackingError::Unsupported`](crate::BinPackingError::Unsupported).
+///
 /// # Errors
 ///
 /// Returns [`BinPackingError::InvalidInput`](crate::BinPackingError::InvalidInput) for
@@ -49,6 +56,7 @@ use crate::Result;
 pub fn solve_3d(problem: ThreeDProblem, options: ThreeDOptions) -> Result<ThreeDSolution> {
     problem.validate()?;
     problem.ensure_feasible_demands()?;
+    crate::check_expansion(problem.demands.iter().map(|d| d.quantity).sum())?;
     let mut solution = solve_3d_core(&problem, &options)?;
 
     if problem.bins.iter().any(|bin| bin.quantity.is_some()) {

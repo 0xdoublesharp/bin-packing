@@ -1,4 +1,4 @@
-//! Sequential, count-bound-aware selection of existing rectangular solvers.
+//! Sequential, count-bound-aware selection of rectangular solvers.
 //!
 //! This opt-in API can stop as soon as the minimum sheet count is certified.
 //! Such a certificate covers sheet count only: it does not prove that reusable
@@ -52,12 +52,12 @@ pub struct AdaptiveSolution2D {
     pub candidate_limit_reached: bool,
 }
 
-/// Run existing solvers sequentially, retaining the incumbent between calls.
+/// Try a certified construction first, then use any remaining budget
+/// for the ordinary constructors unless a count certificate stops the run.
 ///
 /// At most 4,096 pieces, 128 demand types and 32 stock types are accepted. The
 /// algorithm-call budget is deterministic; it is not a wall-clock deadline or a
-/// bound on the work inside an algorithm. Ordinary Auto and its complete ranking
-/// are unchanged. Unspecified seeds are fixed to zero for this explicit API.
+/// bound on the work inside an algorithm. Unspecified seeds are fixed to zero.
 ///
 /// # Errors
 /// Returns ordinary problem/feasibility errors, malformed-control errors, or the
@@ -94,7 +94,14 @@ pub fn solve_2d_adaptive(
             "requires beam width 1..=32, multistart runs 1..=64 and rotation search threshold at most 16",
         ));
     }
-    let lower_bound = lower_bound_2d(&problem)?;
+    problem.ensure_feasible_demands()?;
+    // Keeping the construction and its bound together makes continuing
+    // for better offcuts monotone, even with a one-candidate budget.
+    let mut best = super::structural_candidate(&problem, &options.solver).map(|(s, _)| s);
+    let lower_bound = match &best {
+        Some(solution) => solution.sheet_count,
+        None => lower_bound_2d(&problem)?,
+    };
     let algorithms: &[TwoDAlgorithm] = if options.solver.guillotine_required {
         &[
             TwoDAlgorithm::GuillotineBestShortSideFit,
@@ -120,13 +127,16 @@ pub fn solve_2d_adaptive(
             TwoDAlgorithm::RotationSearch,
         ]
     };
-    let mut best: Option<TwoDSolution> = None;
     let mut last_error = None;
-    let mut candidates_run = 0;
-    let mut explored_states = 0usize;
-    let mut iterations = 0usize;
-    let mut stopped_on_bound = false;
-    for &algorithm in algorithms.iter().take(options.max_candidates) {
+    let mut candidates_run = usize::from(best.is_some());
+    let available = candidates_run + algorithms.len();
+    let mut explored_states = best.as_ref().map_or(0, |s| s.metrics.explored_states);
+    let mut iterations = best.as_ref().map_or(0, |s| s.metrics.iterations);
+    let mut stopped_on_bound = options.stop_on_count_bound && best.is_some();
+    for &algorithm in algorithms {
+        if stopped_on_bound || candidates_run == options.max_candidates {
+            break;
+        }
         let solver_options = TwoDOptions {
             algorithm,
             seed: Some(options.solver.seed.unwrap_or(0)),
@@ -146,10 +156,8 @@ pub fn solve_2d_adaptive(
         let count_optimal = best.as_ref().is_some_and(|solution| {
             solution.unplaced.is_empty() && solution.sheet_count == lower_bound
         });
-        if options.stop_on_count_bound && count_optimal {
-            stopped_on_bound = candidates_run < algorithms.len();
-            break;
-        }
+        stopped_on_bound =
+            options.stop_on_count_bound && count_optimal && candidates_run < available;
     }
     let mut solution = best
         .ok_or_else(|| last_error.unwrap_or_else(|| invalid("solver", "no candidate succeeded")))?;
@@ -167,7 +175,7 @@ pub fn solve_2d_adaptive(
         stopped_on_bound,
         candidate_limit_reached: !stopped_on_bound
             && candidates_run == options.max_candidates
-            && candidates_run < algorithms.len(),
+            && candidates_run < available,
     })
 }
 
@@ -326,13 +334,21 @@ mod tests {
     fn adaptive_can_keep_searching_secondary_metrics() {
         let options =
             AdaptiveOptions2D { stop_on_count_bound: false, ..AdaptiveOptions2D::default() };
-        let problem = squares();
+        let mut problem = squares();
+        problem.sheets[0].height = 15;
+        problem.demands[0].width = 4;
+        problem.demands[0].height = 6;
+        problem.demands[0].quantity = 11;
+        let first = solve_2d_adaptive(problem.clone(), Default::default()).expect("count proof");
         let ordinary = solve_2d(problem.clone(), options.solver.clone()).expect("ordinary Auto");
         let result = solve_2d_adaptive(problem, options).expect("adaptive full ensemble");
+        assert_eq!(result.lower_bound, 3);
+        assert!(result.count_optimal);
+        assert!(!first.solution.is_better_than(&result.solution));
         assert_eq!(result.candidates_run, 11);
         assert!(!ordinary.is_better_than(&result.solution));
         assert!(!result.stopped_on_bound);
-        assert!(!result.candidate_limit_reached);
+        assert!(result.candidate_limit_reached);
     }
 
     #[test]

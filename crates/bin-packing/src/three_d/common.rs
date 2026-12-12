@@ -152,8 +152,7 @@ pub(crate) type BinPlacements = (usize, Vec<Placement3D>);
 /// # Errors
 ///
 /// Returns [`crate::BinPackingError::Unsupported`] if `bin_placements.len()`
-/// exceeds [`MAX_BIN_COUNT_3D`]. The cap is enforced here so every algorithm
-/// benefits from a single safety check.
+/// exceeds [`MAX_BIN_COUNT_3D`] or the total bin cost exceeds `f64::MAX`.
 pub(crate) fn build_solution(
     algorithm: impl Into<String>,
     bins: &[Bin3D],
@@ -198,7 +197,12 @@ pub(crate) fn build_solution(
 
     let bin_count = layouts.len();
     let total_waste_volume = layouts.iter().map(|layout| layout.waste_volume).sum();
-    let total_cost = layouts.iter().map(|layout| layout.cost).sum();
+    let total_cost: f64 = layouts.iter().map(|layout| layout.cost).sum();
+    if !total_cost.is_finite() {
+        return Err(crate::BinPackingError::Unsupported(
+            "total 3D bin cost exceeds f64::MAX".into(),
+        ));
+    }
 
     let mut unplaced_demands: Vec<BoxDemand3D> = unplaced
         .into_iter()

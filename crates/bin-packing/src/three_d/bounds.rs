@@ -16,10 +16,15 @@
 
 use super::model::ThreeDProblem;
 
-/// Maximum of at most 9^3 transformed-volume bounds. O(9^3 * demand types)
+/// Maximum of the conditional bound and at most 9^3 floor-scale bounds.
+/// O(9^3 * demand types)
 /// work, independent of demand quantity. Caller must have checked the exact
 /// backend's single-stock, uncapped, XYZ-only orientation restrictions.
 pub(super) fn geometric_lower_bound(problem: &ThreeDProblem) -> u64 {
+    floor_bound(problem).max(super::conditional::lower_bound(problem))
+}
+
+pub(super) fn floor_bound(problem: &ThreeDProblem) -> u64 {
     debug_assert_eq!(problem.bins.len(), 1);
     debug_assert!(problem.bins[0].quantity.is_none());
     debug_assert!(
@@ -27,9 +32,11 @@ pub(super) fn geometric_lower_bound(problem: &ThreeDProblem) -> u64 {
     );
     let bin = &problem.bins[0];
     let mut best = 0;
+    let y_scales = axis_scales(bin.height);
+    let z_scales = axis_scales(bin.depth);
     for x_scale in axis_scales(bin.width) {
-        for y_scale in axis_scales(bin.height) {
-            for z_scale in axis_scales(bin.depth) {
+        for &y_scale in &y_scales {
+            for &z_scale in &z_scales {
                 let capacity = u128::from(bin.width / x_scale)
                     * u128::from(bin.height / y_scale)
                     * u128::from(bin.depth / z_scale);

@@ -294,16 +294,28 @@ impl ItemInstance2D {
             .into_iter();
         primary.chain(rotated)
     }
+
+    /// Relief extends the cumulative placement bound only. The oriented
+    /// part itself must fit the physical stock selected for this copy.
+    pub(super) fn orientations_on<'a>(
+        &'a self,
+        sheet: &'a Sheet2D,
+    ) -> impl Iterator<Item = (u32, u32, bool)> + 'a {
+        self.orientations().filter(move |&(w, h, _)| w <= sheet.width && h <= sheet.height)
+    }
 }
 
-pub(crate) fn projected_fresh_sheet_fit_count(
+/// When there is only one stock, its projection cannot distinguish stocks.
+/// Use the strategy's own orientation ranking and skip the remaining-item scan.
+pub(super) fn projected_fresh_sheet_fit_count(
+    problem: &TwoDProblem,
     sheet: &Sheet2D,
     first_width: u32,
     first_height: u32,
     remaining_items: &[ItemInstance2D],
 ) -> usize {
     let (eff_w, eff_h) = effective_bounds(sheet);
-    if first_width > eff_w || first_height > eff_h {
+    if problem.sheets.len() == 1 || first_width > sheet.width || first_height > sheet.height {
         return 0;
     }
 
@@ -322,7 +334,7 @@ pub(crate) fn projected_fresh_sheet_fit_count(
             .iter()
             .enumerate()
             .flat_map(|(shelf_index, shelf)| {
-                item.orientations().filter_map(move |(width, height, _)| {
+                item.orientations_on(sheet).filter_map(move |(width, height, _)| {
                     let gap = if shelf.used_width == 0 { 0 } else { sheet.kerf };
                     (height <= shelf.height
                         && shelf.used_width.saturating_add(gap).saturating_add(width) <= eff_w)
@@ -353,8 +365,8 @@ pub(crate) fn projected_fresh_sheet_fit_count(
         let gap = if base_y == 0 { 0 } else { sheet.kerf };
         let y = base_y.saturating_add(gap);
         let new_shelf = item
-            .orientations()
-            .filter(|(width, height, _)| *width <= eff_w && y.saturating_add(*height) <= eff_h)
+            .orientations_on(sheet)
+            .filter(|(_, height, _)| y.saturating_add(*height) <= eff_h)
             .map(|(width, height, _)| {
                 (width, height, eff_w.saturating_sub(width), y.saturating_add(height))
             })
@@ -537,6 +549,13 @@ impl Rect {
         area_u64(self.width, self.height)
     }
 
+    pub(super) fn on_sheet_area(self, sheet: &Sheet2D) -> u64 {
+        area_u64(
+            self.width.min(sheet.width.saturating_sub(self.x)),
+            self.height.min(sheet.height.saturating_sub(self.y)),
+        )
+    }
+
     pub(crate) fn fits(self, width: u32, height: u32) -> bool {
         width <= self.width && height <= self.height
     }
@@ -561,6 +580,101 @@ impl Rect {
     }
 }
 
+/// Union of bounded rectangles in O(n log n) time and O(n) space.
+/// Each vertical edge updates one interval of a segment tree whose leaves
+/// are the strips between consecutive distinct y coordinates. The root
+/// gives the covered height for the next x slab, counting overlaps once.
+pub(super) fn union_area(rectangles: &[Rect]) -> u64 {
+    // Tiny free lists are common during constrained search.
+    match rectangles {
+        [] => return 0,
+        [a] => return a.area(),
+        [a, b] => {
+            let width =
+                a.x.saturating_add(a.width)
+                    .min(b.x.saturating_add(b.width))
+                    .saturating_sub(a.x.max(b.x));
+            let height =
+                a.y.saturating_add(a.height)
+                    .min(b.y.saturating_add(b.height))
+                    .saturating_sub(a.y.max(b.y));
+            return a.area() - area_u64(width, height) + b.area();
+        }
+        _ => {}
+    }
+
+    let mut events = Vec::with_capacity(rectangles.len() * 2);
+    let mut ys = Vec::with_capacity(rectangles.len() * 2);
+    for rect in rectangles {
+        let right = rect.x.saturating_add(rect.width);
+        let bottom = rect.y.saturating_add(rect.height);
+        if right == rect.x || bottom == rect.y {
+            continue;
+        }
+        ys.extend([rect.y, bottom]);
+        events.push((rect.x, rect.y, bottom, true));
+        events.push((right, rect.y, bottom, false));
+    }
+    if events.is_empty() {
+        return 0;
+    }
+    ys.sort_unstable();
+    ys.dedup();
+    events.sort_unstable_by_key(|event| event.0);
+    let leaves = (ys.len() - 1).next_power_of_two();
+    let mut tree = vec![Coverage::default(); 2 * leaves];
+    let mut total = 0u64;
+    let mut previous_x = 0;
+    for (x, start, end, entering) in events {
+        total += area_u64(x - previous_x, tree[1].length);
+        update_coverage(&mut tree, 1, &ys, start, end, entering);
+        previous_x = x;
+    }
+    total
+}
+
+#[derive(Clone, Copy, Default)]
+struct Coverage {
+    /// Active intervals that cover this node in full, tracked here
+    /// instead of descending to every leaf.
+    count: usize,
+    length: u32,
+}
+
+fn update_coverage(
+    tree: &mut [Coverage],
+    index: usize,
+    ys: &[u32],
+    start: u32,
+    end: u32,
+    entering: bool,
+) {
+    let last = ys.len() - 1;
+    if start <= ys[0] && ys[last] <= end {
+        if entering {
+            tree[index].count += 1;
+        } else {
+            // The closing edge visits exactly the same nodes as its opening edge.
+            tree[index].count -= 1;
+        }
+    } else {
+        let mid = last / 2;
+        if start < ys[mid] {
+            update_coverage(tree, index * 2, &ys[..=mid], start, end, entering);
+        }
+        if end > ys[mid] {
+            update_coverage(tree, index * 2 + 1, &ys[mid..], start, end, entering);
+        }
+    }
+    tree[index].length = if tree[index].count > 0 {
+        ys[last] - ys[0]
+    } else if last == 1 {
+        0
+    } else {
+        tree[index * 2].length + tree[index * 2 + 1].length
+    };
+}
+
 impl TwoDSolution {
     pub(crate) fn from_layouts(
         algorithm: impl Into<String>,
@@ -570,7 +684,7 @@ impl TwoDSolution {
         unplaced_items: Vec<ItemInstance2D>,
         metrics: SolverMetrics2D,
         min_usable_side: u32,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut computed_layouts = layouts
             .into_iter()
             .map(|(sheet_index, placements)| {
@@ -579,17 +693,13 @@ impl TwoDSolution {
                 let used_area = placements
                     .iter()
                     .map(|placement| {
-                        let on_sheet_w = placement
-                            .x
-                            .saturating_add(placement.width)
-                            .min(sheet.width)
-                            .saturating_sub(placement.x);
-                        let on_sheet_h = placement
-                            .y
-                            .saturating_add(placement.height)
-                            .min(sheet.height)
-                            .saturating_sub(placement.y);
-                        u64::from(on_sheet_w) * u64::from(on_sheet_h)
+                        Rect {
+                            x: placement.x,
+                            y: placement.y,
+                            width: placement.width,
+                            height: placement.height,
+                        }
+                        .on_sheet_area(sheet)
                     })
                     .sum::<u64>();
                 // In debug builds, fail loudly if a solver produced more used
@@ -605,8 +715,11 @@ impl TwoDSolution {
                 let waste_area = sheet_area.saturating_sub(used_area);
 
                 let kerf_area = super::kerf::kerf_area_for_layout(sheet, &placements);
-                let (largest_usable_drop_area, sum_sq_usable_drop_areas) =
-                    super::drops::usable_drop_metrics(sheet, &placements, min_usable_side);
+                let (largest_usable_drop_area, sum_sq_usable_drop_areas) = if waste_area == 0 {
+                    (0, 0)
+                } else {
+                    super::drops::usable_drop_metrics(sheet, &placements, min_usable_side)
+                };
                 SheetLayout2D {
                     sheet_name: sheet.name.clone(),
                     width: sheet.width,
@@ -629,9 +742,20 @@ impl TwoDSolution {
                 .then_with(|| left.sheet_name.cmp(&right.sheet_name))
         });
 
-        let total_waste_area = computed_layouts.iter().map(|layout| layout.waste_area).sum();
+        // The aggregate can exceed u64 even for a few dozen valid large
+        // sheets. Check the actual sum to keep exact-fill jobs admissible.
+        let total_waste_area = computed_layouts
+            .iter()
+            .try_fold(0_u64, |sum, layout| sum.checked_add(layout.waste_area))
+            .ok_or_else(|| {
+                BinPackingError::Unsupported("total sheet waste exceeds u64::MAX".into())
+            })?;
+        // Kerf is a subset of waste on every sheet.
         let total_kerf_area = computed_layouts.iter().map(|layout| layout.kerf_area).sum();
-        let total_cost = computed_layouts.iter().map(|layout| layout.cost).sum();
+        let total_cost: f64 = computed_layouts.iter().map(|layout| layout.cost).sum();
+        if !total_cost.is_finite() {
+            return Err(BinPackingError::Unsupported("total sheet cost exceeds f64::MAX".into()));
+        }
         let max_usable_drop_area = computed_layouts
             .iter()
             .map(|layout| layout.largest_usable_drop_area)
@@ -657,7 +781,7 @@ impl TwoDSolution {
             right_area.cmp(&left_area)
         });
 
-        Self {
+        Ok(Self {
             algorithm: algorithm.into(),
             guillotine,
             sheet_count: computed_layouts.len(),
@@ -669,7 +793,7 @@ impl TwoDSolution {
             layouts: computed_layouts,
             unplaced,
             metrics,
-        }
+        })
     }
 
     pub(crate) fn is_better_than(&self, other: &Self) -> bool {
@@ -773,6 +897,50 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn rectangle_unions_match_every_tiny_triple_on_a_cell_grid() {
+        fn grid(rectangles: &[Rect]) -> u64 {
+            let mut cells = [[false; 3]; 3];
+            for r in rectangles {
+                for row in &mut cells[r.y as usize..(r.y + r.height) as usize] {
+                    row[r.x as usize..(r.x + r.width) as usize].fill(true);
+                }
+            }
+            cells.into_iter().flatten().filter(|&occupied| occupied).count() as u64
+        }
+
+        let mut shapes = Vec::new();
+        for x in 0..3 {
+            for y in 0..3 {
+                for width in 1..=3 - x {
+                    for height in 1..=3 - y {
+                        shapes.push(Rect { x, y, width, height });
+                    }
+                }
+            }
+        }
+        assert_eq!(union_area(&[]), 0);
+        for (i, &a) in shapes.iter().enumerate() {
+            assert_eq!(union_area(&[a]), grid(&[a]));
+            for (j, &b) in shapes.iter().enumerate().skip(i) {
+                assert_eq!(union_area(&[a, b]), grid(&[a, b]));
+                for &c in &shapes[j..] {
+                    let triple = [a, b, c];
+                    assert_eq!(union_area(&triple), grid(&triple), "{triple:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn union_uses_physical_lengths_and_ignores_empty_edges() {
+        let outer = Rect { x: 0, y: 0, width: 1 << 30, height: 1 << 30 };
+        let inner = Rect { x: 50, y: 300, width: 40, height: 700 };
+        let empty = Rect { width: 0, ..outer };
+        assert_eq!(union_area(&[outer, inner, empty]), 1_u64 << 60);
+        assert_eq!(union_area(&[empty; 3]), 0);
     }
 
     #[test]
@@ -1092,7 +1260,8 @@ mod tests {
             ],
             SolverMetrics2D { iterations: 3, explored_states: 2, notes: vec!["test".to_string()] },
             0,
-        );
+        )
+        .expect("fixture totals must fit");
 
         assert_eq!(solution.layouts[0].sheet_name, "alpha");
         assert_eq!(solution.layouts[1].sheet_name, "beta");
@@ -1171,7 +1340,8 @@ mod tests {
             Vec::new(),
             SolverMetrics2D { iterations: 0, explored_states: 0, notes: Vec::new() },
             0,
-        );
+        )
+        .expect("fixture totals must fit");
 
         // Fewer unplaced beats more unplaced (primary key).
         let more_unplaced = TwoDSolution {
@@ -1317,7 +1487,8 @@ mod tests {
             Vec::new(),
             SolverMetrics2D { iterations: 0, explored_states: 0, notes: Vec::new() },
             0,
-        );
+        )
+        .expect("fixture totals must fit");
         assert_eq!(solution.layouts[0].kerf_area, 0);
         assert_eq!(solution.total_kerf_area, 0);
     }
@@ -1363,7 +1534,8 @@ mod tests {
             Vec::new(),
             SolverMetrics2D { iterations: 0, explored_states: 0, notes: Vec::new() },
             /* min_usable_side */ 0,
-        );
+        )
+        .expect("fixture totals must fit");
         assert_eq!(solution.layouts[0].largest_usable_drop_area, 0);
         assert_eq!(solution.layouts[0].sum_sq_usable_drop_areas, 0);
         assert_eq!(solution.max_usable_drop_area, 0);
@@ -1400,7 +1572,8 @@ mod tests {
             Vec::new(),
             SolverMetrics2D { iterations: 0, explored_states: 0, notes: Vec::new() },
             0,
-        );
+        )
+        .expect("fixture totals must fit");
         TwoDSolution {
             max_usable_drop_area: max_drop,
             total_sum_sq_usable_drop_areas: sum_sq,
@@ -1543,7 +1716,8 @@ mod tests {
             Vec::new(),
             SolverMetrics2D { iterations: 0, explored_states: 0, notes: Vec::new() },
             0,
-        );
+        )
+        .expect("fixture totals must fit");
 
         let layout = &solution.layouts[0];
         let sheet_area = u64::from(48_u32) * u64::from(10_u32);

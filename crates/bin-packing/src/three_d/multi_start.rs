@@ -47,7 +47,7 @@ pub(super) fn solve_multi_start(
     let base_seed = options.seed.unwrap_or(DEFAULT_SEED);
     let runs = options.multistart_runs.max(1);
 
-    let iteration_results = crate::parallel::par_map_indexed(runs, |run| {
+    let iteration_results = crate::parallel::ordered_runs(runs, |run| {
         let mut rng = SmallRng::seed_from_u64(crate::parallel::iteration_seed(base_seed, run));
         let mut trial_items = base_items.clone();
         trial_items.shuffle(&mut rng);

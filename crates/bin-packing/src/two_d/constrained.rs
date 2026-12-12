@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{ItemInstance2D, Rect};
+use super::model::{ItemInstance2D, Rect, union_area};
 use super::{Placement2D, SheetLayout2D, SolverMetrics2D, TwoDProblem, TwoDSolution};
 use crate::axis::{end_with_gap_at_most, fits_trimmed_axis};
 use crate::{BinPackingError, Result};
@@ -1518,31 +1518,6 @@ fn repair_capacity_insufficient(
         }
     }
     false
-}
-
-/// Exact union area by an x-slab sweep. O(F² log F) time, O(F) temporary memory.
-fn union_area(rectangles: &[Rect]) -> u64 {
-    let mut boundaries: Vec<_> =
-        rectangles.iter().flat_map(|rect| [rect.x, rect.x + rect.width]).collect();
-    boundaries.sort_unstable();
-    boundaries.dedup();
-    let mut total = 0u64;
-    for edge in boundaries.windows(2) {
-        let mut intervals: Vec<_> = rectangles
-            .iter()
-            .filter(|rect| rect.x <= edge[0] && rect.x + rect.width >= edge[1])
-            .map(|rect| (rect.y, rect.y + rect.height))
-            .collect();
-        intervals.sort_unstable();
-        let mut height = 0u64;
-        let mut cursor = 0;
-        for (start, end) in intervals {
-            height += u64::from(end.saturating_sub(cursor.max(start)));
-            cursor = cursor.max(end);
-        }
-        total += u64::from(edge[1] - edge[0]) * height;
-    }
-    total
 }
 
 type PlacementKey = (usize, u32, u32, u32, u32, bool);

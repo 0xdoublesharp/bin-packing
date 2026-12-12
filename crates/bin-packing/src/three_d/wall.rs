@@ -18,8 +18,8 @@ use super::model::{
     Bin3D, ItemInstance3D, Placement3D, Rotation3D, SolverMetrics3D, ThreeDOptions, ThreeDProblem,
     ThreeDSolution,
 };
-use crate::Result;
-use crate::two_d::{ItemInstance2D, Placement2D, TwoDAlgorithm, TwoDOptions, place_into_sheet};
+use crate::two_d::{ItemInstance2D, TwoDAlgorithm, TwoDOptions, place_into_sheet};
+use crate::{BinPackingError, Result};
 
 /// A pre-rotated item paired with the rotation that yields its maximum
 /// z-extent. The wall-building engine sorts the working set by
@@ -289,15 +289,14 @@ fn pack_single_bin(bin: &Bin3D, items: Vec<WallItem>) -> Result<(Vec<Placement3D
             }
         }
 
-        // Build the 2D item list. Names are preserved so placements can
-        // be mapped back to the originating 3D items; within a wall,
-        // every declared demand can only appear once per `ItemInstance3D`
-        // so name collisions reflect a single originating box.
+        // Candidate indices preserve source identity even when boxes
+        // have equal names and faces but different depths or rotations.
         let items_2d: Vec<ItemInstance2D> = candidates
             .iter()
-            .map(|wall_item| ItemInstance2D {
+            .enumerate()
+            .map(|(index, wall_item)| ItemInstance2D {
                 fixed_rotation: None,
-                name: wall_item.item.name.clone(),
+                name: index.to_string(),
                 width: wall_item.x_extent,
                 height: wall_item.y_extent,
                 // Wall-building fixes the rotation at bin-selection
@@ -314,30 +313,37 @@ fn pack_single_bin(bin: &Bin3D, items: Vec<WallItem>) -> Result<(Vec<Placement3D
             &TwoDOptions::default(),
         )?;
 
-        // Convert 2D placements back into 3D. The wall is anchored at
-        // `z = wall_z_offset` and its depth is `wall_depth`. The 2D step
-        // guarantees no rotation (we passed `can_rotate = false`), so
-        // `Placement2D.width == wall_item.x_extent` and likewise for
-        // height.
-        let (placed_names, unplaced_names) = partition_by_placement(&candidates, &placements_2d);
-
-        for (wall_item, placement_2d) in placed_names {
+        if placements_2d.is_empty() || placements_2d.len() + unplaced_2d.len() != candidates.len() {
+            return Err(BinPackingError::InvalidSolution {
+                reason: "wall backend produced an empty or incomplete layout".into(),
+            });
+        }
+        // Recover the placed boxes and leftovers in O(candidates) time.
+        let mut slots: Vec<_> = candidates.into_iter().map(Some).collect();
+        for p in placements_2d {
+            let wall_item = p
+                .name
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| slots.get_mut(index))
+                .and_then(Option::take)
+                .filter(|item| (item.x_extent, item.y_extent) == (p.width, p.height))
+                .ok_or_else(|| BinPackingError::InvalidSolution {
+                    reason: "wall backend returned a repeated or mismatched item".into(),
+                })?;
             bin_placements.push(Placement3D {
-                name: wall_item.item.name.clone(),
-                x: placement_2d.x,
-                y: placement_2d.y,
+                name: wall_item.item.name,
+                x: p.x,
+                y: p.y,
                 z: wall_z_offset,
-                width: placement_2d.width,
-                height: placement_2d.height,
+                width: p.width,
+                height: p.height,
                 depth: wall_item.z_extent,
                 rotation: wall_item.rotation,
             });
         }
 
-        // Items that the 2D solver failed to place go back into the
-        // working list for the next wall / next bin, together with the
-        // residual carried over from this wall.
-        let mut next_remaining: Vec<WallItem> = unplaced_names;
+        let mut next_remaining: Vec<WallItem> = slots.into_iter().flatten().collect();
         next_remaining.extend(residual);
         // Re-sort so the descending-by-z invariant holds for the next
         // wall even after residuals are reintroduced.
@@ -349,89 +355,11 @@ fn pack_single_bin(bin: &Bin3D, items: Vec<WallItem>) -> Result<(Vec<Placement3D
             a.item.demand_index.cmp(&b.item.demand_index)
         });
 
-        // Silence: `unplaced_2d` is strictly informational — every entry
-        // appears in the unplaced name list we computed above because
-        // `place_into_sheet` preserves the original item names when the
-        // solver returns without placing them. Debug-assert the two are
-        // consistent to catch drift if `place_into_sheet` ever changes.
-        debug_assert_eq!(
-            unplaced_2d.len() + placements_2d.len(),
-            candidates.len(),
-            "place_into_sheet accounting mismatch",
-        );
-
         remaining = next_remaining;
         wall_z_offset = wall_z_offset.saturating_add(wall_depth);
-
-        // If the 2D solver placed nothing from this wall, the wall
-        // itself contributed no boxes; advancing `wall_z_offset` would
-        // waste the remainder of the bin. Instead, break so the caller
-        // can open a fresh bin for the remaining items.
-        if !bin_placements
-            .iter()
-            .any(|placement| placement.z >= wall_z_offset.saturating_sub(wall_depth))
-        {
-            // This branch is unreachable in practice because
-            // `select_bin_for` guarantees at least one item fits the
-            // fresh bin, but leaving the explicit break here keeps the
-            // invariant obvious for future maintainers.
-            debug_assert!(false, "wall-building selected a bin that placed nothing");
-            break;
-        }
     }
 
     Ok((bin_placements, remaining))
-}
-
-/// Pair each placed 2D placement back to its originating [`WallItem`]
-/// and return the list of items the 2D solver dropped.
-///
-/// The pairing is name-driven: `place_into_sheet` preserves the
-/// `ItemInstance2D.name` on both the returned placements and the
-/// returned leftover list. Because we built the 2D input from a single
-/// candidate vector, each placement maps one-to-one to an unused
-/// candidate with a matching name.
-fn partition_by_placement(
-    candidates: &[WallItem],
-    placements_2d: &[Placement2D],
-) -> (Vec<(WallItem, Placement2D)>, Vec<WallItem>) {
-    let mut taken: Vec<bool> = vec![false; candidates.len()];
-    let mut placed: Vec<(WallItem, Placement2D)> = Vec::with_capacity(placements_2d.len());
-
-    for placement in placements_2d {
-        if let Some((idx, wall_item)) = candidates.iter().enumerate().find(|(idx, wall_item)| {
-            !taken[*idx]
-                && wall_item.item.name == placement.name
-                && wall_item.x_extent == placement.width
-                && wall_item.y_extent == placement.height
-        }) {
-            taken[idx] = true;
-            placed.push((wall_item.clone(), placement.clone()));
-        } else if let Some((idx, wall_item)) = candidates
-            .iter()
-            .enumerate()
-            .find(|(idx, wall_item)| !taken[*idx] && wall_item.item.name == placement.name)
-        {
-            // Fallback: dimensions didn't line up (should not happen
-            // because we passed `can_rotate = false`). Take the first
-            // name match anyway so we never silently drop a placement.
-            debug_assert!(
-                false,
-                "wall-building placement dimensions diverged from candidate: {}",
-                placement.name,
-            );
-            taken[idx] = true;
-            placed.push((wall_item.clone(), placement.clone()));
-        }
-    }
-
-    let leftover: Vec<WallItem> = candidates
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, wall_item)| if taken[idx] { None } else { Some(wall_item.clone()) })
-        .collect();
-
-    (placed, leftover)
 }
 
 #[cfg(test)]
@@ -452,6 +380,37 @@ mod tests {
             quantity: qty,
             allowed_rotations: RotationMask3D::ALL,
         }
+    }
+
+    #[test]
+    fn wall_building_keeps_duplicate_names_and_distinct_depths() {
+        let problem = ThreeDProblem {
+            bins: vec![sample_bin("b", 2, 1, 4)],
+            demands: [4, 3, 2]
+                .map(|depth| BoxDemand3D {
+                    name: "__item_0__".into(),
+                    width: 1,
+                    height: 1,
+                    depth,
+                    quantity: 1,
+                    allowed_rotations: RotationMask3D::XYZ,
+                })
+                .to_vec(),
+        };
+        let solution =
+            solve_wall_building(&problem, &ThreeDOptions::default()).expect("wall solve");
+        assert!(solution.unplaced.is_empty());
+        let mut depths: Vec<_> = solution
+            .layouts
+            .iter()
+            .flat_map(|b| &b.placements)
+            .map(|p| {
+                assert_eq!(p.name, "__item_0__");
+                p.depth
+            })
+            .collect();
+        depths.sort_unstable();
+        assert_eq!(depths, [2, 3, 4]);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cut_plan::{CutPlanError, Result};
 
-use super::model::{Placement2D, SheetLayout2D, TwoDSolution};
+use super::model::{Placement2D, Rect, SheetLayout2D, TwoDSolution, union_area};
 
 /// Preset cost model for a 2D cutting operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -159,7 +159,9 @@ pub struct CutPlanSolution2D {
 /// # Errors
 ///
 /// Returns [`CutPlanError::InvalidOptions`] if any cost override is
-/// negative, NaN, or infinite. Returns
+/// negative, NaN, or infinite, the aggregate cost overflows, or a placement
+/// overlaps another part, has invalid dimensions, or exceeds every
+/// possible edge allowance for the sheet. Returns
 /// [`CutPlanError::NonGuillotineNotCuttable`] if the preset requires a
 /// single-blade machine (table saw or panel saw) and any sheet layout
 /// is not guillotine-compatible.
@@ -172,6 +174,9 @@ pub fn plan_cuts(solution: &TwoDSolution, options: &CutPlanOptions2D) -> Result<
     for (index, layout) in solution.layouts.iter().enumerate() {
         let plan = plan_sheet(index, layout, options.preset, &effective_costs)?;
         total_cost += plan.total_cost;
+        if !total_cost.is_finite() {
+            return Err(CutPlanError::InvalidOptions("total cut cost exceeds f64::MAX".into()));
+        }
         sheet_plans.push(plan);
     }
 
@@ -184,46 +189,68 @@ fn plan_sheet(
     preset: CutPlanPreset2D,
     costs: &EffectiveCosts2D,
 ) -> Result<SheetCutPlan2D> {
-    // CNC router always uses per-placement outlines regardless of whether
-    // the layout is guillotine-compatible.  Single-blade machines (table
-    // saw / panel saw) require a guillotine layout.
+    // Serialized layouts can bypass the solver. Validate endpoints before
+    // either planner does coordinate arithmetic. Legacy edge relief can
+    // extend the region but cannot increase an individual part's dimensions.
+    if layout.width == 0 || layout.height == 0 {
+        return Err(CutPlanError::InvalidOptions(format!("empty sheet {index}")));
+    }
+    let mut region_w = layout.width;
+    let mut region_h = layout.height;
+    for p in &layout.placements {
+        let invalid = || {
+            CutPlanError::InvalidOptions(format!(
+                "invalid placement dimensions or endpoint on sheet {index} for `{}`",
+                p.name
+            ))
+        };
+        if p.width == 0 || p.height == 0 || p.width > layout.width || p.height > layout.height {
+            return Err(invalid());
+        }
+        region_w = region_w.max(p.x.checked_add(p.width).ok_or_else(invalid)?);
+        region_h = region_h.max(p.y.checked_add(p.height).ok_or_else(invalid)?);
+    }
+
+    // A legacy layout omits kerf. Any overhang sets a minimum possible
+    // kerf, which must fit the sheet and separate every pair of parts.
+    let gap = (region_w - layout.width).max(region_h - layout.height);
+    if u64::from(gap) * 2 >= u64::from(layout.width.min(layout.height))
+        || region_w.checked_add(gap).is_none()
+        || region_h.checked_add(gap).is_none()
+    {
+        return Err(CutPlanError::InvalidOptions(format!(
+            "impossible edge relief on sheet {index}"
+        )));
+    }
+    if layout.placements.len() > 1 {
+        let footprints: Vec<_> = layout
+            .placements
+            .iter()
+            .map(|p| Rect {
+                x: p.x,
+                y: p.y,
+                width: p.width.saturating_add(gap),
+                height: p.height.saturating_add(gap),
+            })
+            .collect();
+        let total: u128 = footprints.iter().map(|r| u128::from(r.area())).sum();
+        if u128::from(union_area(&footprints)) != total {
+            return Err(CutPlanError::InvalidOptions(format!(
+                "overlapping parts or missing kerf on sheet {index}"
+            )));
+        }
+    }
+
     if preset == CutPlanPreset2D::CncRouter {
         return Ok(emit_router_plan(index, layout, costs));
     }
 
-    // If any placement extends past the layout's declared width/height
-    // (because the source sheet had `edge_kerf_relief` enabled), expand the
-    // root region to enclose them; otherwise the cut-tree reconstructor
-    // would reject those placements as outside the region.
-    let region_w = layout
-        .placements
-        .iter()
-        .map(|p| p.x.saturating_add(p.width))
-        .max()
-        .unwrap_or(0)
-        .max(layout.width);
-    let region_h = layout
-        .placements
-        .iter()
-        .map(|p| p.y.saturating_add(p.height))
-        .max()
-        .unwrap_or(0)
-        .max(layout.height);
     let tree = reconstruct_cut_tree(&layout.placements, 0, 0, region_w, region_h);
     match tree {
         Some(tree) => {
             let mut steps = Vec::new();
             let mut counters = Counters::default();
-            let mut prev_axis: Option<CutAxis> = None;
-            let mut prev_position: Option<u32> = None;
-            emit_guillotine_steps(
-                &tree,
-                costs,
-                &mut steps,
-                &mut counters,
-                &mut prev_axis,
-                &mut prev_position,
-            );
+            emit_guillotine_steps(&tree, &mut steps, &mut counters);
             let total_cost = (counters.cuts as f64) * costs.cut_cost
                 + (counters.rotations as f64) * costs.rotate_cost
                 + (counters.fence_resets as f64) * costs.fence_reset_cost;
@@ -249,144 +276,101 @@ fn plan_sheet(
 // Cut-tree reconstruction
 // ---------------------------------------------------------------------------
 
-/// Internal node of a reconstructed guillotine cut tree.
+/// Nodes in preorder. An explicit work stack keeps both construction and
+/// destruction safe for long strips, where every cut removes one piece.
 #[derive(Debug)]
 enum CutTreeNode {
-    /// A region occupied by a single placement or a single piece of waste that
-    /// needs no further cutting.
     Leaf,
-    /// A region with no placements (waste / drop).
-    Empty,
-    /// A region split by a guillotine cut into two sub-regions.
-    Split {
-        /// Axis of the cut.
-        axis: CutAxis,
-        /// Coordinate of the cut along the axis.
-        position: u32,
-        /// The first (left / top) sub-region.
-        first: Box<CutTreeNode>,
-        /// The second (right / bottom) sub-region.
-        second: Box<CutTreeNode>,
-    },
+    Split { axis: CutAxis, position: u32 },
 }
 
-/// Try to reconstruct a guillotine cut tree for the placements inside the
-/// given region.  Returns `None` when no guillotine decomposition exists.
+/// Test slicing on the full, kerf-padded footprints before the solver
+/// removes their trailing margins to emit physical part dimensions.
+pub(super) fn is_slicing(placements: &[Placement2D], width: u32, height: u32) -> bool {
+    reconstruct_cut_tree(placements, 0, 0, width, height).is_some()
+}
+
+/// Partition borrowed placements in place. Only disjoint child slices stay
+/// live, so scratch space is O(n). Each region takes O(k log k) worst case
+/// for k parts. A row of n strips needs one sort and O(n) split work.
 fn reconstruct_cut_tree(
     placements: &[Placement2D],
     region_x: u32,
     region_y: u32,
     region_width: u32,
     region_height: u32,
-) -> Option<CutTreeNode> {
-    // Collect placements that are fully contained within this region.
-    let inside: Vec<&Placement2D> = placements
-        .iter()
-        .filter(|p| {
-            p.x >= region_x
-                && p.y >= region_y
-                && p.x + p.width <= region_x + region_width
-                && p.y + p.height <= region_y + region_height
-        })
-        .collect();
-
-    if inside.is_empty() {
-        return Some(CutTreeNode::Empty);
-    }
-
-    if inside.len() == 1 {
-        let only = inside[0];
-        // Exactly fills the region → leaf.
-        if only.x == region_x
-            && only.y == region_y
-            && only.width == region_width
-            && only.height == region_height
+) -> Option<Vec<CutTreeNode>> {
+    let mut parts: Vec<_> = placements.iter().collect();
+    let region = Rect { x: region_x, y: region_y, width: region_width, height: region_height };
+    let mut pending = vec![(region, parts.as_mut_slice(), None)];
+    let mut nodes = Vec::new();
+    while let Some((region, inside, sorted)) = pending.pop() {
+        if inside.is_empty()
+            || (inside.len() == 1
+                && inside[0].width == region.width
+                && inside[0].height == region.height)
         {
-            return Some(CutTreeNode::Leaf);
-        }
-        // Single placement doesn't fill the whole region; fall through to
-        // the general cut-finder which will find a cut separating it from
-        // the waste.
-    }
-
-    // Try vertical cuts at every candidate x coordinate.
-    let v_candidates = collect_vertical_candidates(&inside);
-    for cut_x in v_candidates {
-        if cut_x <= region_x || cut_x >= region_x + region_width {
+            nodes.push(CutTreeNode::Leaf);
             continue;
         }
-        // A placement touching the cut line (ending exactly at cut_x) is
-        // on the left; a placement starting at cut_x is on the right.
-        if inside.iter().all(|p| p.x + p.width <= cut_x || p.x >= cut_x) {
-            let first = reconstruct_cut_tree(
-                placements,
-                region_x,
-                region_y,
-                cut_x - region_x,
-                region_height,
-            )?;
-            let second = reconstruct_cut_tree(
-                placements,
-                cut_x,
-                region_y,
-                region_x + region_width - cut_x,
-                region_height,
-            )?;
-            return Some(CutTreeNode::Split {
-                axis: CutAxis::Vertical,
-                position: cut_x,
-                first: Box::new(first),
-                second: Box::new(second),
-            });
+        let (axis, position, pivot) = first_cut(inside, region, CutAxis::Vertical, sorted)
+            .or_else(|| first_cut(inside, region, CutAxis::Horizontal, Some(CutAxis::Vertical)))?;
+        let (mut first, mut second) = (region, region);
+        match axis {
+            CutAxis::Vertical => {
+                first.width = position - region.x;
+                second.x = position;
+                second.width -= first.width;
+            }
+            CutAxis::Horizontal => {
+                first.height = position - region.y;
+                second.y = position;
+                second.height -= first.height;
+            }
         }
+        let (left, right) = inside.split_at_mut(pivot);
+        nodes.push(CutTreeNode::Split { axis, position });
+        pending.push((second, right, Some(axis)));
+        pending.push((first, left, Some(axis)));
     }
-
-    // Try horizontal cuts at every candidate y coordinate.
-    let h_candidates = collect_horizontal_candidates(&inside);
-    for cut_y in h_candidates {
-        if cut_y <= region_y || cut_y >= region_y + region_height {
-            continue;
-        }
-        if inside.iter().all(|p| p.y + p.height <= cut_y || p.y >= cut_y) {
-            let first = reconstruct_cut_tree(
-                placements,
-                region_x,
-                region_y,
-                region_width,
-                cut_y - region_y,
-            )?;
-            let second = reconstruct_cut_tree(
-                placements,
-                region_x,
-                cut_y,
-                region_width,
-                region_y + region_height - cut_y,
-            )?;
-            return Some(CutTreeNode::Split {
-                axis: CutAxis::Horizontal,
-                position: cut_y,
-                first: Box::new(first),
-                second: Box::new(second),
-            });
-        }
-    }
-
-    // No valid guillotine cut found.
-    None
+    Some(nodes)
 }
 
-fn collect_vertical_candidates(placements: &[&Placement2D]) -> Vec<u32> {
-    let mut out: Vec<u32> = placements.iter().flat_map(|p| [p.x, p.x + p.width]).collect();
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
-fn collect_horizontal_candidates(placements: &[&Placement2D]) -> Vec<u32> {
-    let mut out: Vec<u32> = placements.iter().flat_map(|p| [p.y, p.y + p.height]).collect();
-    out.sort_unstable();
-    out.dedup();
-    out
+/// Find the earliest clear cut. Every edge strictly inside the first
+/// connected run of overlapping projections crosses at least one part.
+/// Touching endpoints are separable. A leading waste strip comes first.
+fn first_cut(
+    parts: &mut [&Placement2D],
+    region: Rect,
+    axis: CutAxis,
+    sorted: Option<CutAxis>,
+) -> Option<(CutAxis, u32, usize)> {
+    let (start, length) = match axis {
+        CutAxis::Vertical => (region.x, region.width),
+        CutAxis::Horizontal => (region.y, region.height),
+    };
+    let span = |p: &Placement2D| match axis {
+        CutAxis::Vertical => (p.x, p.width),
+        CutAxis::Horizontal => (p.y, p.height),
+    };
+    if sorted != Some(axis) {
+        parts.sort_unstable_by_key(|p| span(p).0);
+    }
+    let (low, extent) = span(parts.first()?);
+    if low > start {
+        return Some((axis, low, 0));
+    }
+    let mut edge = low.saturating_add(extent);
+    let mut pivot = 1;
+    for part in &parts[1..] {
+        let (low, extent) = span(part);
+        if low >= edge {
+            break;
+        }
+        edge = edge.max(low.saturating_add(extent));
+        pivot += 1;
+    }
+    (edge < start.saturating_add(length)).then_some((axis, edge, pivot))
 }
 
 // ---------------------------------------------------------------------------
@@ -411,43 +395,26 @@ struct Counters {
 /// previous emitted cut **on the same axis** (a `Rotate` resets fence
 /// tracking, so no `FenceReset` is emitted immediately after a `Rotate`).
 fn emit_guillotine_steps(
-    node: &CutTreeNode,
-    costs: &EffectiveCosts2D,
+    nodes: &[CutTreeNode],
     steps: &mut Vec<CutStep2D>,
     counters: &mut Counters,
-    prev_axis: &mut Option<CutAxis>,
-    prev_position: &mut Option<u32>,
 ) {
-    match node {
-        CutTreeNode::Leaf | CutTreeNode::Empty => {
-            // No cuts inside a leaf or empty region.
-        }
-        CutTreeNode::Split { axis, position, first, second } => {
-            let rotated = if let Some(prev) = *prev_axis { prev != *axis } else { false };
-
-            if rotated {
+    let mut previous = None;
+    for node in nodes {
+        let CutTreeNode::Split { axis, position } = *node else { continue };
+        if let Some((last_axis, last_position)) = previous {
+            if last_axis != axis {
                 steps.push(CutStep2D::Rotate);
                 counters.rotations += 1;
-                // After a Rotate the fence position context resets; do NOT
-                // emit a FenceReset for the first cut on the new axis.
-                *prev_position = None;
-            } else if let Some(prev) = *prev_position
-                && prev != *position
-            {
-                steps.push(CutStep2D::FenceReset { new_position: *position });
+            } else if last_position != position {
+                steps.push(CutStep2D::FenceReset { new_position: position });
                 counters.fence_resets += 1;
             }
-
-            steps.push(CutStep2D::Cut { axis: *axis, position: *position });
-            counters.cuts += 1;
-            *prev_axis = Some(*axis);
-            *prev_position = Some(*position);
-
-            emit_guillotine_steps(first, costs, steps, counters, prev_axis, prev_position);
-            emit_guillotine_steps(second, costs, steps, counters, prev_axis, prev_position);
         }
+        steps.push(CutStep2D::Cut { axis, position });
+        counters.cuts += 1;
+        previous = Some((axis, position));
     }
-    let _ = costs; // cost already counted via counters
 }
 
 // ---------------------------------------------------------------------------
@@ -702,6 +669,76 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn legacy_plans_reject_overflow_before_emitting_steps() {
+        let problem = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "stock".into(),
+                width: 10,
+                height: 10,
+                cost: 1.0,
+                quantity: None,
+                kerf: 0,
+                edge_kerf_relief: false,
+            }],
+            demands: vec![RectDemand2D {
+                name: "part".into(),
+                width: 4,
+                height: 4,
+                quantity: 1,
+                can_rotate: false,
+            }],
+        };
+        let mut solution = solve_2d(
+            problem,
+            TwoDOptions { algorithm: TwoDAlgorithm::MaxRects, ..Default::default() },
+        )
+        .expect("valid placement");
+        let expensive = CutPlanOptions2D { cut_cost: Some(f64::MAX), ..Default::default() };
+        assert!(matches!(plan_cuts(&solution, &expensive), Err(CutPlanError::InvalidOptions(_))));
+        let part = solution.layouts[0].placements[0].clone();
+        for preset in [CutPlanPreset2D::TableSaw, CutPlanPreset2D::CncRouter] {
+            let options = CutPlanOptions2D { preset, ..Default::default() };
+            for x in [u32::MAX, 999] {
+                solution.layouts[0].placements[0].x = x;
+                assert!(matches!(
+                    plan_cuts(&solution, &options),
+                    Err(CutPlanError::InvalidOptions(_))
+                ));
+            }
+            solution.layouts[0].placements = vec![part.clone(), part.clone()];
+            assert!(matches!(plan_cuts(&solution, &options), Err(CutPlanError::InvalidOptions(_))));
+            solution.layouts[0].placements.truncate(1);
+        }
+    }
+
+    #[test]
+    fn long_strip_uses_bounded_call_stack_and_preserves_cut_order() {
+        let parts = (0..16_384)
+            .rev()
+            .map(|x| Placement2D {
+                x,
+                y: 0,
+                width: 1,
+                height: 1,
+                name: String::new(),
+                rotated: false,
+            })
+            .collect::<Vec<_>>();
+        let tree = reconstruct_cut_tree(&parts, 0, 0, 16_384, 1).expect("strip");
+        let mut steps = Vec::new();
+        let mut counters = Counters::default();
+        emit_guillotine_steps(&tree, &mut steps, &mut counters);
+        assert_eq!(counters.cuts, 16_383);
+        assert_eq!(counters.fence_resets, 16_382);
+        assert_eq!(counters.rotations, 0);
+        let cuts = steps.into_iter().filter_map(|step| match step {
+            CutStep2D::Cut { axis: CutAxis::Vertical, position } => Some(position),
+            _ => None,
+        });
+        assert!(cuts.eq(1..16_384));
+    }
+
+    #[test]
     fn single_placement_full_sheet_needs_no_cuts() {
         let problem = TwoDProblem {
             sheets: vec![Sheet2D {
@@ -792,7 +829,8 @@ mod tests {
             Vec::new(),
             SolverMetrics2D { iterations: 0, explored_states: 0, notes: Vec::new() },
             0,
-        );
+        )
+        .expect("fixture totals must fit");
         let options =
             CutPlanOptions2D { preset: CutPlanPreset2D::TableSaw, ..CutPlanOptions2D::default() };
         let result = plan_cuts(&pinwheel, &options);
@@ -835,7 +873,8 @@ mod tests {
             Vec::new(),
             SolverMetrics2D { iterations: 0, explored_states: 0, notes: Vec::new() },
             0,
-        );
+        )
+        .expect("fixture totals must fit");
         let options =
             CutPlanOptions2D { preset: CutPlanPreset2D::CncRouter, ..CutPlanOptions2D::default() };
         let plan = plan_cuts(&solution, &options).expect("CNC router should handle non-guillotine");
@@ -940,7 +979,11 @@ mod tests {
         // region lies entirely on one side of the cut. Walk the tree and
         // verify the predicate directly; this guards against a future
         // refactor that accidentally weakens `reconstruct_cut_tree`.
-        fn check(node: &CutTreeNode, placements: &[&Placement2D], region: (u32, u32, u32, u32)) {
+        fn check(
+            nodes: &mut std::slice::Iter<'_, CutTreeNode>,
+            placements: &[&Placement2D],
+            region: (u32, u32, u32, u32),
+        ) {
             let (rx, ry, rw, rh) = region;
             let inside: Vec<&&Placement2D> = placements
                 .iter()
@@ -948,7 +991,7 @@ mod tests {
                     p.x >= rx && p.y >= ry && p.x + p.width <= rx + rw && p.y + p.height <= ry + rh
                 })
                 .collect();
-            if let CutTreeNode::Split { axis, position, first, second } = node {
+            if let CutTreeNode::Split { axis, position } = nodes.next().expect("node in preorder") {
                 for p in &inside {
                     match axis {
                         CutAxis::Vertical => assert!(
@@ -971,12 +1014,12 @@ mod tests {
                 }
                 match axis {
                     CutAxis::Vertical => {
-                        check(first, placements, (rx, ry, *position - rx, rh));
-                        check(second, placements, (*position, ry, rx + rw - *position, rh));
+                        check(nodes, placements, (rx, ry, *position - rx, rh));
+                        check(nodes, placements, (*position, ry, rx + rw - *position, rh));
                     }
                     CutAxis::Horizontal => {
-                        check(first, placements, (rx, ry, rw, *position - ry));
-                        check(second, placements, (rx, *position, rw, ry + rh - *position));
+                        check(nodes, placements, (rx, ry, rw, *position - ry));
+                        check(nodes, placements, (rx, *position, rw, ry + rh - *position));
                     }
                 }
             }
@@ -1063,7 +1106,9 @@ mod tests {
                 let tree = reconstruct_cut_tree(&layout.placements, 0, 0, region_w, region_h)
                     .expect("guillotine solver should produce reconstructable tree");
                 let placements: Vec<&Placement2D> = layout.placements.iter().collect();
-                check(&tree, &placements, (0, 0, region_w, region_h));
+                let mut nodes = tree.iter();
+                check(&mut nodes, &placements, (0, 0, region_w, region_h));
+                assert!(nodes.next().is_none());
             }
         }
     }

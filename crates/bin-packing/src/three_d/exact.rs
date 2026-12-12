@@ -1,8 +1,7 @@
 //! Restricted Martello-Pisinger-Vigo branch-and-bound exact backend for 3D
 //! bin packing.
 //!
-//! This solver is the only 3D algorithm that sets
-//! [`ThreeDSolution::exact`] = `true` and populates
+//! This solver can certify [`ThreeDSolution::exact`] and computes
 //! [`ThreeDSolution::lower_bound`] from integer conservative-scale bounds. It is
 //! restricted to a narrow class of inputs (see
 //! [`solve_branch_and_bound`]): a single uncapped bin type and demands
@@ -19,13 +18,11 @@
 //! with `exact = false` and the lower bound still populated. Exhausting the
 //! restricted placement search alone does not prove count optimality.
 
-use std::collections::BTreeSet;
-
-use super::common::{build_solution, volume_u64};
-use super::extreme_points::{BinState, ExtremePointsScoring, try_place_into_bin};
+use super::common::{BinPlacements, build_solution, check_bin_count_cap, volume_u64};
+use super::extreme_points::{BinState, ExtremePointsScoring, PlacementChange, try_place_into_bin};
 use super::model::{
-    ItemInstance3D, Placement3D, RotationMask3D, SolverMetrics3D, ThreeDOptions, ThreeDProblem,
-    ThreeDSolution,
+    ItemInstance3D, MAX_BIN_COUNT_3D, RotationMask3D, SolverMetrics3D, ThreeDOptions,
+    ThreeDProblem, ThreeDSolution,
 };
 use crate::{BinPackingError, Result};
 
@@ -47,7 +44,7 @@ use crate::{BinPackingError, Result};
 /// # Algorithm
 ///
 /// 1. Compute integer conservative-scale bounds, including the volume
-///    bound and the fat-item bound, with at most nine scales per axis.
+///    bound, an item-specific scale, and up to nine floor scales per axis.
 ///    Each scale preserves disjoint interval-chain capacity. Products of
 ///    the three scales therefore bound the load of a feasible bin.
 /// 2. Report the strongest transformed-volume bound as `lower_bound`.
@@ -61,7 +58,8 @@ use crate::{BinPackingError, Result};
 /// 5. Track the incumbent by minimum bin count. When the incumbent
 ///    matches the lower bound the search short-circuits with `exact = true`.
 /// 6. When `branch_and_bound_node_limit` expanded nodes is reached the
-///    search stops and returns the incumbent with `exact = false`.
+///    search stops. The incumbent or fallback still certifies optimality
+///    if its count matches the bound.
 ///    `metrics.branch_and_bound_nodes` records the number of nodes
 ///    expanded.
 ///
@@ -88,6 +86,29 @@ pub(super) fn solve_branch_and_bound(
         )));
     }
 
+    // The conservative scales include the identity volume bound and the
+    // all-axes greater-than-half bound, plus bounded k-slot refinements.
+    solve_at_bound(problem, options, super::bounds::geometric_lower_bound(problem))
+}
+
+#[cfg(test)]
+pub(super) fn floor_control(
+    problem: &ThreeDProblem,
+    options: &ThreeDOptions,
+) -> Result<ThreeDSolution> {
+    solve_at_bound(problem, options, super::bounds::floor_bound(problem))
+}
+fn solve_at_bound(
+    problem: &ThreeDProblem,
+    options: &ThreeDOptions,
+    l2: u64,
+) -> Result<ThreeDSolution> {
+    if l2 > MAX_BIN_COUNT_3D as u64 {
+        return Err(BinPackingError::Unsupported(format!(
+            "3D bin count cap exceeded: lower bound {l2}, MAX_BIN_COUNT_3D = {MAX_BIN_COUNT_3D}"
+        )));
+    }
+
     // Expanded item list, sorted by decreasing volume to drive the
     // branch order "largest unplaced first" used by MPV.
     let mut items = problem.expanded_items();
@@ -96,10 +117,6 @@ pub(super) fn solve_branch_and_bound(
         let rhs = volume_u64(b.width, b.height, b.depth);
         rhs.cmp(&lhs)
     });
-
-    // The conservative scales include the identity volume bound and the
-    // all-axes greater-than-half bound, plus bounded k-slot refinements.
-    let l2 = super::bounds::geometric_lower_bound(problem);
 
     // Depth-first branch-and-bound search.
     let node_limit = options.branch_and_bound_node_limit;
@@ -112,15 +129,15 @@ pub(super) fn solve_branch_and_bound(
         l2,
         reached_limit: false,
     };
-    search.dfs(0, Vec::new());
+    search.dfs();
 
     let SearchContext { nodes_expanded, incumbent, reached_limit, .. } = search;
 
     // If no feasible incumbent was found (e.g. the node budget was
     // exhausted before *any* complete leaf), fall back to a greedy
     // sequential placement with the same branching rule so we can at
-    // least return a valid solution with `exact = false`.
-    let final_states = match incumbent {
+    // least return a valid solution, possibly one that matches the bound.
+    let bin_placements = match incumbent {
         Some(states) => states,
         None => greedy_fallback(problem, &items)?,
     };
@@ -137,8 +154,6 @@ pub(super) fn solve_branch_and_bound(
         )],
     };
 
-    let bin_placements: Vec<(usize, Vec<Placement3D>)> =
-        final_states.into_iter().map(|state| (state.bin_index, state.placements)).collect();
     let bin_count = bin_placements.len() as u64;
 
     let mut solution = build_solution(
@@ -150,7 +165,7 @@ pub(super) fn solve_branch_and_bound(
         false,
     )?;
     // Override the two fields the exact backend owns end-to-end.
-    solution.exact = !reached_limit && bin_count == l2;
+    solution.exact = bin_count == l2;
     solution.lower_bound = Some(l2 as f64);
     Ok(solution)
 }
@@ -165,158 +180,77 @@ struct SearchContext<'a> {
     items: &'a [ItemInstance3D],
     node_limit: usize,
     nodes_expanded: usize,
-    incumbent: Option<Vec<CloneableBinState>>,
+    incumbent: Option<Vec<BinPlacements>>,
     l2: u64,
     reached_limit: bool,
 }
 
 impl SearchContext<'_> {
-    /// Whether the search has already found a provably optimal solution.
-    fn is_proven_optimal(&self) -> bool {
-        matches!(&self.incumbent, Some(states) if (states.len() as u64) == self.l2)
-    }
-
-    /// Whether the node budget is exhausted.
-    fn budget_exhausted(&self) -> bool {
-        self.nodes_expanded >= self.node_limit
-    }
-
-    /// Record a new incumbent if it improves the best known bin count.
-    fn record_incumbent(&mut self, states: &[CloneableBinState]) {
-        let bin_count = states.len();
-        let better = match &self.incumbent {
-            None => true,
-            Some(current) => bin_count < current.len(),
-        };
-        if better {
-            self.incumbent = Some(states.to_vec());
-        }
-    }
-
-    /// Depth-first exploration starting at item index `item_index` with
-    /// the bin states accumulated so far.
-    fn dfs(&mut self, item_index: usize, states: Vec<CloneableBinState>) {
-        if self.is_proven_optimal() {
-            return;
-        }
-        if self.budget_exhausted() {
-            self.reached_limit = true;
-            return;
-        }
-
-        // Prune: if we already have an incumbent at least as good as the
-        // current bin count, no extension of this branch can beat it.
-        if let Some(current) = &self.incumbent
-            && states.len() >= current.len()
-        {
-            return;
-        }
-
-        // Leaf: all items placed. Record the incumbent.
-        if item_index >= self.items.len() {
-            self.record_incumbent(&states);
-            return;
-        }
-
-        // Count this as an expanded node.
-        self.nodes_expanded = self.nodes_expanded.saturating_add(1);
-
-        let item = &self.items[item_index];
+    /// Keep one live packing and a heap-backed undo log instead of recursing
+    /// once per item. Each step records one bin index and at most three new
+    /// anchors. Auxiliary space is linear in depth, and only improvements
+    /// copy placements. Branch order remains existing bins, then a fresh bin.
+    fn dfs(&mut self) {
+        let mut states: Vec<BinState> = Vec::new();
+        let mut path: Vec<(usize, PlacementChange)> = Vec::new();
+        let mut next_bin = 0;
         let bin = &self.problem.bins[0];
-
-        // Branch 1..N: place the item into each existing open bin, if
-        // the EP engine admits a placement.
-        for bin_position in 0..states.len() {
-            if self.is_proven_optimal() || self.budget_exhausted() {
-                break;
+        let scoring = ExtremePointsScoring::VolumeFitResidual;
+        loop {
+            let best_count = self.incumbent.as_ref().map_or(MAX_BIN_COUNT_3D + 1, Vec::len);
+            if states.len() < best_count {
+                if path.len() == self.items.len() {
+                    self.incumbent = Some(
+                        states
+                            .iter()
+                            .map(|state| (state.bin_index, state.placements.clone()))
+                            .collect(),
+                    );
+                    if states.len() as u64 == self.l2 {
+                        return;
+                    }
+                } else {
+                    // Only entering a new non-leaf node consumes budget.
+                    // Resuming siblings and recording completed leaves are free.
+                    if next_bin == 0 {
+                        if self.nodes_expanded >= self.node_limit {
+                            self.reached_limit = true;
+                            return;
+                        }
+                        self.nodes_expanded += 1;
+                    }
+                    let item = &self.items[path.len()];
+                    if let Some(step) =
+                        states.iter_mut().enumerate().skip(next_bin).find_map(|(i, state)| {
+                            try_place_into_bin(state, bin, item, scoring).map(|change| (i, change))
+                        })
+                    {
+                        path.push(step);
+                        next_bin = 0;
+                        continue;
+                    }
+                    if next_bin <= states.len() && states.len() + 1 < best_count {
+                        let mut fresh = BinState::new(0);
+                        if let Some(change) = try_place_into_bin(&mut fresh, bin, item, scoring) {
+                            path.push((states.len(), change));
+                            states.push(fresh);
+                            next_bin = 0;
+                            continue;
+                        }
+                    }
+                }
             }
-            let mut child_states = clone_states(&states);
-            let child = &mut child_states[bin_position];
-            let mut working: BinState = child.to_bin_state();
-            if try_place_into_bin(&mut working, bin, item, ExtremePointsScoring::VolumeFitResidual)
-                .is_some()
-            {
-                *child = CloneableBinState::from_bin_state(&working);
-                self.dfs(item_index + 1, child_states);
+            let Some((index, change)) = path.pop() else {
+                return;
+            };
+            states[index].undo(change);
+            if states[index].placements.is_empty() {
+                debug_assert_eq!(index + 1, states.len());
+                states.pop();
             }
-        }
-
-        if self.is_proven_optimal() || self.budget_exhausted() {
-            if self.budget_exhausted() {
-                self.reached_limit = true;
-            }
-            return;
-        }
-
-        // Branch N+1: open a new bin and place the item there. Since we
-        // already vetted `ensure_feasible_demands` upstream and the
-        // single-rotation restriction, a fresh bin must accept the item
-        // when it fits — otherwise the problem would have been rejected
-        // as infeasible. Guard defensively anyway.
-        let new_bin_count = states.len() + 1;
-        // Prune: a new bin can only improve things if the resulting
-        // count is still strictly better than the incumbent.
-        let prune_new_bin = matches!(
-            &self.incumbent,
-            Some(current) if new_bin_count >= current.len()
-        );
-        if prune_new_bin {
-            return;
-        }
-
-        let mut fresh = BinState::new(0);
-        if try_place_into_bin(&mut fresh, bin, item, ExtremePointsScoring::VolumeFitResidual)
-            .is_some()
-        {
-            let mut child_states = clone_states(&states);
-            child_states.push(CloneableBinState::from_bin_state(&fresh));
-            self.dfs(item_index + 1, child_states);
-        }
-        // If a fresh bin cannot hold the item (which would indicate an
-        // upstream validation gap), we simply drop this branch. The
-        // overall search still terminates with whatever incumbent is
-        // currently recorded.
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Cloneable snapshot of `BinState`
-// ---------------------------------------------------------------------------
-
-/// Deep-cloneable snapshot of a [`BinState`]. `BinState` itself is not
-/// `Clone` (by design — it is owned by the EP engine's mutable loop),
-/// so the branch-and-bound search uses this intermediate representation
-/// to branch without aliasing mutable state.
-#[derive(Clone)]
-struct CloneableBinState {
-    bin_index: usize,
-    placements: Vec<Placement3D>,
-    eps: BTreeSet<(u32, u32, u32)>,
-    extreme_points_generated: usize,
-}
-
-impl CloneableBinState {
-    fn from_bin_state(state: &BinState) -> Self {
-        Self {
-            bin_index: state.bin_index,
-            placements: state.placements.clone(),
-            eps: state.eps.clone(),
-            extreme_points_generated: state.extreme_points_generated,
+            next_bin = index + 1;
         }
     }
-
-    fn to_bin_state(&self) -> BinState {
-        BinState {
-            bin_index: self.bin_index,
-            placements: self.placements.clone(),
-            eps: self.eps.clone(),
-            extreme_points_generated: self.extreme_points_generated,
-        }
-    }
-}
-
-fn clone_states(states: &[CloneableBinState]) -> Vec<CloneableBinState> {
-    states.to_vec()
 }
 
 // ---------------------------------------------------------------------------
@@ -331,7 +265,7 @@ fn clone_states(states: &[CloneableBinState]) -> Vec<CloneableBinState> {
 fn greedy_fallback(
     problem: &ThreeDProblem,
     items: &[ItemInstance3D],
-) -> Result<Vec<CloneableBinState>> {
+) -> Result<Vec<BinPlacements>> {
     let bin = &problem.bins[0];
     let mut states: Vec<BinState> = Vec::new();
     for item in items {
@@ -347,6 +281,7 @@ fn greedy_fallback(
         if placed {
             continue;
         }
+        check_bin_count_cap(states.len())?;
         let mut fresh = BinState::new(0);
         if try_place_into_bin(&mut fresh, bin, item, ExtremePointsScoring::VolumeFitResidual)
             .is_some()
@@ -361,7 +296,7 @@ fn greedy_fallback(
             item.name
         )));
     }
-    Ok(states.iter().map(CloneableBinState::from_bin_state).collect())
+    Ok(states.into_iter().map(|state| (state.bin_index, state.placements)).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -538,10 +473,55 @@ mod tests {
     }
 
     #[test]
+    fn deep_search_records_a_complete_leaf_at_the_budget_boundary() {
+        let problem = ThreeDProblem {
+            bins: vec![bin("B", 1024, 1, 1)],
+            demands: vec![demand("unit", 1, 1, 1, 1024)],
+        };
+        let options = ThreeDOptions { branch_and_bound_node_limit: 1024, ..default_options() };
+        let result = solve_branch_and_bound(&problem, &options).expect("deep search");
+        assert!(result.exact);
+        assert_eq!(result.metrics.branch_and_bound_nodes, 1024);
+        assert_eq!(result.layouts[0].placements.len(), 1024);
+    }
+
+    #[test]
+    fn search_backtracks_to_improve_the_first_complete_packing() {
+        // FFD puts 6+3, 5+2+2 and 2 in separate bins. The optimal grouping
+        // is 6+2+2 and 5+3+2.
+        let problem = ThreeDProblem {
+            bins: vec![bin("B", 10, 1, 1)],
+            demands: vec![
+                demand("six", 6, 1, 1, 1),
+                demand("five", 5, 1, 1, 1),
+                demand("three", 3, 1, 1, 1),
+                demand("two", 2, 1, 1, 3),
+            ],
+        };
+        let result = solve_branch_and_bound(&problem, &default_options()).expect("solve");
+        assert_eq!(result.bin_count, 2);
+        assert!(result.exact);
+        assert!(result.metrics.branch_and_bound_nodes > 6);
+        assert_bound_geometry(&problem, &result);
+    }
+
+    #[test]
+    fn over_cap_bound_rejects_before_quantity_expansion() {
+        let problem = ThreeDProblem {
+            bins: vec![bin("B", 1, 1, 1)],
+            demands: vec![demand("full", 1, 1, 1, u32::MAX as usize)],
+        };
+        assert!(matches!(
+            solve_branch_and_bound(&problem, &default_options()),
+            Err(BinPackingError::Unsupported(_))
+        ));
+    }
+
+    #[test]
     fn node_limit_caps_expanded_nodes() {
         // Five non-trivial items force branching; a node limit of 1
         // should return a solution (via the greedy fallback or the
-        // very first recorded incumbent) with `exact = false` and at
+        // very first recorded incumbent) with a matching bound and at
         // most one expanded node recorded in the metrics.
         let problem = ThreeDProblem {
             bins: vec![bin("B", 4, 4, 4)],
@@ -554,7 +534,7 @@ mod tests {
         };
         let solution = solve_branch_and_bound(&problem, &options)
             .expect("fallback must return a valid solution when the budget is tight");
-        assert!(!solution.exact, "a single-node budget cannot prove optimality here");
+        assert!(solution.exact, "one nonempty bin meets the independently proven bound");
         assert!(
             solution.metrics.branch_and_bound_nodes <= 1,
             "node count budgeted to 1, got {}",

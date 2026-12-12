@@ -5,8 +5,7 @@
 //!
 //! - `largest_usable_drop_area`: area of the biggest axis-aligned
 //!   rectangle that fits entirely in the unused region and whose sides
-//!   both satisfy `>= min_usable_side`. Computed from the maximal free
-//!   rectangle (MFR) set; the "largest rectangle that fits."
+//!   both satisfy `>= min_usable_side`.
 //! - `sum_sq_usable_drop_areas`: sum of `area²` over a canonical
 //!   disjoint rectilinear partition of the unused region, filtered by
 //!   `min_usable_side`. Rewards consolidation without a tunable knob:
@@ -15,7 +14,7 @@
 //! See `docs/superpowers/specs/2026-04-14-waste-consolidation-2d-design.md`
 //! for the formal definitions.
 
-use super::model::{Placement2D, Rect, Sheet2D};
+use super::model::{Placement2D, Sheet2D};
 
 /// Compute `(largest_usable_drop_area, sum_sq_usable_drop_areas)` for a
 /// finished layout. Filters by `min_usable_side`: any rectangle with
@@ -23,8 +22,7 @@ use super::model::{Placement2D, Rect, Sheet2D};
 ///
 /// `largest_usable_drop_area` is the area of the single largest maximal
 /// free rectangle whose width and height both satisfy `>= min_usable_side`.
-/// Uses a slab-pair sweep: for every pair of y-band boundaries, find the
-/// widest free x-interval among placements that intersect the slab.
+/// A histogram tracks the uninterrupted free height at each x-interval.
 ///
 /// `sum_sq_usable_drop_areas` sums `area²` over a canonical
 /// horizontal-strip disjoint partition of the free region, filtering out
@@ -32,29 +30,67 @@ use super::model::{Placement2D, Rect, Sheet2D};
 /// metric rewards consolidation: merging two drops into one strictly
 /// increases the sum.
 ///
-/// Both computations share the same y-band boundary set derived from
-/// placement tops/bottoms plus `0` and `sheet.height`. Complexity is
-/// O(p³) in the number of placements p; for typical pack counts (<100
-/// placements per sheet) this is sub-millisecond.
+/// Both metrics share a sweep over placement edges. With p placements
+/// there are O(p) bands, each scanning O(p) placements and columns once.
+/// Total cost is O(p²) time and O(p) auxiliary space, independent of the
+/// sheet's numerical dimensions.
 pub(crate) fn usable_drop_metrics(
     sheet: &Sheet2D,
     placements: &[Placement2D],
     min_usable_side: u32,
 ) -> (u64, u128) {
-    let clipped = clipped_placements(sheet, placements);
+    if min_usable_side > sheet.width.min(sheet.height) {
+        return (0, 0);
+    }
+    let mut clipped = clipped_placements(sheet, placements);
+    if clipped.is_empty() {
+        let area = u64::from(sheet.width) * u64::from(sheet.height);
+        return (area, u128::from(area).pow(2));
+    }
+    clipped.sort_unstable_by_key(|p| p.x_lo);
     let ys = y_boundaries(sheet, &clipped);
-    let largest = largest_usable_free_rectangle_area(sheet, &clipped, &ys, min_usable_side);
 
-    let partition = disjoint_partition(sheet, &clipped, &ys);
-    let sum_sq = partition
-        .iter()
-        .filter(|r| r.width >= min_usable_side && r.height >= min_usable_side)
-        .map(|r| {
-            let area = u128::from(r.width) * u128::from(r.height);
-            area * area
-        })
-        .fold(0_u128, u128::saturating_add);
+    // Each column holds its physical left edge and current free height.
+    // The zero-height sentinel at sheet.width closes the last run and stack.
+    let mut columns = Vec::with_capacity(clipped.len() * 2 + 2);
+    columns.extend([(0, 0_u32), (sheet.width, 0)]);
+    for p in &clipped {
+        columns.extend([(p.x_lo, 0), (p.x_hi, 0)]);
+    }
+    columns.sort_unstable();
+    columns.dedup();
 
+    let mut largest = 0;
+    let mut sum_sq = 0_u128;
+    let mut stack = Vec::with_capacity(columns.len());
+    for band in ys.windows(2) {
+        let (top, bottom) = (band[0], band[1]);
+        let band_height = bottom - top;
+        let mut active = clipped.iter().filter(|p| p.y_lo <= top && p.y_hi >= bottom).peekable();
+        let mut occupied_until = 0;
+        let mut free_start = None;
+        for (x, height) in &mut columns {
+            while let Some(p) = active.next_if(|p| p.x_lo == *x) {
+                occupied_until = occupied_until.max(p.x_hi);
+            }
+            if *x < occupied_until || *x == sheet.width {
+                *height = 0;
+                // The canonical partition counts each maximal free run once
+                // per band, even when adjacent bands have identical runs.
+                if let Some(left) = free_start.take() {
+                    let width = *x - left;
+                    if width >= min_usable_side && band_height >= min_usable_side {
+                        let area = u128::from(width) * u128::from(band_height);
+                        sum_sq = sum_sq.saturating_add(area * area);
+                    }
+                }
+            } else {
+                free_start.get_or_insert(*x);
+                *height = height.saturating_add(band_height);
+            }
+        }
+        largest = largest.max(histogram_max(&columns, min_usable_side, &mut stack));
+    }
     (largest, sum_sq)
 }
 
@@ -92,144 +128,35 @@ fn y_boundaries(sheet: &Sheet2D, placements: &[ClippedPlacement]) -> Vec<u32> {
     ys
 }
 
-/// Canonical horizontal-strip decomposition of the free region.
+/// Largest free rectangle ending at this band's bottom edge. A maximum
+/// can be extended to placement or sheet edges on all sides. Its height
+/// must equal the shortest column it spans and its width can extend to the
+/// nearest shorter column on either side. Extension preserves side minima.
 ///
-/// y-band boundaries are derived from `0`, `sheet.height`, and each
-/// placement's top and bottom edges. Within each band, placements that
-/// fully span the band (i.e., `p.y <= y_lo AND p.y + p.height >= y_hi`)
-/// are subtracted to yield disjoint free rectangles. The result is a
-/// partition: every point in the free region belongs to exactly one
-/// returned rectangle.
-fn disjoint_partition(sheet: &Sheet2D, placements: &[ClippedPlacement], ys: &[u32]) -> Vec<Rect> {
-    let mut rects = Vec::new();
-    for window in ys.windows(2) {
-        let y_lo = window[0];
-        let y_hi = window[1];
-        if y_hi == y_lo {
-            continue;
-        }
-        let band_height = y_hi - y_lo;
-
-        // Collect x-intervals occupied by placements that fully span this band.
-        let mut occupied: Vec<(u32, u32)> = placements
-            .iter()
-            .filter(|p| p.y_lo <= y_lo && p.y_hi >= y_hi)
-            .map(|p| (p.x_lo, p.x_hi))
-            .collect();
-        occupied.sort_unstable();
-
-        // Complement within [0, sheet.width) to get free intervals.
-        let mut cursor = 0_u32;
-        for (start, end) in occupied {
-            if start > cursor {
-                rects.push(Rect { x: cursor, y: y_lo, width: start - cursor, height: band_height });
-            }
-            cursor = cursor.max(end);
-        }
-        if cursor < sheet.width {
-            rects.push(Rect {
-                x: cursor,
-                y: y_lo,
-                width: sheet.width - cursor,
-                height: band_height,
-            });
-        }
-    }
-
-    rects
-}
-
-/// Area of the largest axis-aligned free rectangle with both sides
-/// `>= min_usable_side`.
-///
-/// Uses a slab-pair sweep over all pairs of y-band boundaries. For each
-/// slab `[y_lo, y_hi)`, placements that *intersect* the slab (i.e.,
-/// `p.y < y_hi AND p.y + p.height > y_lo`) block their x-interval for any
-/// rectangle that spans the full slab height. For a fixed `y_lo`, blockers
-/// are added incrementally as `y_hi` advances, avoiding a fresh scan and
-/// sort for every slab. Worst-case complexity remains O(p³), but with less
-/// repeated allocation and sorting than the direct slab-pair implementation.
-fn largest_usable_free_rectangle_area(
-    sheet: &Sheet2D,
-    placements: &[ClippedPlacement],
-    ys: &[u32],
-    min_usable_side: u32,
-) -> u64 {
-    let mut best: u64 = 0;
-    for i in 0..ys.len() {
-        let y_lo = ys[i];
-        let mut candidates: Vec<ClippedPlacement> =
-            placements.iter().copied().filter(|p| p.y_hi > y_lo).collect();
-        candidates.sort_unstable_by_key(|p| p.y_lo);
-
-        let mut next_candidate = 0_usize;
-        let mut occupied: Vec<(u32, u32)> = Vec::new();
-
-        for &y_hi in ys.iter().skip(i + 1) {
-            let slab_height = y_hi - y_lo;
-            while next_candidate < candidates.len() && candidates[next_candidate].y_lo < y_hi {
-                let placement = candidates[next_candidate];
-                insert_merged_interval(&mut occupied, placement.x_lo, placement.x_hi);
-                next_candidate += 1;
-            }
-            if slab_height < min_usable_side {
-                continue;
-            }
-
-            let free_width = widest_free_interval(sheet.width, &occupied);
-            if free_width >= min_usable_side {
-                let candidate = u64::from(free_width) * u64::from(slab_height);
-                if candidate > best {
-                    best = candidate;
-                }
+/// Increasing heights on the stack carry the earliest x still supporting
+/// each height. A lower column closes taller spans and inherits their left
+/// edge. Each entry is pushed and popped once, so a band takes O(p) time.
+fn histogram_max(columns: &[(u32, u32)], min_side: u32, stack: &mut Vec<(u32, u32)>) -> u64 {
+    let mut best = 0;
+    for &(x, height) in columns {
+        let mut start = x;
+        while let Some(&(left, taller)) = stack.last()
+            && taller > height
+        {
+            stack.pop();
+            start = left;
+            let width = x - left;
+            if width >= min_side {
+                best = best.max(u64::from(width) * u64::from(taller));
             }
         }
-    }
-    best
-}
-
-fn insert_merged_interval(intervals: &mut Vec<(u32, u32)>, start: u32, end: u32) {
-    if start >= end {
-        return;
-    }
-
-    let old_intervals = std::mem::take(intervals);
-    let mut pending = Some((start, end));
-
-    for (lo, hi) in old_intervals {
-        let Some((new_lo, new_hi)) = pending else {
-            intervals.push((lo, hi));
-            continue;
-        };
-
-        if hi < new_lo {
-            intervals.push((lo, hi));
-        } else if new_hi < lo {
-            intervals.push((new_lo, new_hi));
-            intervals.push((lo, hi));
-            pending = None;
-        } else {
-            pending = Some((new_lo.min(lo), new_hi.max(hi)));
+        // Equal heights share the existing, wider span. Lower heights still
+        // accumulate in the histogram until they reach the threshold.
+        if height > 0 && height >= min_side && stack.last().is_none_or(|&(_, h)| h < height) {
+            stack.push((start, height));
         }
     }
-
-    if let Some(interval) = pending {
-        intervals.push(interval);
-    }
-}
-
-fn widest_free_interval(sheet_width: u32, occupied: &[(u32, u32)]) -> u32 {
-    let mut best = 0_u32;
-    let mut cursor = 0_u32;
-    for &(start, end) in occupied {
-        if start > cursor {
-            best = best.max(start - cursor);
-        }
-        cursor = cursor.max(end);
-    }
-    if sheet_width > cursor {
-        best = best.max(sheet_width - cursor);
-    }
+    debug_assert!(stack.is_empty());
     best
 }
 
@@ -251,6 +178,87 @@ mod tests {
 
     fn place(x: u32, y: u32, width: u32, height: u32) -> Placement2D {
         Placement2D { name: "p".to_string(), x, y, width, height, rotated: false }
+    }
+
+    // Reference slab sweep for small sheets. Check every pair of y boundaries
+    // and scan physical x units against the original, unclipped placements.
+    // Only adjacent boundaries belong to the horizontal-strip partition.
+    fn slab_metrics(s: &Sheet2D, parts: &[Placement2D], min_side: u32) -> (u64, u128) {
+        let mut ys = vec![0, s.height];
+        for p in parts {
+            if p.x < s.width && p.y < s.height {
+                ys.extend([p.y, s.height.min(p.y.saturating_add(p.height))]);
+            }
+        }
+        ys.sort_unstable();
+        ys.dedup();
+        let (mut largest, mut sum) = (0, 0);
+        for (i, &top) in ys.iter().enumerate() {
+            for (offset, &bottom) in ys[i + 1..].iter().enumerate() {
+                let height = bottom - top;
+                let mut width = 0;
+                for x in 0..=s.width {
+                    let blocked = parts.iter().any(|p| {
+                        p.x <= x
+                            && x < p.x.saturating_add(p.width)
+                            && p.y < bottom
+                            && top < p.y.saturating_add(p.height)
+                    });
+                    if x < s.width && !blocked {
+                        width += 1;
+                        continue;
+                    }
+                    if width >= min_side && height >= min_side {
+                        let area = u64::from(width) * u64::from(height);
+                        largest = largest.max(area);
+                        if offset == 0 {
+                            sum += u128::from(area).pow(2);
+                        }
+                    }
+                    width = 0;
+                }
+            }
+        }
+        (largest, sum)
+    }
+
+    #[test]
+    fn histogram_matches_all_slab_pairs_on_nonuniform_grids() {
+        for k in [0, 1] {
+            let s = Sheet2D { kerf: k, edge_kerf_relief: k > 0, ..sheet(15 - 2 * k, 12 - 2 * k) };
+            for mask in 0..512 {
+                let mut parts = Vec::new();
+                for (i, x) in [0, 4, 9, 15].windows(2).enumerate() {
+                    for (j, y) in [0, 3, 5, 12].windows(2).enumerate() {
+                        if mask & (1 << (i * 3 + j)) != 0 {
+                            parts.push(place(x[0], y[0], x[1] - x[0] - k, y[1] - y[0] - k));
+                        }
+                    }
+                }
+                for min_side in 0..=13 {
+                    assert_eq!(
+                        usable_drop_metrics(&s, &parts, min_side),
+                        slab_metrics(&s, &parts, min_side),
+                        "kerf={k}, mask={mask}, min_side={min_side}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn outside_relief_pieces_do_not_split_the_partition() {
+        let s = Sheet2D { kerf: 2, edge_kerf_relief: true, ..sheet(10, 10) };
+        let parts = [place(0, 0, 9, 9), place(11, 0, 1, 4), place(0, 11, 4, 1)];
+        assert_eq!(usable_drop_metrics(&s, &parts, 0), (10, 181));
+    }
+
+    #[test]
+    fn drop_metrics_scale_with_edges_instead_of_sheet_dimensions() {
+        let side = 1 << 30;
+        let s = sheet(side, side);
+        let parts = [place(0, 0, side / 2, side)];
+        assert_eq!(usable_drop_metrics(&s, &parts, side / 2), (1 << 59, 1 << 118));
     }
 
     #[test]

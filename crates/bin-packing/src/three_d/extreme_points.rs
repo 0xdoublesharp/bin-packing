@@ -14,10 +14,10 @@
 
 use std::collections::BTreeSet;
 
-use super::common::{placement_feasible, surface_area_u64, volume_u64};
+use super::common::{build_solution, check_bin_count_cap, surface_area_u64, volume_u64};
 use super::model::{
-    Bin3D, BinLayout3D, BoxDemand3D, ItemInstance3D, MAX_BIN_COUNT_3D, Placement3D, Rotation3D,
-    SolverMetrics3D, ThreeDOptions, ThreeDProblem, ThreeDSolution,
+    Bin3D, ItemInstance3D, MAX_DIMENSION_3D, Placement3D, Rotation3D, SolverMetrics3D,
+    ThreeDOptions, ThreeDProblem, ThreeDSolution,
 };
 use crate::{BinPackingError, Result};
 
@@ -46,85 +46,124 @@ pub(super) enum ExtremePointsScoring {
     Euclidean,
 }
 
+// Lift an occupied cuboid to the six coordinates (lo, C - hi). An
+// intersection is a single componentwise <= query against the opposite
+// corner (hi' - 1, C - lo' - 1). The -1 keeps face contact legal.
+// Each 17-bit lane has a guard bit so the subtraction cannot borrow
+// between lanes. Its guard survives exactly when that inequality holds.
+const C: u32 = MAX_DIMENSION_3D;
+const _: () = assert!(C <= 1 << 16);
+const GUARDS: u128 = (1 << 16) | (1 << 33) | (1 << 50) | (1 << 67) | (1 << 84) | (1 << 101);
+
+fn pack(x: u32, y: u32, z: u32, a: u32, b: u32, c: u32) -> u128 {
+    u128::from(x)
+        | (u128::from(y) << 17)
+        | (u128::from(z) << 34)
+        | (u128::from(a) << 51)
+        | (u128::from(b) << 68)
+        | (u128::from(c) << 85)
+}
+
+fn point(p: &Placement3D) -> u128 {
+    pack(p.x, p.y, p.z, C - p.x - p.width, C - p.y - p.height, C - p.z - p.depth)
+}
+
+// O(n) scan of contiguous 16-byte keys, with no per-probe allocation.
+fn fits(points: &[u128], bin: &Bin3D, [x, y, z]: [u32; 3], [w, h, d]: [u32; 3]) -> bool {
+    let (right, top, back) = (x.saturating_add(w), y.saturating_add(h), z.saturating_add(d));
+    if right > bin.width || top > bin.height || back > bin.depth {
+        return false;
+    }
+    let limit = GUARDS | pack(right - 1, top - 1, back - 1, C - x - 1, C - y - 1, C - z - 1);
+    points.iter().all(|&key| (limit - key) & GUARDS != GUARDS)
+}
+
 /// Snapshot of one open bin during Extreme Points placement.
 ///
-/// Extreme points are stored as `(z, y, x)` tuples inside a [`BTreeSet`] so
-/// that the natural sorted order iterates "deepest, bottom, leftmost" for
-/// free — which is exactly what the `BottomLeftBack` scoring rule wants as
-/// its ordering key.
+/// Ordering anchors by (y, x, z) makes the first feasible candidate
+/// optimal for both bottom-left-back and constant volume-residual scores.
 pub(super) struct BinState {
-    /// Index into `problem.bins` of the bin type this state occupies.
     pub(super) bin_index: usize,
-    /// Boxes placed into the bin so far, in placement order.
     pub(super) placements: Vec<Placement3D>,
-    /// Current set of anchor points, stored as `(z, y, x)` tuples.
-    pub(super) eps: BTreeSet<(u32, u32, u32)>,
-    /// Total number of extreme points ever generated inside this bin. Used
-    /// by the multi-bin loop to accumulate `metrics.extreme_points_generated`.
-    pub(super) extreme_points_generated: usize,
+    points: Vec<u128>,
+    eps: BTreeSet<(u32, u32, u32)>,
+    used_volume: u64,
+    extreme_points_generated: usize,
 }
 
 impl BinState {
-    /// Construct a fresh bin state seeded with the `(0, 0, 0)` anchor.
     pub(super) fn new(bin_index: usize) -> Self {
-        let mut eps = BTreeSet::new();
-        eps.insert((0, 0, 0));
-        Self { bin_index, placements: Vec::new(), eps, extreme_points_generated: 1 }
+        Self {
+            bin_index,
+            placements: Vec::new(),
+            points: Vec::new(),
+            eps: BTreeSet::from([(0, 0, 0)]),
+            used_volume: 0,
+            extreme_points_generated: 1,
+        }
+    }
+
+    /// Undo the most recent placement in O(log anchors) time. Each positive
+    /// face adds at most one new point, and duplicate projections add none.
+    pub(super) fn undo(&mut self, change: PlacementChange) {
+        let Some(p) = self.placements.pop() else {
+            debug_assert!(false, "undo requires a placement");
+            return;
+        };
+        let removed_key = self.points.pop();
+        debug_assert_eq!(removed_key, Some(point(&p)));
+        for anchor in &change.inserted[..change.count] {
+            let removed = self.eps.remove(anchor);
+            debug_assert!(removed);
+        }
+        let restored = self.eps.insert((p.y, p.x, p.z));
+        debug_assert!(restored);
+        self.extreme_points_generated -= change.count;
+        self.used_volume -= volume_u64(p.width, p.height, p.depth);
     }
 }
 
-/// Try to place a single item into `state` under `scoring`.
-///
-/// Iterates every feasible `(rotation, extreme_point)` pair, ranks them
-/// under `scoring`, and installs the best placement in
-/// `state.placements` / `state.eps` (regenerating the extreme points via
-/// the projection rule). Returns the installed [`Placement3D`] on success
-/// and `None` if no `(rotation, extreme_point)` triple is feasible.
+#[derive(Default)]
+pub(super) struct PlacementChange {
+    inserted: [(u32, u32, u32); 3],
+    count: usize,
+}
+
+/// Find and commit the best anchor, retaining just the information needed
+/// to reverse the move during the branch-and-bound search.
 pub(super) fn try_place_into_bin(
     state: &mut BinState,
     bin: &Bin3D,
     item: &ItemInstance3D,
     scoring: ExtremePointsScoring,
-) -> Option<Placement3D> {
-    let (placed_volume, bin_volume) = if matches!(scoring, ExtremePointsScoring::VolumeFitResidual)
-    {
-        let placed_volume = state
-            .placements
-            .iter()
-            .map(|placement| volume_u64(placement.width, placement.height, placement.depth))
-            .sum();
-        (placed_volume, volume_u64(bin.width, bin.height, bin.depth))
-    } else {
-        (0, 0)
-    };
+) -> Option<PlacementChange> {
+    let chosen = find_candidate(state, bin, item, scoring)?;
+    Some(install(state, bin, item, chosen))
+}
 
-    // Snapshot the eps set into a Vec so we can iterate while we defer the
-    // mutation to after selection.
-    let ep_snapshot: Vec<(u32, u32, u32)> = state.eps.iter().copied().collect();
-
-    // (score, tiebreak, rotation, ep_x, ep_y, ep_z, w, h, d)
+/// Search without mutating any state, so comparing multiple bins requires
+/// no cloning. Volume is invariant under rotation and translation in a bin.
+fn find_candidate(
+    state: &BinState,
+    bin: &Bin3D,
+    item: &ItemInstance3D,
+    scoring: ExtremePointsScoring,
+) -> Option<Candidate> {
+    let bin_volume = volume_u64(bin.width, bin.height, bin.depth);
+    if volume_u64(item.width, item.height, item.depth) > bin_volume - state.used_volume {
+        return None;
+    }
     let mut best: Option<Candidate> = None;
-    for (rotation, w, h, d) in item.orientations() {
-        for &(ep_z, ep_y, ep_x) in &ep_snapshot {
-            if !placement_feasible(
-                ep_x,
-                ep_y,
-                ep_z,
-                w,
-                h,
-                d,
-                bin.width,
-                bin.height,
-                bin.depth,
-                &state.placements,
-            ) {
+    for &(ep_y, ep_x, ep_z) in &state.eps {
+        for (rotation, w, h, d) in item.orientations() {
+            if !fits(&state.points, bin, [ep_x, ep_y, ep_z], [w, h, d]) {
                 continue;
             }
             let score = score_candidate(
                 scoring,
                 bin,
                 &state.placements,
-                placed_volume,
+                state.used_volume,
                 bin_volume,
                 ep_x,
                 ep_y,
@@ -133,22 +172,28 @@ pub(super) fn try_place_into_bin(
                 h,
                 d,
             );
-            let tiebreak = (ep_y, ep_x, ep_z, rotation_ord(rotation), item.demand_index);
+            let tiebreak = (ep_y, ep_x, ep_z, rotation.bit(), item.demand_index);
             let candidate = Candidate { score, tiebreak, rotation, ep_x, ep_y, ep_z, w, h, d };
-            best = match best {
-                None => Some(candidate),
-                Some(current) => {
-                    if candidate.is_better_than(&current) {
-                        Some(candidate)
-                    } else {
-                        Some(current)
-                    }
-                }
-            };
+            if matches!(
+                scoring,
+                ExtremePointsScoring::VolumeFitResidual | ExtremePointsScoring::BottomLeftBack
+            ) {
+                return Some(candidate);
+            }
+            if best.is_none_or(|current| candidate.is_better_than(&current)) {
+                best = Some(candidate);
+            }
         }
     }
+    best
+}
 
-    let chosen = best?;
+fn install(
+    state: &mut BinState,
+    bin: &Bin3D,
+    item: &ItemInstance3D,
+    chosen: Candidate,
+) -> PlacementChange {
     let placement = Placement3D {
         name: item.name.clone(),
         x: chosen.ep_x,
@@ -159,11 +204,30 @@ pub(super) fn try_place_into_bin(
         depth: chosen.d,
         rotation: chosen.rotation,
     };
-    state.eps.remove(&(chosen.ep_z, chosen.ep_y, chosen.ep_x));
-    let generated = project_extreme_points(&placement, &state.placements, bin, &mut state.eps);
-    state.extreme_points_generated = state.extreme_points_generated.saturating_add(generated);
-    state.placements.push(placement.clone());
-    Some(placement)
+    let consumed = state.eps.remove(&(chosen.ep_y, chosen.ep_x, chosen.ep_z));
+    debug_assert!(consumed);
+    let change = project_extreme_points(&placement, &state.placements, bin, &mut state.eps);
+    state.extreme_points_generated = state.extreme_points_generated.saturating_add(change.count);
+    state.used_volume += volume_u64(chosen.w, chosen.h, chosen.d);
+    state.points.push(point(&placement));
+    state.placements.push(placement);
+    change
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BinPolicy {
+    FirstFit,
+    BestFit,
+}
+
+pub(super) fn solve_volume_sorted(
+    problem: &ThreeDProblem,
+    policy: BinPolicy,
+    name: &'static str,
+) -> Result<ThreeDSolution> {
+    let mut items = problem.expanded_items();
+    items.sort_by_key(|item| std::cmp::Reverse(volume_u64(item.width, item.height, item.depth)));
+    solve_with_policy(problem, items, ExtremePointsScoring::VolumeFitResidual, policy, name)
 }
 
 /// Run the Extreme Points placement engine against a *pre-ordered* item
@@ -175,7 +239,7 @@ pub(super) fn try_place_into_bin(
 /// # Errors
 ///
 /// Returns [`BinPackingError::Unsupported`] when the multi-bin loop would
-/// need to open more than [`MAX_BIN_COUNT_3D`] bins before placing the
+/// need to open more than [`super::MAX_BIN_COUNT_3D`] bins before placing the
 /// next item.
 pub(super) fn solve_with_scoring_on_items(
     problem: &ThreeDProblem,
@@ -184,102 +248,44 @@ pub(super) fn solve_with_scoring_on_items(
     scoring: ExtremePointsScoring,
     name: &'static str,
 ) -> Result<ThreeDSolution> {
+    solve_with_policy(problem, items, scoring, BinPolicy::FirstFit, name)
+}
+
+fn solve_with_policy(
+    problem: &ThreeDProblem,
+    items: Vec<ItemInstance3D>,
+    scoring: ExtremePointsScoring,
+    policy: BinPolicy,
+    name: &'static str,
+) -> Result<ThreeDSolution> {
     let mut states: Vec<BinState> = Vec::new();
-    let mut bin_quantity_used: Vec<usize> = vec![0; problem.bins.len()];
-    let mut unplaced: Vec<ItemInstance3D> = Vec::new();
-    let mut total_extreme_points_generated: usize = 0;
+    let mut bin_quantity_used = vec![0; problem.bins.len()];
+    let mut unplaced = Vec::new();
 
     for item in items {
-        if place_item_multi_bin(
+        if !place_item_multi_bin(
             problem,
             &item,
             &mut states,
             &mut bin_quantity_used,
             scoring,
-            &mut total_extreme_points_generated,
+            policy,
         )? {
-            continue;
+            unplaced.push(item);
         }
-        unplaced.push(item);
     }
 
-    // Assemble the solution inline. `build_solution` will land in a later
-    // Phase 2 prerequisite commit; until then each algorithm builds its
-    // own layouts and totals.
     let bin_count = states.len();
-    if bin_count > MAX_BIN_COUNT_3D {
-        return Err(BinPackingError::InvalidInput(format!(
-            "solution would consume {bin_count} bins, exceeding the supported maximum of {MAX_BIN_COUNT_3D}"
-        )));
-    }
-
-    let mut layouts: Vec<BinLayout3D> = states
-        .into_iter()
-        .map(|state| {
-            let bin = &problem.bins[state.bin_index];
-            let used_volume: u64 = state
-                .placements
-                .iter()
-                .map(|placement| volume_u64(placement.width, placement.height, placement.depth))
-                .sum();
-            let bin_volume = volume_u64(bin.width, bin.height, bin.depth);
-            debug_assert!(used_volume <= bin_volume, "used > bin volume in `{}`", bin.name);
-            BinLayout3D {
-                bin_name: bin.name.clone(),
-                width: bin.width,
-                height: bin.height,
-                depth: bin.depth,
-                cost: bin.cost,
-                placements: state.placements,
-                used_volume,
-                waste_volume: bin_volume.saturating_sub(used_volume),
-            }
-        })
-        .collect();
-    layouts.sort_by(|a, b| {
-        b.used_volume.cmp(&a.used_volume).then_with(|| a.bin_name.cmp(&b.bin_name))
-    });
-    let total_waste_volume: u64 = layouts.iter().map(|layout| layout.waste_volume).sum();
-    let total_cost: f64 = layouts.iter().map(|layout| layout.cost).sum();
-
-    let mut unplaced_demands: Vec<BoxDemand3D> = unplaced
-        .into_iter()
-        .map(|item| BoxDemand3D {
-            name: item.name,
-            width: item.width,
-            height: item.height,
-            depth: item.depth,
-            quantity: 1,
-            allowed_rotations: item.allowed_rotations,
-        })
-        .collect();
-    unplaced_demands.sort_by(|left, right| {
-        let left_volume = volume_u64(left.width, left.height, left.depth);
-        let right_volume = volume_u64(right.width, right.height, right.depth);
-        right_volume.cmp(&left_volume)
-    });
-
     let metrics = SolverMetrics3D {
         iterations: 1,
-        explored_states: 0,
-        extreme_points_generated: total_extreme_points_generated,
-        branch_and_bound_nodes: 0,
-        notes: vec![format!("{name}: {bin_count} bin(s), {} unplaced", unplaced_demands.len())],
+        extreme_points_generated: states
+            .iter()
+            .fold(0usize, |total, state| total.saturating_add(state.extreme_points_generated)),
+        notes: vec![format!("{name}: {bin_count} bin(s), {} unplaced", unplaced.len())],
+        ..Default::default()
     };
-
-    Ok(ThreeDSolution {
-        algorithm: name.to_string(),
-        exact: false,
-        lower_bound: None,
-        guillotine: false,
-        bin_count: layouts.len(),
-        total_waste_volume,
-        total_cost,
-        layouts,
-        bin_requirements: Vec::new(),
-        unplaced: unplaced_demands,
-        metrics,
-    })
+    let placements = states.into_iter().map(|s| (s.bin_index, s.placements)).collect();
+    build_solution(name, &problem.bins, placements, unplaced, metrics, false)
 }
 
 /// Solve the problem using Extreme Points with volume-fit residual scoring.
@@ -289,7 +295,7 @@ pub(super) fn solve_with_scoring_on_items(
 /// # Errors
 ///
 /// Propagates [`BinPackingError::Unsupported`] when the multi-bin loop
-/// would exceed [`MAX_BIN_COUNT_3D`].
+/// would exceed [`super::MAX_BIN_COUNT_3D`].
 pub(super) fn solve_extreme_points(
     problem: &ThreeDProblem,
     options: &ThreeDOptions,
@@ -427,97 +433,52 @@ fn place_item_multi_bin(
     states: &mut Vec<BinState>,
     bin_quantity_used: &mut [usize],
     scoring: ExtremePointsScoring,
-    total_extreme_points_generated: &mut usize,
+    policy: BinPolicy,
 ) -> Result<bool> {
-    // First try every currently-open bin, in the order they were opened.
-    for state in states.iter_mut() {
+    // Best-fit compares remaining volume, since bin sizes can differ. Both
+    // policies keep the first open bin on a tie.
+    let mut best: Option<(usize, Candidate)> = None;
+    for (index, state) in states.iter().enumerate() {
         let bin = &problem.bins[state.bin_index];
-        if try_place_into_bin(state, bin, item, scoring).is_some() {
-            *total_extreme_points_generated =
-                total_extreme_points_generated.saturating_add(state.eps.len());
-            return Ok(true);
+        if let Some(candidate) = find_candidate(state, bin, item, scoring) {
+            if best.is_none_or(|(_, current)| candidate.score < current.score) {
+                best = Some((index, candidate));
+            }
+            if matches!(policy, BinPolicy::FirstFit) || candidate.score == 0 {
+                break;
+            }
         }
     }
-
-    // No open bin accepted the item; open a new one. Best-fit by bin
-    // volume among the bin types that still have remaining quantity and
-    // can physically contain at least one orientation of the item. Ties
-    // break on `Bin3D` declaration order.
-    //
-    // `skip_bin_type` ensures forward progress even if a freshly opened
-    // bin (somehow) refuses the item on the empty placement list — we
-    // exclude that bin type from the local search on the next iteration.
-    let mut skip_bin_type: Vec<bool> = vec![false; problem.bins.len()];
-    loop {
-        let mut best: Option<(usize, u64)> = None;
-        for (bin_index, bin) in problem.bins.iter().enumerate() {
-            if skip_bin_type[bin_index] {
-                continue;
-            }
-            if let Some(cap) = bin.quantity
-                && bin_quantity_used[bin_index] >= cap
-            {
-                continue;
-            }
-            if !bin_contains_some_orientation(bin, item) {
-                continue;
-            }
-            let volume = volume_u64(bin.width, bin.height, bin.depth);
-            best = match best {
-                None => Some((bin_index, volume)),
-                Some((current_index, current_volume)) => {
-                    if volume < current_volume {
-                        Some((bin_index, volume))
-                    } else {
-                        Some((current_index, current_volume))
-                    }
-                }
-            };
-        }
-        let Some((bin_index, _)) = best else {
-            return Ok(false);
-        };
-
-        if states.len() >= MAX_BIN_COUNT_3D {
-            return Err(BinPackingError::Unsupported(format!(
-                "3D bin count cap exceeded: opened {} bins, MAX_BIN_COUNT_3D = {MAX_BIN_COUNT_3D}",
-                states.len()
-            )));
-        }
-
-        let mut state = BinState::new(bin_index);
-        *total_extreme_points_generated = total_extreme_points_generated.saturating_add(1);
-        let bin = &problem.bins[bin_index];
-        if try_place_into_bin(&mut state, bin, item, scoring).is_some() {
-            bin_quantity_used[bin_index] = bin_quantity_used[bin_index].saturating_add(1);
-            *total_extreme_points_generated =
-                total_extreme_points_generated.saturating_add(state.eps.len());
-            states.push(state);
-            return Ok(true);
-        }
-        // Defensive: `bin_contains_some_orientation` already vetted that
-        // *some* rotation fits this bin in isolation, so a fresh bin with
-        // an empty placement list must accept the item. If it somehow
-        // doesn't (e.g. a disallowed rotation), skip this bin type on
-        // subsequent iterations so we make progress towards `unplaced`.
-        skip_bin_type[bin_index] = true;
+    if let Some((index, chosen)) = best {
+        let state = &mut states[index];
+        install(state, &problem.bins[state.bin_index], item, chosen);
+        return Ok(true);
     }
-}
 
-/// Whether `bin` is large enough to hold `item` in at least one allowed rotation.
-fn bin_contains_some_orientation(bin: &Bin3D, item: &ItemInstance3D) -> bool {
-    item.orientations().any(|(_, w, h, d)| w <= bin.width && h <= bin.height && d <= bin.depth)
-}
-
-fn rotation_ord(rotation: Rotation3D) -> u8 {
-    match rotation {
-        Rotation3D::Xyz => 0,
-        Rotation3D::Xzy => 1,
-        Rotation3D::Yxz => 2,
-        Rotation3D::Yzx => 3,
-        Rotation3D::Zxy => 4,
-        Rotation3D::Zyx => 5,
+    let Some((index, bin)) = problem
+        .bins
+        .iter()
+        .enumerate()
+        .filter(|(index, bin)| {
+            bin.quantity.is_none_or(|cap| bin_quantity_used[*index] < cap)
+                && item
+                    .orientations()
+                    .any(|(_, w, h, d)| w <= bin.width && h <= bin.height && d <= bin.depth)
+        })
+        .min_by_key(|(_, bin)| volume_u64(bin.width, bin.height, bin.depth))
+    else {
+        return Ok(false);
+    };
+    check_bin_count_cap(states.len())?;
+    let mut state = BinState::new(index);
+    if try_place_into_bin(&mut state, bin, item, scoring).is_none() {
+        return Err(BinPackingError::InvalidSolution {
+            reason: "compatible empty bin rejected an item".into(),
+        });
     }
+    bin_quantity_used[index] += 1;
+    states.push(state);
+    Ok(true)
 }
 
 /// Score a candidate placement under `scoring`. All results are normalised
@@ -805,7 +766,7 @@ fn merged_interval_len(active: &[(u32, u32)], scratch: &mut Vec<(u32, u32)>) -> 
 }
 
 /// Project the three raw new corners generated by placing `placement` and
-/// insert them into `eps`. Returns the number of extreme points generated
+/// insert them into `eps`. Returns the new extreme points generated
 /// (i.e., actually inserted — duplicates are dropped by the `BTreeSet`).
 ///
 /// **Projection rule.** Given the placement's far corner
@@ -822,7 +783,7 @@ fn project_extreme_points(
     placements: &[Placement3D],
     bin: &Bin3D,
     eps: &mut BTreeSet<(u32, u32, u32)>,
-) -> usize {
+) -> PlacementChange {
     let px = placement.x;
     let py = placement.y;
     let pz = placement.z;
@@ -830,10 +791,11 @@ fn project_extreme_points(
     let h = placement.height;
     let d = placement.depth;
 
-    let mut generated = 0;
+    let mut generated = PlacementChange::default();
     let mut insert_if_in_bin = |eps: &mut BTreeSet<(u32, u32, u32)>, x: u32, y: u32, z: u32| {
-        if x < bin.width && y < bin.height && z < bin.depth && eps.insert((z, y, x)) {
-            generated += 1;
+        if x < bin.width && y < bin.height && z < bin.depth && eps.insert((y, x, z)) {
+            generated.inserted[generated.count] = (y, x, z);
+            generated.count += 1;
         }
     };
 
@@ -961,6 +923,40 @@ mod tests {
     }
 
     #[test]
+    fn six_coordinates_match_interval_intersection_at_both_scales() {
+        let bin = Bin3D { width: C, height: C, depth: C, ..problem_one_box().bins.remove(0) };
+        for step in [1, C / 2] {
+            let intervals = [(0, step), (step, step), (0, step * 2)];
+            let mut boxes = Vec::new();
+            for (x, width) in intervals {
+                for (y, height) in intervals {
+                    for (z, depth) in intervals {
+                        boxes.push(Placement3D {
+                            name: String::new(),
+                            x,
+                            y,
+                            z,
+                            width,
+                            height,
+                            depth,
+                            rotation: Rotation3D::Xyz,
+                        });
+                    }
+                }
+            }
+            for p in &boxes {
+                for q in &boxes {
+                    assert_eq!(
+                        fits(&[point(p)], &bin, [q.x, q.y, q.z], [q.width, q.height, q.depth]),
+                        !crate::three_d::common::placements_overlap(p, q)
+                    );
+                }
+            }
+        }
+        assert!(!fits(&[], &bin, [0, 0, C], [1, 1, 1]));
+    }
+
+    #[test]
     fn union_area_counts_overlapping_rectangles_once() {
         let rects = vec![(0, 4, 0, 4), (2, 6, 1, 3)];
         assert_eq!(union_area(&rects), 20);
@@ -970,6 +966,48 @@ mod tests {
     fn union_area_sums_disjoint_and_touching_rectangles() {
         let rects = vec![(0, 2, 0, 2), (2, 4, 0, 2), (10, 12, 10, 12)];
         assert_eq!(union_area(&rects), 12);
+    }
+
+    #[test]
+    fn extreme_points_count_new_anchors_only_and_reverse_moves() {
+        let problem = problem_one_box();
+        let item = &problem.expanded_items()[0];
+        let bin = &problem.bins[0];
+        let mut state = BinState::new(0);
+        let rule = ExtremePointsScoring::VolumeFitResidual;
+        let first = try_place_into_bin(&mut state, bin, item, rule).expect("first placement");
+        assert_eq!(state.extreme_points_generated, 4);
+        let before = state.eps.clone();
+        let second = try_place_into_bin(&mut state, bin, item, rule).expect("second placement");
+        // The second cube is at (0, 0, 4). Its x and y projections
+        // coincide with pre-existing points, and only z=8 is new.
+        assert_eq!(state.extreme_points_generated, 5);
+        state.undo(second);
+        assert_eq!(state.eps, before);
+        assert_eq!(state.used_volume, 64);
+        state.undo(first);
+        assert!(state.points.is_empty());
+        assert_eq!(state.eps, BTreeSet::from([(0, 0, 0)]));
+        assert_eq!(state.used_volume, 0);
+        assert_eq!(state.extreme_points_generated, 1);
+        let mut repeated = problem;
+        repeated.demands[0].quantity = 2;
+        let result = solve_extreme_points(&repeated, &ThreeDOptions::default()).expect("solve");
+        assert_eq!(result.metrics.extreme_points_generated, 5);
+    }
+
+    #[test]
+    fn refuses_a_nonfinite_total_even_when_each_bin_cost_is_finite() {
+        let mut problem = problem_one_box();
+        problem.bins[0].cost = f64::MAX;
+        problem.bins[0].width = 4;
+        problem.bins[0].height = 4;
+        problem.bins[0].depth = 4;
+        problem.demands[0].quantity = 2;
+        assert!(matches!(
+            solve_extreme_points(&problem, &ThreeDOptions::default()),
+            Err(BinPackingError::Unsupported(_))
+        ));
     }
 
     #[test]

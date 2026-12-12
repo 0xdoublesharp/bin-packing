@@ -105,6 +105,12 @@ pub fn solve_2d_recombined(problem: TwoDProblem, options: TwoDOptions) -> Result
             Err(error) => last_error = Some(error),
         }
     }
+    // Auto also considers geometric constructions outside the ensemble.
+    // Preserve those incumbents without running the whole portfolio twice.
+    let extra = super::structural_candidate(&indexed, &options)
+        .map(|(s, _)| s)
+        .or_else(|| super::patterns::challenger(&indexed, &options, best_candidate(&candidates)));
+    candidates.extend(extra);
     if candidates.is_empty() {
         return Err(last_error.unwrap_or_else(|| {
             BinPackingError::Unsupported("pattern recombination: no candidate succeeded".into())
@@ -181,17 +187,16 @@ struct Search<'a> {
     exhausted: bool,
 }
 
+fn best_candidate(candidates: &[TwoDSolution]) -> Option<&TwoDSolution> {
+    candidates.iter().reduce(|best, next| if next.is_better_than(best) { next } else { best })
+}
+
 fn select_patterns(
     problem: &TwoDProblem,
     candidates: &[TwoDSolution],
     options: &TwoDOptions,
 ) -> Option<TwoDSolution> {
-    let mut best = candidates.first()?.clone();
-    for candidate in candidates.iter().skip(1) {
-        if candidate.is_better_than(&best) {
-            best = candidate.clone();
-        }
-    }
+    let best = best_candidate(candidates)?.clone();
     let patterns = collect_patterns(problem, candidates);
     let pattern_count = patterns.len();
     let total = problem.demands.iter().map(|d| d.quantity).sum::<usize>();
@@ -351,7 +356,10 @@ impl Search<'_> {
                 SolverMetrics2D { iterations: 1, explored_states: 0, notes: Vec::new() },
                 self.options.min_usable_side,
             );
-            if candidate.is_better_than(&self.best) {
+            // A combination can overflow the cost even if its parents fit.
+            if let Ok(candidate) = candidate
+                && candidate.is_better_than(&self.best)
+            {
                 self.best = candidate;
             }
             return;
@@ -449,6 +457,7 @@ mod tests {
             SolverMetrics2D { iterations: 0, explored_states: 0, notes: Vec::new() },
             0,
         )
+        .expect("fixture totals must fit")
     }
 
     #[test]
@@ -769,15 +778,22 @@ mod tests {
                     let mut leftover = input.clone();
                     leftover.demands[stock].quantity = 0;
                     leftover.demands[4].quantity -= common;
-                    parents.push(TwoDSolution::from_layouts(
-                        "partial-parent",
-                        false,
-                        &input.sheets,
-                        vec![layout(stock, common)],
-                        leftover.expanded_items(),
-                        SolverMetrics2D { iterations: 0, explored_states: 0, notes: Vec::new() },
-                        0,
-                    ));
+                    parents.push(
+                        TwoDSolution::from_layouts(
+                            "partial-parent",
+                            false,
+                            &input.sheets,
+                            vec![layout(stock, common)],
+                            leftover.expanded_items(),
+                            SolverMetrics2D {
+                                iterations: 0,
+                                explored_states: 0,
+                                notes: Vec::new(),
+                            },
+                            0,
+                        )
+                        .expect("fixture totals must fit"),
+                    );
                 }
             }
             // Independent exhaustive allocation enumerates every combination of
@@ -801,7 +817,8 @@ mod tests {
                                 notes: Vec::new(),
                             },
                             0,
-                        );
+                        )
+                        .expect("fixture totals must fit");
                         if oracle.as_ref().is_none_or(|best| candidate.is_better_than(best)) {
                             oracle = Some(candidate);
                         }
@@ -883,8 +900,18 @@ mod tests {
             ..TwoDOptions::default()
         };
         let baseline = super::super::solve_2d(input.clone(), options.clone()).expect("baseline");
+        assert_eq!((baseline.algorithm.as_str(), baseline.sheet_count), ("slicing_patterns", 5));
+        let with_patterns =
+            solve_2d_recombined(input.clone(), options.clone()).expect("with slicing");
+        assert!(!baseline.is_better_than(&with_patterns));
+        // With zero kerf the relief flag changes no coordinates but excludes
+        // the slicing shortcut. Keep testing the original independent gain.
+        let mut input = input;
+        input.sheets[0].edge_kerf_relief = true;
+        let baseline = super::super::solve_2d(input.clone(), options.clone()).expect("ensemble");
         let result = solve_2d_recombined(input.clone(), options.clone()).expect("recombined");
         assert_eq!(baseline.sheet_count, 6);
+        assert_eq!(result.algorithm, "pattern_recombination");
         assert_eq!(result.sheet_count, 5);
         assert_eq!(result.total_waste_area, 370);
         assert!(result.unplaced.is_empty());
