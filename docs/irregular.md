@@ -162,7 +162,12 @@ the exposed edge in at most 32 bands across the stock, also capped by
 ends of a band. A step can jump between bands. When two groups contain exactly
 the requested copies between them, the largest sum of their opposing edges
 gives the length required by those profiles. The solver rechecks the resulting
-placements against the source geometry.
+placements against the source geometry. If a positive-clearance layout fails
+that check, the solver retries the same part order and orientations once. It
+increases the distances of placement origins from the usable corner by a
+factor of `1 + 2⁻³⁶`. Dimensions and requested clearances stay fixed. This
+second readback can rescue a rounded contact without exploring extra fronts.
+The original layout is always tried first to preserve exact fits.
 
 Use this method for at least two pieces with single-component polygon exteriors
 on a rectangle without stock holes or defects. The search treats part holes as

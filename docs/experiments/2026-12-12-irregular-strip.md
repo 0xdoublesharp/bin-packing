@@ -48,8 +48,8 @@ placements.
 On the [earlier 24 cases](2026-10-28-irregular-comparison.md), the mixed job
 improved and the other 23 primary scores tied 𝄪 Ibis. This regression set
 uses the older 376b8d1 fixture selection. The mixed input has identical bytes
-at both upstream commits. The new path returned
-only three of those 24 results, including two simple open-dimension ties.
+at both upstream commits. Only three jobs used the new path, including two
+simple open-dimension ties.
 
 ## 24 separate fabrication orders
 
@@ -57,53 +57,61 @@ The [generator](../../scripts/irregular-strip-fixtures.py) fixed 248 parts
 across four orders each of gussets, tapered ribs, speaker baffles, brackets,
 sockets, and signs before scoring. The orders vary allowed angles, stock
 heights, and clearances. They are synthetic and are now regression cases.
-Every measured result in the table places every part. The two Rust rows
-and the tree search row come from the first corrected tree sweep. The
-general search rows come from separate runs. Cutting off a non-anytime
-search after 50 ms can interrupt work mid-pass. Use the dedicated tree
-search as the fast comparison.
+Every measured result in the table places every part. The final Rust rows
+are from a paired replay after we saw the initial results and added a
+clearance retry. The PackingSolver rows come from earlier runs on the
+same inputs. Cutting off a non-anytime search after 50 ms can interrupt work
+mid-pass. Use the dedicated tree search as the fast comparison.
 
 | Method | Total length (mm) ↓ | Median job (ms) ↓ | 𝄪 Kite wins / ties / losses |
 | --- | ---: | ---: | ---: |
-| 𝄪 Ibis | 13,603.0 | 39.24 | 14 / 8 / 2 |
-| 𝄪 Kite, including five contact fallbacks | 12,396.6 | 7.07 | — |
+| 𝄪 Ibis | 13,603.0 | 39.05 | 17 / 5 / 2 |
+| 𝄪 Kite, including two contact fallbacks | 11,568.5 | 4.73 | — |
+| PackingSolver tree search, 50 ms limit | 10,821.5 | 10.63 | 5 / 5 / 14 |
 | PackingSolver, general non-anytime search cut off at 50 ms | 17,291.9 | 56.07 | 23 / 0 / 1 |
-| PackingSolver tree search, 50 ms limit | 10,821.5 | 10.63 | 5 / 4 / 15 |
-| PackingSolver, 2 s limit | 10,354.0 | 2,000.11 | 0 / 4 / 20 |
+| PackingSolver, 2 s limit | 10,354.0 | 2,000.11 | 0 / 5 / 19 |
 
-Against 𝄪 Ibis, 𝄪 Kite saved 8.9% of total length. Weighting each length by
-its actual stock height gives 8.6% less cropped area. Summing per-order median
-times gives 326 ms versus 981 ms. Three ties came from the two-sided search
-and five came from falling back to 𝄪 Ibis. Rib
-order 08 grew from 878.28 to 1,025.33 mm (+16.7%) and sign order 23 grew by
-0.6%. The exposed edge cannot represent a cavity behind it or a part inside
-a hole. Three of the four bracket jobs fell back to contact search.
+Against 𝄪 Ibis, 𝄪 Kite saved 15.0% of total length. Weighting each length by
+its actual stock height gives 13.9% less cropped area. Summing per-order median
+times gives 216 ms versus 951 ms. Three ties came from the two-sided search
+and two came from falling back to 𝄪 Ibis. Rib order 08 grew from 878.28 to
+1,025.33 mm (+16.7%) and sign order 23 grew by 0.6%.
+
+### Why the retry matters
+
+Before tuning on these orders, 𝄪 Kite used 12,396.6 mm, saving 8.9% versus
+𝄪 Ibis, with 14 wins, eight ties, and two losses. Five jobs fell back after
+Rust rejected the reconstructed geometry. Reconstructing the same placements
+with slightly more distance between origins, then rerunning the unchanged
+validator, rescued three orders. Their lengths changed from 864 to 436 mm,
+549 to 396 mm, and 611 to 363.84 mm. Orders 12 and 16 still fell back.
+Lean accepted all 24 final layout certificates with their original clearances.
+The 15.0% result needs another test on fresh orders.
 
 ### A stronger fast comparison
 
-With a queue of eight, PackingSolver's tree search used 12.7% less total
-length than 𝄪 Kite. 𝄪 Kite was faster on the median job, but adding up the
-individual job medians favored PackingSolver (290 ms versus 326 ms).
-A second sweep produced the same lengths and rankings, with median times of
-10.37 and 7.08 ms and sums of 291 and 325 ms, respectively. The smallest
-𝄪 Kite win, order 17, was just 0.016 mm.
+With a queue of eight, PackingSolver's tree search used 6.5% less total
+length than the revised 𝄪 Kite. The sum of its per-job medians was 290 ms.
+Repeated runs reproduced its lengths, with sums of 291 and 301 ms. The
+smallest 𝄪 Kite win, order 17, was just 0.016 mm. Order 14 tied within the
+comparison tolerance. Different process warmups and separate measurement
+windows limit cross-library timing conclusions.
 
 The independent checker initially rejected a PackingSolver result on order 02.
 Nearly parallel edges caused cancellation in an intersection test, even though
 their bounding boxes were disjoint. The checker now rejects impossible
 intersections by bounding box and uses exact rational arithmetic near a zero
-determinant. Both sweeps above include all 24 orders after the correction.
+determinant. All reported comparisons include all 24 orders after the correction.
 
 ### Where to look next
 
 - All four speaker baffle jobs tied on length. Their median times were
-  7.15 ms for 𝄪 Kite, 13.16 ms for PackingSolver tree search, and 61.19 ms
+  7.00 ms for 𝄪 Kite, 13.16 ms for PackingSolver tree search, and 59.09 ms
   for 𝄪 Ibis. These orders include polygonal openings and braces.
-- Brackets and sockets account for 1,084 of the 1,575 mm net gap to the fast
-  tree search (69%). The four fallbacks in these two families account for
-  929 mm. First investigate why the strip search misses those jobs. Then
-  test whether reopening a deep notch at the join improves the remaining
-  orders. Use fresh orders and real model slices to test any new approach.
+- Tapered ribs account for 332 of the 747 mm remaining gap to the fast
+  tree search (45%). Test finer placement around sloping edges on new
+  orders and real model slices. The current search also misses cavities
+  behind the exposed edge and treats part holes as filled.
 
 ## Checks and replay
 
@@ -119,15 +127,15 @@ spacing, counts, and extents from the original shapes for all solvers.
 Measurements used one shared Apple Silicon host and three timed solves per
 method and order. Rust alternated its two methods and started a new process
 with one in-process warmup **before each measured solve**. Its release timer
-includes cloning, solving, and internal validation. Both methods used a beam
+includes cloning, solving, and internal validation. Both Rust methods used a beam
 of eight. 𝄪 Ibis allows 32,768 construction probes, 4,096 improvement probes,
 and 128 translations per orientation and bin. 𝄪 Kite allows up to 4,096
 retained fronts and 32 transverse bands.
 
 PackingSolver [8a311e8](https://github.com/fontanf/packingsolver/commit/8a311e8711b88ec99c167c614390bd06218ec6b8)
 ran in release mode with HiGHS and `not-anytime-sequential`. The reference
-batch followed the Rust batch. Each order had a separate warmup process and
-three fresh timed processes. Its timer can exceed the requested limit and
+and Rust batches ran separately. Each reference order had one warmup process
+and three fresh timed processes. Its timer can exceed the requested limit and
 include work after the best result. Process startup and independent readback
 are outside the internal timers. Rust benefits from a warm process, machine
 load can vary between batches, and these budgets differ. These timings describe
