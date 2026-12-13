@@ -59,6 +59,30 @@ mod external;
             self.assertEqual(ranges[path.resolve()], [(2, 13), (15, 16)])
             self.assertEqual(external, {core / 'model/external', core / 'model/external.rs'})
 
+    def test_excludes_probes_imports_and_explicit_modules_but_keeps_live_code(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            core = Path(temporary)
+            path = core / 'volume.rs'
+            path.write_text("""#[cfg(test)]
+#[derive(Debug, Default)]
+pub(super) struct Count { runs: usize }
+#[cfg(test)]
+thread_local! { static COUNT: Cell<usize> = Cell::new(0); }
+#[cfg(test)]
+use super::bounds::guide;
+fn live() {
+    #[cfg(test)]
+    { probe(); }
+    production();
+}
+#[cfg(test)]
+#[path = "helpers.rs"]
+mod different_name;
+""")
+            ranges, external = REPORT.test_scope(core)
+            self.assertEqual(ranges[path.resolve()], [(1, 3), (4, 5), (6, 7), (9, 10), (13, 15)])
+            self.assertEqual(external, {(core / 'helpers.rs').resolve()})
+
     def test_unrecognized_or_unterminated_test_items_fail_closed(self):
         for source in ['#[cfg(test)]\nimpl Thing {}\n', '#[cfg(test)]\nmod tests {\n',
                        'mod nested {\n    #[cfg(test)]\n    fn test() {}\n}\n']:

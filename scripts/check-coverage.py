@@ -88,20 +88,37 @@ def test_scope(core):
         code = ''.join(masked)
         spans = []
         for marker in re.finditer(r'^([ \t]*)#\[cfg\(test\)\][ \t]*\n', code, re.MULTILINE):
-            if marker.group(1):
-                raise ValueError(f'nested cfg(test) item needs explicit handling: {path}')
-            item = re.match(r'(?:pub(?:\([^)]*\))? )?(mod|fn) (\w+)', code[marker.end():])
-            if not item:
-                raise ValueError(f'unrecognized cfg(test) item: {path}')
+            offset = marker.end()
             start = text.count('\n', 0, marker.start()) + 1
-            module = re.match(r'(?:pub(?:\([^)]*\))? )?mod (\w+);', code[marker.end():])
+            explicit = re.match(r'#\[path = "([^"\n]+)"\]\n', text[offset:])
+            derive = re.match(r'#\[derive\([^\n]*\)\]\n', code[offset:])
+            if explicit or derive:
+                offset += (explicit or derive).end()
+            body = code[offset:]
+            visibility = r'(?:pub(?:\([^)]*\))? )?'
+            module = re.match(visibility + r'mod (\w+);', body)
+            use = re.match(r'use [\w:]+;', body)
+            probe = marker.group(1) and body.startswith(marker.group(1) + '{')
+            if marker.group(1) and not probe:
+                raise ValueError(f'nested cfg(test) item needs explicit handling: {path}')
+            if explicit and not module:
+                raise ValueError(f'unrecognized test module: {path}')
             if module:
-                parent = path.parent if path.name in {'mod.rs', 'lib.rs'} else path.with_suffix('')
-                module_path = parent / module.group(1)
-                external.update({module_path.with_suffix('.rs'), module_path})
-                end = text.count('\n', 0, marker.end() + module.end()) + 1
+                if explicit:
+                    external.add((path.parent / explicit.group(1)).resolve())
+                else:
+                    parent = path.parent if path.name in {'mod.rs', 'lib.rs'} else path.with_suffix('')
+                    module_path = parent / module.group(1)
+                    external.update({module_path.with_suffix('.rs'), module_path})
+                last = offset + module.end()
+            elif use:
+                last = offset + use.end()
+            elif probe or body.startswith('thread_local! {') or re.match(
+                    visibility + r'(?:(?:mod|fn) \w+|struct \w+ \{)', body):
+                last = block_end(text, offset)
             else:
-                end = text.count('\n', 0, block_end(text, marker.end())) + 1
+                raise ValueError(f'unrecognized cfg(test) item: {path}')
+            end = text.count('\n', 0, last) + 1
             spans.append((start, end))
         ranges[path.resolve()] = spans
     return ranges, external
