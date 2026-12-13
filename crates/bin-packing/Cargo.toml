@@ -36,7 +36,8 @@ parallel = ["dep:rayon"]
 [dev-dependencies]
 criterion.workspace = true
 proptest.workspace = true
-serde_json.workspace = true
+# The validator reconstructs extents exactly from the serialized origins.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 [[bench]]
 name = "solver_benches"

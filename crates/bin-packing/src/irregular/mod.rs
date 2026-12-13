@@ -26,17 +26,15 @@ pub fn solve_irregular(
 /// edges together. For small orders it also tries moving one part at a time,
 /// allowing the others to slide along the open dimension. It checks both
 /// candidates against the original geometry and keeps the better valid one.
-/// The result can use more or less strip than the
-/// ordinary solver. For a quality comparison, run both and compare complete
-/// layouts using the selected objective.
+/// The result can use more or less strip than the ordinary solver. To compare
+/// material use, run both and score complete layouts under the same objective.
 ///
 /// The strip path retains up to `beam_width` fronts per copy-count vector
 /// and `max_states` fronts in total. It separately tries at most
 /// `min(max_states, 24 * copies)` relocations for up to 20 copies.
-/// It only returns complete layouts. A miss,
-/// unsupported geometry, or insufficient budget runs the ordinary solver
-/// with its own full limits. [`IrregularSolution::algorithm`] identifies
-/// which method produced the layout.
+/// The strip path only returns complete layouts. A miss, unsupported geometry,
+/// or insufficient budget runs the ordinary solver with its own full limits.
+/// [`IrregularSolution::algorithm`] identifies which method produced the layout.
 ///
 /// # Errors
 /// Returns the same input and validation errors as [`solve_irregular`].
@@ -840,6 +838,26 @@ mod tests {
         let decoded: IrregularSolution =
             serde_json::from_str(&encoded).expect("deserialize irregular result");
         validate_irregular(&problem, &decoded).expect("serialized independent readback");
+    }
+
+    #[test]
+    fn fractional_origins_preserve_reconstructed_extents_after_json_readback() {
+        let problem = IrregularProblem {
+            bins: vec![bin(rectangle(200., 200.))],
+            demands: vec![fixed_demand(rectangle(5., 57.), 1)],
+        };
+        let mut result = assert_valid(&problem, IrregularOptions::default());
+        let layout = &mut result.layouts[0];
+        // A transverse band from the stand orders. Rounding just the
+        // reported height down by one ulp must still fail validation.
+        layout.placements[0].y = 133.66666666666666;
+        layout.used_height = layout.placements[0].y + 57.;
+        validate_irregular(&problem, &result).expect("fractional contact");
+        let wire = serde_json::to_vec(&result).expect("serialize");
+        let mut decoded: IrregularSolution = serde_json::from_slice(&wire).expect("deserialize");
+        validate_irregular(&problem, &decoded).expect("exact readback");
+        decoded.layouts[0].used_height = decoded.layouts[0].used_height.next_down();
+        assert!(validate_irregular(&problem, &decoded).is_err());
     }
 
     #[test]
