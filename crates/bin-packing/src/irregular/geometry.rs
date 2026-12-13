@@ -908,7 +908,7 @@ fn circles_clear(a: Circle, b: Circle, spacing: f64, inside: bool) -> bool {
 
 // A validated polygon with four axis-aligned sides, no holes, and no other
 // components coincides with its envelope.
-fn is_rectangle(shape: &PreparedShape) -> bool {
+pub(super) fn is_rectangle(shape: &PreparedShape) -> bool {
     let [polygon] = shape.geometry.0.as_slice() else {
         return false;
     };

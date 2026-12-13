@@ -16,7 +16,31 @@ pub fn solve_irregular(
     problem: IrregularProblem,
     options: IrregularOptions,
 ) -> Result<IrregularSolution> {
-    engine::solve(problem, options)
+    engine::solve(problem, options, false)
+}
+
+/// Try a two-sided strip search before falling back to [`solve_irregular`].
+///
+/// This opt-in heuristic minimizes one open dimension on rectangular stock.
+/// It builds groups with complementary copy counts and slides their exposed
+/// edges together. A successful candidate is checked against the original
+/// geometry and returned directly. It can use more or less strip than the
+/// ordinary solver. For a quality comparison, run both and compare complete
+/// layouts using the selected objective.
+///
+/// The strip path retains up to `beam_width` fronts per copy-count vector
+/// and `max_states` fronts in total. It only returns complete layouts. A miss,
+/// unsupported geometry, or insufficient budget runs the ordinary solver
+/// with its own full limits. [`IrregularSolution::algorithm`] identifies
+/// which method produced the layout.
+///
+/// # Errors
+/// Returns the same input and validation errors as [`solve_irregular`].
+pub fn solve_irregular_strip(
+    problem: IrregularProblem,
+    options: IrregularOptions,
+) -> Result<IrregularSolution> {
+    engine::solve(problem, options, true)
 }
 
 /// Validate every returned source transform and all reported totals independently.
@@ -97,6 +121,133 @@ mod tests {
         let result = solve_irregular(problem.clone(), options).expect("irregular packing");
         validate_irregular(problem, &result).expect("independent geometry validation");
         result
+    }
+
+    #[test]
+    fn strip_compacts_the_public_mixed_shapes_and_preserves_the_default() {
+        // PackingSolver open_dimension_x_mixed_shapes, all coordinates from
+        // the input. No reference output or placement order is supplied.
+        let either = |shape, count| IrregularDemand {
+            allowed_rotations: [0., 180.]
+                .into_iter()
+                .map(|a| RotationRange2D { start: a, end: a })
+                .collect(),
+            ..fixed_demand(shape, count)
+        };
+        let problem = IrregularProblem {
+            bins: vec![bin(rectangle(100., 20.))],
+            demands: vec![
+                either(polygon(&[(0., 0.), (8., 0.), (8., 2.), (2., 2.), (2., 10.), (0., 10.)]), 4),
+                either(polygon(&[(0., 0.), (9., 0.), (0., 7.)]), 4),
+                either(polygon(&[(0., 0.), (10., 0.), (7., 5.), (3., 5.)]), 3),
+                fixed_demand(rectangle(6., 4.), 3),
+            ],
+        };
+        let options = IrregularOptions {
+            objective: IrregularObjective::OpenDimensionX,
+            ..Default::default()
+        };
+        let compact =
+            solve_irregular_strip(problem.clone(), options.clone()).expect("strip layout");
+        assert!(compact.feasible && compact.search_truncated);
+        assert_eq!(compact.algorithm, "native_irregular_strip");
+        assert_eq!(compact.layouts[0].placements.len(), 14);
+        assert!(compact.layouts[0].used_width < 24.21);
+        assert!(compact.explored_states > 0 && compact.explored_states <= options.max_states);
+        assert_eq!(compact.construction_probes, 0);
+        let wire = serde_json::to_vec(&compact).expect("encode");
+        let decoded = serde_json::from_slice(&wire).expect("decode");
+        validate_irregular(&problem, &decoded).expect("round trip");
+        assert_eq!(compact, decoded);
+        assert_eq!(
+            compact,
+            solve_irregular_strip(problem.clone(), options.clone()).expect("repeat")
+        );
+        let ordinary = assert_valid(&problem, options);
+        assert_eq!(ordinary.algorithm, "native_irregular_contact");
+        let mut forged = compact.clone();
+        forged.search_truncated = false;
+        assert!(validate_irregular(&problem, &forged).is_err());
+        forged.search_truncated = true;
+        forged.options.max_states = 10_000;
+        for count in [1, 8193] {
+            forged.explored_states = count;
+            assert!(validate_irregular(&problem, &forged).is_err());
+        }
+        let mut overlap = compact;
+        let layout = &mut overlap.layouts[0];
+        let repeated = layout.placements[0].clone();
+        let duplicate = layout
+            .placements
+            .iter_mut()
+            .skip(1)
+            .find(|p| p.demand_index == repeated.demand_index)
+            .expect("second copy");
+        *duplicate = repeated;
+        assert!(validate_irregular(&problem, &overlap).is_err());
+    }
+
+    #[test]
+    fn strip_preserves_off_origin_sources_gaps_and_both_axes() {
+        for objective in [IrregularObjective::OpenDimensionX, IrregularObjective::OpenDimensionY] {
+            let vertical = objective == IrregularObjective::OpenDimensionY;
+            let (w, h) = if vertical { (6., 40.) } else { (40., 6.) };
+            let mut stock =
+                bin(polygon(&[(-7., 10.), (w - 7., 10.), (w - 7., 10. + h), (-7., 10. + h)]));
+            stock.spacing = 1.;
+            let mut part = fixed_demand(polygon(&[(-2., 6.), (2., 6.), (2., 10.), (-2., 10.)]), 3);
+            part.allowed_rotations = vec![RotationRange2D { start: 90., end: 90. }];
+            let problem = IrregularProblem { bins: vec![stock], demands: vec![part] };
+            let options = IrregularOptions {
+                objective,
+                item_spacing: 0.5,
+                bin_spacing: 0.25,
+                ..Default::default()
+            };
+            let result = solve_irregular_strip(problem.clone(), options).expect("off-origin strip");
+            assert_eq!(result.algorithm, "native_irregular_strip");
+            validate_irregular(&problem, &result).expect("readback");
+            let layout = &result.layouts[0];
+            assert_eq!(if vertical { layout.used_height } else { layout.used_width }, 14.);
+            assert!(layout.placements.iter().all(|p| p.rotation_degrees == 90. && !p.mirrored));
+        }
+    }
+
+    #[test]
+    fn strip_fallback_preserves_the_ordinary_budget_and_solution() {
+        let base = IrregularProblem {
+            bins: vec![bin(rectangle(4., 4.))],
+            demands: vec![fixed_demand(rectangle(2., 2.), 2)],
+        };
+        let open = IrregularOptions {
+            objective: IrregularObjective::OpenDimensionX,
+            ..Default::default()
+        };
+        let compare = |problem: IrregularProblem, options: IrregularOptions| {
+            let ordinary = solve_irregular(problem.clone(), options.clone()).expect("ordinary");
+            assert_eq!(solve_irregular_strip(problem, options).expect("fallback"), ordinary);
+        };
+        compare(base.clone(), IrregularOptions::default());
+        for max_states in [0, 1] {
+            compare(base.clone(), IrregularOptions { max_states, ..open.clone() });
+        }
+        let mut blocked = base.clone();
+        blocked.bins[0].defects.push(rectangle(1., 1.));
+        compare(blocked, open.clone());
+        let mut none = base.clone();
+        none.bins[0].quantity = Some(0);
+        compare(none, open.clone());
+        let mut curves = base.clone();
+        curves.demands[0].shape = circle(0., 0., 1.);
+        compare(curves, open.clone());
+        let mut tight = base.clone();
+        tight.bins[0].shape = rectangle(3., 3.);
+        compare(tight, open.clone());
+        let invalid = IrregularOptions { beam_width: 0, ..open };
+        assert!(matches!(
+            solve_irregular_strip(base, invalid),
+            Err(crate::BinPackingError::InvalidConstraint { .. })
+        ));
     }
 
     #[test]

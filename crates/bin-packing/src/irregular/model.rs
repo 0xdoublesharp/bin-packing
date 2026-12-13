@@ -175,11 +175,13 @@ pub enum IrregularObjective {
 pub struct IrregularOptions {
     /// Requested material or profit objective.
     pub objective: IrregularObjective,
-    /// Maximum charged geometry probes in bounded improvement, excluding baseline.
+    /// Maximum improvement probes after ordinary construction. The optional
+    /// strip search uses this as a separate limit on retained fronts.
     pub max_states: usize,
-    /// Maximum retained complete or partial construction candidates.
+    /// Maximum retained construction candidates or strip fronts per inventory.
     pub beam_width: usize,
     /// Maximum anchor translations considered per demand/orientation/bin.
+    /// The strip search also caps the number of transverse bands at this value.
     pub max_candidates_per_item: usize,
     /// Largest angular sample gap for non-discrete permitted intervals.
     pub rotation_step_degrees: f64,
@@ -245,7 +247,7 @@ pub struct IrregularLayout {
 /// An irregular nesting result and the controls needed for independent readback.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IrregularSolution {
-    /// Algorithm identifying native contact-anchor polygon nesting.
+    /// Winning search, `native_irregular_contact` or `native_irregular_strip`.
     pub algorithm: String,
     /// Options used for approximation, transformations, spacing and ranking.
     pub options: IrregularOptions,
@@ -259,7 +261,8 @@ pub struct IrregularSolution {
     pub total_profit: f64,
     /// Whether all demands were placed.
     pub feasible: bool,
-    /// Number of charged geometry probes after baseline construction.
+    /// Improvement probes after ordinary construction, or the total retained
+    /// nonempty fronts for a strip result. Counts refer to the winning search.
     pub explored_states: usize,
     /// Number of geometric probes in greedy baseline construction.
     pub construction_probes: usize,

@@ -1,0 +1,380 @@
+//! Meet in the middle on two strip fronts. A band stores the ends of an
+//! affine envelope, with separate one-sided limits at each transverse step.
+//! These are search hints. Only a full check of the original shapes can
+//! authorize returning a layout.
+
+pub(super) const MAX_BANDS: usize = 32;
+pub(super) const MAX_FRONTS: usize = 8192;
+const SAMPLES: usize = 2 * MAX_BANDS + 1;
+
+/// Horizontal coordinates are measured in powers of two. Each piece spans
+/// at most 2^16 ticks, so even the sum of 64 pieces over 64 samples, with
+/// a penalty for every step, fits comfortably in i64.
+type Tick = i64;
+
+#[derive(Debug)]
+pub(super) struct Profile {
+    pub row: usize,
+    pub angle: usize,
+    width: Tick,
+    left: Vec<Tick>,
+    right: Vec<Tick>,
+    cost: Tick,
+}
+
+impl Profile {
+    /// Sweep edges through at most 32 bands. Expand by a square of side
+    /// `gap` to guarantee at least the requested Euclidean separation in
+    /// exact arithmetic. The common half-gap cancels on reconstruction.
+    pub(super) fn new(
+        row: usize,
+        angle: usize,
+        points: &[(f64, f64)],
+        pitch: f64,
+        unit: f64,
+        gap: f64,
+    ) -> Option<Self> {
+        let high = points.iter().map(|p| p.1).fold(0., f64::max) + gap;
+        let width = points.iter().map(|p| p.0).fold(0., f64::max) + gap;
+        let bands = (high / pitch).ceil() as usize;
+        if !(1..=MAX_BANDS).contains(&bands) || !(0.0..=65_536.0).contains(&(width / unit)) {
+            return None;
+        }
+        let span = (width / unit).ceil() as Tick;
+        let mut left = Vec::with_capacity(2 * bands);
+        let mut right = Vec::with_capacity(2 * bands);
+        for i in 0..bands {
+            let y0 = i as f64 * pitch;
+            let y1 = (i + 1) as f64 * pitch;
+            let mut low = [width; 2];
+            let mut upper = [0_f64; 2];
+            let mut clipped = false;
+            for pair in points.windows(2) {
+                let ((x0, a), (x1, b)) = (pair[0], pair[1]);
+                let lo = a.min(b);
+                let hi = a.max(b);
+                if hi + gap <= y0 || lo >= y1 {
+                    continue;
+                }
+                // At an edge endpoint inside the band a new supporting
+                // line may appear. Enclose the entire clipped segment in
+                // that case. Otherwise its extrema are affine in y.
+                clipped |= [lo, hi, lo + gap, hi + gap].iter().any(|&v| y0 < v && v < y1);
+                let x_at = |y: f64| {
+                    if y == a {
+                        x0
+                    } else if y == b {
+                        x1
+                    } else {
+                        x0 + (x1 - x0) * ((y - a) / (b - a))
+                    }
+                };
+                for (j, y) in [y0, y1].into_iter().enumerate() {
+                    let (u, v) = if a == b {
+                        (x0, x1)
+                    } else {
+                        (x_at((y - gap).clamp(lo, hi)), x_at(y.clamp(lo, hi)))
+                    };
+                    low[j] = low[j].min(u.min(v));
+                    upper[j] = upper[j].max(u.max(v) + gap);
+                }
+            }
+            if clipped {
+                low = [low[0].min(low[1]); 2];
+                upper = [upper[0].max(upper[1]); 2];
+            }
+            for (l, r) in low.into_iter().zip(upper) {
+                if l > r || !l.is_finite() || !r.is_finite() {
+                    return None;
+                }
+                left.push(((l / unit).floor() as Tick).clamp(0, span));
+                right.push(((r / unit).ceil() as Tick).clamp(0, span));
+            }
+        }
+        let cost = cost(&right);
+        Some(Self { row, angle, width: span, left, right, cost })
+    }
+
+    /// Reverse the direction of the sweep. This is a change of coordinate
+    /// frame only. The physical part retains its original legal orientation.
+    fn reverse(&self) -> Self {
+        let right = self.left.iter().map(|v| self.width - v).collect::<Vec<_>>();
+        Self {
+            row: self.row,
+            angle: self.angle,
+            width: self.width,
+            left: self.right.iter().map(|v| self.width - v).collect(),
+            cost: cost(&right),
+            right,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Step {
+    pub variant: usize,
+    pub band: usize,
+    pub x: Tick,
+}
+
+struct Front {
+    edge: Vec<Tick>,
+    path: Vec<Step>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Choice {
+    score: Tick,
+    band: usize,
+    variant: usize,
+    parent: usize,
+    offset: Tick,
+}
+
+/// For a fixed inventory the total material is constant. Minimize the
+/// area behind the front, charging half a band of extra area per unit of
+/// exposed variation. This discourages deep, narrow, unusable gaps.
+fn cost(edge: &[Tick]) -> Tick {
+    edge.iter().sum::<Tick>() + edge.windows(2).map(|w| (w[1] - w[0]).abs()).sum::<Tick>()
+}
+
+/// Prefix and suffix costs let each translation reuse unchanged bands.
+fn scores(edge: &[Tick]) -> ([Tick; SAMPLES], [Tick; SAMPLES]) {
+    let mut pre = [0; SAMPLES];
+    let mut post = [0; SAMPLES];
+    for (i, &x) in edge.iter().enumerate() {
+        pre[i + 1] = pre[i] + x + if i > 0 { (x - edge[i - 1]).abs() } else { 0 };
+    }
+    for (i, &x) in edge.iter().enumerate().rev() {
+        post[i] = post[i + 1] + x + edge.get(i + 1).map_or(0, |v| (x - v).abs());
+    }
+    (pre, post)
+}
+
+/// With a fixed row, the first non-overlapping horizontal position is
+/// the maximum of the differences at the ends of the affine segments.
+fn choices_for(out: &mut Vec<Choice>, parent: usize, edge: &[Tick], p: &Profile, variant: usize) {
+    let (pre, post) = scores(edge);
+    let len = p.left.len();
+    for band in 0..=(edge.len() - len) / 2 {
+        let l = 2 * band;
+        let r = l + len;
+        let x = edge[l..r].iter().zip(&p.left).map(|(e, l)| e - l).fold(0, Tick::max);
+        let mut score = pre[l] + post[r] + p.cost + len as Tick * x;
+        if l > 0 {
+            score += (edge[l - 1] - x - p.right[0]).abs();
+        }
+        if r < edge.len() {
+            score += (edge[r] - x - p.right[len - 1]).abs();
+        }
+        out.push(Choice { score, band, variant, parent, offset: x });
+    }
+}
+
+/// Mixed radix represents the remaining quantities. Consuming one copy
+/// subtracts its stride. The opposite group needs the complementary key.
+struct Inventory {
+    strides: Vec<usize>,
+    counts: Vec<usize>,
+    depths: Vec<usize>,
+    cap: usize,
+}
+
+impl Inventory {
+    fn new(counts: &[usize], cap: usize, limit: usize) -> Option<Self> {
+        let mut strides = vec![1; counts.len()];
+        let mut slots = 1usize;
+        for (stride, &n) in strides.iter_mut().zip(counts).rev() {
+            *stride = slots;
+            slots = slots.checked_mul(n + 1)?;
+            if slots > limit.min(4096) {
+                return None;
+            }
+        }
+        let total = counts.iter().sum::<usize>();
+        let depths = (0..slots)
+            .map(|key| {
+                total - strides.iter().zip(counts).map(|(s, n)| key / s % (n + 1)).sum::<usize>()
+            })
+            .collect::<Vec<_>>();
+        // Complementary layers have equal sizes. Counting all nonempty,
+        // non-full keys once plus a middle layer covers both half searches
+        // even for odd quantities, where the second half is one step longer.
+        let middle = depths.iter().filter(|&&d| d == total.div_ceil(2)).count();
+        let cap = cap.min(limit.min(MAX_FRONTS) / (slots + middle - 2));
+        (cap > 0).then(|| Self { strides, counts: counts.to_vec(), depths, cap })
+    }
+
+    fn parent(&self, key: usize, row: usize) -> Option<usize> {
+        let stride = self.strides[row];
+        let n = self.counts[row];
+        (key / stride % (n + 1) < n).then_some(key + stride)
+    }
+}
+
+/// Build at most `cap` distinct fronts per inventory. Process one target
+/// bucket at a time to bound temporary proposals by variants × rows × cap.
+fn extend(
+    profiles: &[Profile],
+    inv: &Inventory,
+    height: usize,
+    depth: usize,
+    kept: &mut usize,
+) -> Vec<Vec<Front>> {
+    let slots = inv.depths.len();
+    let mut groups: Vec<Vec<Front>> = (0..slots).map(|_| Vec::new()).collect();
+    groups[slots - 1].push(Front { edge: vec![0; 2 * height], path: Vec::new() });
+    let mut choices = vec![];
+    for d in 1..=depth {
+        for (key, _) in inv.depths.iter().enumerate().filter(|&(_, v)| *v == d) {
+            choices.clear();
+            for (variant, p) in profiles.iter().enumerate() {
+                if let Some(parent) = inv.parent(key, p.row) {
+                    for (i, source) in groups[parent].iter().enumerate() {
+                        choices_for(&mut choices, i, &source.edge, p, variant);
+                    }
+                }
+            }
+            // Leave room for multiple construction orders that yield the
+            // same edge. Missing a distinct edge only reduces search breadth.
+            let keep = 6 * inv.cap;
+            if choices.len() > keep {
+                choices.select_nth_unstable(keep);
+                choices.truncate(keep);
+            }
+            choices.sort_unstable();
+            let mut bucket: Vec<Front> = Vec::new();
+            for c in &choices {
+                let p = &profiles[c.variant];
+                let source = &groups[key + inv.strides[p.row]][c.parent];
+                let mut edge = source.edge.clone();
+                for (v, r) in edge[2 * c.band..].iter_mut().zip(&p.right) {
+                    *v = c.offset + r;
+                }
+                if bucket.iter().any(|s| s.edge == edge) {
+                    continue;
+                }
+                let mut path = source.path.clone();
+                path.push(Step { variant: c.variant, band: c.band, x: c.offset });
+                bucket.push(Front { edge, path });
+                if bucket.len() == inv.cap {
+                    break;
+                }
+            }
+            *kept += bucket.len();
+            groups[key] = bucket;
+        }
+        for (group, &layer) in groups.iter_mut().zip(&inv.depths) {
+            if layer == d - 1 {
+                *group = Vec::new();
+            }
+        }
+    }
+    groups
+}
+
+/// The smallest gap-free separation of two fronts is the maximum of
+/// their pointwise sums. Testing a pair costs O(bands), independent of
+/// vertex count and group size. No copies are split or rounded.
+pub(super) fn build(
+    profiles: &[Profile],
+    quantities: &[usize],
+    height: usize,
+    cap: usize,
+    limit: usize,
+) -> Option<(usize, Vec<Step>)> {
+    // The quotient of the full height and its pitch can round above an
+    // integer. In that case do not subtract an oversized profile length.
+    if !(1..=MAX_BANDS).contains(&height) || profiles.iter().any(|p| p.left.len() > 2 * height) {
+        return None;
+    }
+    let size = quantities.iter().sum::<usize>();
+    let inv = Inventory::new(quantities, cap, limit)?;
+    let mut kept = 0;
+    let left = extend(profiles, &inv, height, size / 2, &mut kept);
+    let reverse = profiles.iter().map(Profile::reverse).collect::<Vec<_>>();
+    let right = extend(&reverse, &inv, height, size - size / 2, &mut kept);
+    let mut best = Tick::MAX;
+    let mut path = vec![];
+    for (group, others) in left.iter().zip(right.iter().rev()) {
+        for a in group {
+            for b in others {
+                let w = a.edge.iter().zip(&b.edge).map(|(a, b)| a + b).max()?;
+                if w < best {
+                    best = w;
+                    path = a.path.clone();
+                    path.extend(
+                        b.path
+                            .iter()
+                            .map(|p| Step { x: w - p.x - profiles[p.variant].width, ..*p }),
+                    );
+                }
+            }
+        }
+    }
+    (path.len() == size).then_some((kept, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_steps_preserve_the_two_limits_at_a_notch() {
+        let p = Profile::new(
+            0,
+            0,
+            &[(0., 0.), (4., 0.), (4., 1.), (1., 1.), (1., 2.), (0., 2.), (0., 0.)],
+            1.,
+            1.,
+            0.,
+        )
+        .expect("L");
+        assert_eq!(p.right, [4, 4, 1, 1]);
+        assert_eq!(p.reverse().left, [0, 0, 3, 3]);
+        assert_eq!(p.reverse().reverse().right, p.right);
+        let mut moves = Vec::new();
+        let edge = [5, 4, 7, 6, 2, 0];
+        choices_for(&mut moves, 0, &edge, &p.reverse(), 0);
+        assert_eq!(moves.len(), 2);
+        for m in moves {
+            let start = 2 * m.band;
+            let mut extended = edge;
+            for (v, value) in extended[start..].iter_mut().zip(p.reverse().right) {
+                *v = m.offset + value;
+            }
+            assert_eq!(m.score, cost(&extended));
+            assert_eq!(m.offset, if start == 0 { 5 } else { 7 });
+        }
+    }
+
+    #[test]
+    fn odd_and_even_half_searches_obey_the_total_front_limit() {
+        for qty in [vec![1, 1], vec![2, 1], vec![3, 1, 1], vec![4, 4, 3, 3], vec![64]] {
+            let inv = Inventory::new(&qty, 8, 4096).expect("small inventory");
+            let n = qty.iter().sum::<usize>();
+            let total = [n / 2, n.div_ceil(2)]
+                .into_iter()
+                .map(|d| inv.depths.iter().filter(|&&k| k > 0 && k <= d).count())
+                .sum::<usize>();
+            assert!(total * inv.cap <= 4096);
+            for (key, depth) in inv.depths.iter().enumerate() {
+                assert_eq!(depth + inv.depths[inv.depths.len() - 1 - key], n);
+                for i in 0..qty.len() {
+                    if let Some(parent) = inv.parent(key, i) {
+                        assert_eq!(inv.depths[parent] + 1, *depth);
+                    }
+                }
+            }
+        }
+        assert!(Inventory::new(&[1; 32], 8, 200_000).is_none());
+        assert!(Inventory::new(&[4, 4, 3, 3], 8, 400).is_none());
+    }
+
+    #[test]
+    fn oversized_profile_declines_before_unsigned_subtraction() {
+        let part = Profile::new(0, 0, &[(0., 0.), (1., 0.), (0., 2.), (0., 0.)], 1., 1., 0.)
+            .expect("part");
+        assert!(build(&[part], &[2], 1, 8, 4096).is_none());
+    }
+}

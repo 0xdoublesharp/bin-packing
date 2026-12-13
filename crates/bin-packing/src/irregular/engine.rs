@@ -1,5 +1,8 @@
 //! Indexed contact-anchor construction and bounded polygon-aware beam search.
 
+mod profile;
+mod strip;
+
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -20,6 +23,7 @@ const MAX_PARTS: usize = 64;
 const MAX_CONSTRUCTION_PROBES: usize = 32_768;
 const MAX_TOTAL_VERTICES: usize = 16_384;
 const MAX_ANCHOR_PROPOSALS: usize = 16_384;
+const STRIP_ALGORITHM: &str = "native_irregular_strip";
 const ALGORITHM: &str = "native_irregular_contact";
 
 struct Oriented {
@@ -740,8 +744,12 @@ fn finish(
 pub(super) fn solve(
     problem: IrregularProblem,
     options: IrregularOptions,
+    try_strip: bool,
 ) -> Result<IrregularSolution> {
     let prepared = prepare(&problem, &options)?;
+    if try_strip && let Some(result) = strip::solve(&problem, &prepared, &options) {
+        return Ok(result);
+    }
     let mut order = Vec::new();
     for (index, demand) in problem.demands.iter().enumerate() {
         order.extend(std::iter::repeat_n(index, demand.quantity));
@@ -848,7 +856,17 @@ fn validate_prepared(
     prepared: &PreparedProblem,
     solution: &IrregularSolution,
 ) -> Result<()> {
-    if solution.algorithm != ALGORITHM
+    let strip = solution.algorithm == STRIP_ALGORITHM;
+    if strip
+        && (!strip::eligible(problem, prepared, &solution.options)
+            || !solution.feasible
+            || !solution.search_truncated
+            || !(prepared.total_quantity..=profile::MAX_FRONTS).contains(&solution.explored_states)
+            || solution.construction_probes != 0)
+    {
+        return Err(invalid("invalid strip result metadata"));
+    }
+    if (!strip && solution.algorithm != ALGORITHM)
         || solution.unplaced_quantities.len() != problem.demands.len()
         || solution.layouts.len() > prepared.total_quantity
         || solution.explored_states > solution.options.max_states
