@@ -155,7 +155,8 @@ pub fn solve_2d_candidates(
 }
 
 /// Visit complete, distinct candidates including the surviving states of
-/// the guillotine beam. Through-cut searches also sample widths 4, 16
+/// the guillotine beam. Through-cut searches also reserve edge clearance
+/// for a full blade pass and sample widths 4, 16
 /// and 32 inside the solve limit. Break to stop before the next solve. Returns the
 /// number of top-level trials attempted, including unsuccessful ones.
 ///
@@ -210,6 +211,46 @@ pub fn solve_2d_clearance_candidates(
         },
     )?;
     Ok(result)
+}
+
+// Inset the two high edges by a kerf so a narrow remaining strip cannot
+// strand the last panel. Re-evaluate on the unmodified stock before ranking.
+fn inset_trial(problem: &TwoDProblem, options: &TwoDOptions) -> Result<Option<IndexedSolution2D>> {
+    let mut inset = problem.clone();
+    for stock in &mut inset.sheets {
+        if !stock.edge_kerf_relief {
+            stock.width -= stock.kerf;
+            stock.height -= stock.kerf;
+        }
+    }
+    if inset.validate_source(true).is_err() || inset.ensure_feasible_demands().is_err() {
+        return Ok(None);
+    }
+    let c = solve_2d_indexed(&inset, options.clone())?;
+    if !c.solution.unplaced.is_empty() {
+        return Ok(None);
+    }
+    let layouts = c
+        .solution
+        .layouts
+        .into_iter()
+        .zip(c.demand_indices)
+        .zip(c.stock_indices)
+        .map(|((l, rows), stock_index)| super::geometry::IndexedLayout2D {
+            stock_index,
+            placements: rows.into_iter().zip(l.placements).collect(),
+        })
+        .collect();
+    let mut s =
+        super::geometry::evaluate_layouts(&index_names(problem), layouts, options.min_usable_side)?;
+    s.algorithm = "inset_guillotine".into();
+    restore_indices(problem, s).map(Some)
+}
+
+enum Trial {
+    Solve(TwoDAlgorithm, usize),
+    Spaced,
+    Inset,
 }
 
 fn visit(
@@ -275,22 +316,26 @@ fn visit(
         .filter(|&a| a != baseline);
     let uniform = !spaced.is_some_and(|(_, _, narrow)| narrow);
     let width = options.beam_width;
+    let inset = include_beam
+        && options.guillotine_required
+        && problem.sheets.iter().any(|s| s.kerf > 0 && !s.edge_kerf_relief);
     let alternate_widths = [4, 16, 32]
         .into_iter()
         .filter(|&w| include_beam && options.guillotine_required && w != width)
-        .map(|w| Some((Guillotine, w)));
+        .map(|w| Trial::Solve(Guillotine, w));
     for (pass, algorithm) in uniform
-        .then_some(Some((baseline, width)))
+        .then_some(Trial::Solve(baseline, width))
         .into_iter()
-        .chain(spaced.map(|_| None))
+        .chain(spaced.map(|_| Trial::Spaced))
+        .chain(inset.then_some(Trial::Inset))
         .chain(alternate_widths)
-        .chain(trials.filter(|_| uniform).map(|a| Some((a, width))))
+        .chain(trials.filter(|_| uniform).map(|a| Trial::Solve(a, width)))
         .take(limits.max_solves)
         .enumerate()
     {
         attempted += 1;
         let variants = match algorithm {
-            Some((algorithm, beam_width)) => {
+            Trial::Solve(algorithm, beam_width) => {
                 let trial = TwoDOptions { algorithm, beam_width, ..options.clone() };
                 if include_beam && algorithm == Guillotine {
                     super::guillotine::finalists(&index_names(problem), &trial)?
@@ -301,7 +346,8 @@ fn visit(
                     vec![solve_2d_indexed(problem, trial)?]
                 }
             }
-            None => {
+            Trial::Inset => inset_trial(problem, &options)?.into_iter().collect(),
+            Trial::Spaced => {
                 let Some((stock, gaps, _)) = spaced else { continue };
                 super::spacing::solve_2d_spaced(stock, gaps, options.min_usable_side)?
                     .into_iter()
@@ -470,5 +516,20 @@ mod tests {
         assert!(count > 1);
         let capped = CandidateOptions2D { max_waste_area: Some(0), ..limits };
         visit_2d_candidates(&p, options, &capped, |_| panic!("over budget")).expect("caps");
+    }
+
+    #[test]
+    fn reserved_edge_still_charges_real_stock_and_does_not_exclude_full_width_parts() {
+        let mut p = order();
+        p.sheets.truncate(1);
+        p.sheets[0].width = 19;
+        p.sheets[0].height = 16;
+        p.sheets[0].kerf = 2;
+        let c = inset_trial(&p, &TwoDOptions { guillotine_required: true, ..Default::default() })
+            .expect("solver")
+            .expect("inset");
+        assert_eq!((c.solution.layouts[0].width, c.solution.total_waste_area), (19, 204));
+        p.demands[0].width = 19;
+        assert!(inset_trial(&p, &Default::default()).expect("skip").is_none());
     }
 }
