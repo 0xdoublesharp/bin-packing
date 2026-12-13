@@ -8,6 +8,7 @@ vertical arrangements and primitive distances, independently of either solver.
 import argparse
 from collections import namedtuple
 from datetime import datetime, timezone
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -344,14 +345,35 @@ def point_arc_distance(p, edge):
 
 def intersections(first, second):
     if first.center is None and second.center is None:
+        # Disjoint projections rule out contact even if the two cross
+        # products below round to the same value on nearly parallel edges.
+        for i in (0, 1):
+            a, b = first.start[i], first.end[i]
+            c, d = second.start[i], second.end[i]
+            if max(a, b) < min(c, d) or max(c, d) < min(a, b):
+                return []
         ax, ay = first.end[0] - first.start[0], first.end[1] - first.start[1]
         bx, by = second.end[0] - second.start[0], second.end[1] - second.start[1]
+        dx, dy = second.start[0] - first.start[0], second.start[1] - first.start[1]
         determinant = ax * by - ay * bx
+        if ax == bx == 0 or ay == by == 0:
+            return []
+        if abs(determinant) <= 16 * math.ulp(max(abs(ax * by), abs(ay * bx))):
+            # Use exact arithmetic on the original binary coordinates only
+            # when cancellation threatens the direction test. Treating all
+            # such lines as parallel would miss genuine shallow crossings.
+            x, y = map(Fraction, first.start)
+            u, v = map(Fraction, second.start)
+            ax, ay = Fraction(first.end[0]) - x, Fraction(first.end[1]) - y
+            bx, by = Fraction(second.end[0]) - u, Fraction(second.end[1]) - v
+            dx, dy = u - x, v - y
+            determinant = ax * by - ay * bx
         if determinant == 0:
             return []  # Collinear endpoint X values are already arrangement events.
-        dx, dy = second.start[0] - first.start[0], second.start[1] - first.start[1]
         t, u = (dx * by - dy * bx) / determinant, (dx * ay - dy * ax) / determinant
-        return [(first.start[0] + t * ax, first.start[1] + t * ay)] if 0 <= t <= 1 and 0 <= u <= 1 else []
+        if 0 <= t <= 1 and 0 <= u <= 1:
+            return [(float(first.start[0] + t * ax), float(first.start[1] + t * ay))]
+        return []
     if first.center is None or second.center is None:
         line, curved = (first, second) if first.center is None else (second, first)
         dx, dy = line.end[0] - line.start[0], line.end[1] - line.start[1]

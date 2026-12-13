@@ -31,6 +31,21 @@ def layout(placements, copies=1, stock=0):
 
 
 class IrregularGeometryTests(unittest.TestCase):
+    def test_near_parallel_edges_preserve_clearance_and_true_crossings(self):
+        # Order 02. Rounded cross products previously put an intersection
+        # at the start of the first edge, outside the second edge's box.
+        a = MODULE.Edge((140.00000000000003, 126.78755533117074), (277., 4.787555331170736), None, 0)
+        b = MODULE.Edge((2., 249.67806628007588), (139., 127.67806628007588), None, 0)
+        for first, second in [(a, b), (b, a)]:
+            self.assertEqual(MODULE.intersections(first, second), [])
+            self.assertAlmostEqual(MODULE.primitive_distance(first, second), math.dist(a.start, b.end))
+        diagonal = MODULE.Edge((0., 0.), (1., 1.), None, 0)
+        epsilon = 2.0 ** -51
+        crossing = MODULE.Edge((0., epsilon), (1., 1. - epsilon), None, 0)
+        offset = MODULE.Edge((0., epsilon), (1., 1. + epsilon), None, 0)
+        self.assertEqual(MODULE.intersections(diagonal, crossing), [(0.5, 0.5)])
+        self.assertEqual(MODULE.intersections(diagonal, offset), [])
+
     def test_actual_material_interlocking_and_hole_occupancy(self):
         source = {'objective': 'feasibility', 'bin_types': [rectangle(2, 3)],
                   'item_types': [dict(polygon([(0, 0), (2, 0), (2, 1), (1, 1),
