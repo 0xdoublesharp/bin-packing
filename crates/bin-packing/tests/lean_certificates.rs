@@ -1658,6 +1658,14 @@ fn polygon_material_cases(cases: &mut Vec<Value>) {
         let x = joined.layouts[0].placements[0].x;
         case["solution"]["layouts"][0]["placements"][0]["x"] = json!(x + 0.25);
     });
+    reject(cases, &valid, "unsupported polygon rotation", |case| {
+        let row = joined.layouts[0].placements[0].demand_index;
+        case["problem"]["source"]["demands"][row]["allowed_rotations"][0]["end"] = json!(45);
+        case["solution"]["layouts"][0]["placements"][0]["rotation_degrees"] = json!(45);
+        case["rejection"] = json!(
+            "this checker supports only multiples of 90 degrees for points other than the origin"
+        );
+    });
     cases.push(valid);
 
     // Holdout order 04. Two translations 154 mm apart in binary became

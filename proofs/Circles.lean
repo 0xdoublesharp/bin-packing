@@ -234,7 +234,7 @@ def rotateCenter (center : Point) (angle : Int) : Except String Point := do
   if angle == 90 * units then return ⟨-center.y, center.x⟩
   if angle == 180 * units then return ⟨-center.x, -center.y⟩
   if angle == 270 * units then return ⟨center.y, -center.x⟩
-  throw "off-origin circle requires a quarter-turn orientation"
+  throw "this checker supports only multiples of 90 degrees for points other than the origin"
 
 structure Gaps where
   item : Int
