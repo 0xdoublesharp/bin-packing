@@ -149,11 +149,18 @@ fn main() -> HarnessResult<()> {
             })?]
         }
         "irregular" => {
-            use bin_packing::irregular::{IrregularOptions, IrregularProblem, solve_irregular};
+            use bin_packing::irregular::{
+                IrregularOptions, IrregularProblem, solve_irregular, solve_irregular_strip,
+            };
+            let solve = if std::env::args().any(|s| s == "--strip") {
+                solve_irregular_strip
+            } else {
+                solve_irregular
+            };
             let problem = serde_json::from_value::<IrregularProblem>(request.problem)?;
             let options = serde_json::from_value::<IrregularOptions>(request.options)?;
             vec![measure("irregular", request.warmups, request.repeats, || {
-                solve_irregular(problem.clone(), options.clone())
+                solve(problem.clone(), options.clone())
             })?]
         }
         "two_d" => {

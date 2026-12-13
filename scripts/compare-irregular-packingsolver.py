@@ -31,6 +31,10 @@ GEOMETRY_KEYS = {'type', 'width', 'height', 'x', 'y', 'radius', 'vertices', 'ele
                  'is_path', 'holes'}
 
 
+class RejectedCertificate(ValueError):
+    """An upstream result did not pass independent geometric or metric checks."""
+
+
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
@@ -707,9 +711,15 @@ def validate_certificate(case, certificate, payload):
     return checked
 
 
-def validate_rust(case, solution, options):
+def validate_rust(case, solution, options, *, strip=False):
     require(isinstance(solution, dict), 'missing Rust solution')
-    require(solution.get('algorithm') == 'native_irregular_contact', 'unexpected Rust algorithm')
+    if strip and solution.get('algorithm') == 'native_irregular_strip':
+        require(options['objective'] in ('open_dimension_x', 'open_dimension_y')
+                and solution.get('feasible') is True and solution.get('search_truncated') is True
+                and solution.get('construction_probes') == 0
+                and 0 < integer(solution.get('explored_states'), 'front count') <= 8192, 'invalid strip result')
+    else:
+        require(solution.get('algorithm') == 'native_irregular_contact', 'unexpected Rust algorithm')
     require(isinstance(solution.get('options'), dict), 'missing Rust controls')
     for key, expected in options.items():
         require(solution['options'].get(key) == expected, 'Rust changed requested controls: ' + key)
@@ -866,8 +876,10 @@ def run_rust(case, binary, folder, args, environment):
                'warmups': args.warmups, 'repeats': args.repeats, 'max_states': args.max_states}
     encoded = json.dumps(request, allow_nan=False)
     (folder / 'input.json').write_text(encoded + '\n')
-    output, wall = run_process([str(binary)], folder, environment,
-                               60 * (args.warmups + args.repeats), encoded)
+    strip = getattr(args, 'strip', False)
+    command = [str(binary)] + (['--strip'] if strip else [])
+    output, wall = run_process(command, folder, environment,
+                              60 * (args.warmups + args.repeats), encoded)
     payload = json.loads(output.stdout)
     require(payload.get('release_build') is True, 'Rust harness must be a release build')
     require(payload.get('dimension') == 'irregular' and payload.get('warmups') == args.warmups
@@ -880,7 +892,7 @@ def run_rust(case, binary, folder, args, environment):
     samples = variant.get('samples_ns')
     require(isinstance(samples, list) and len(samples) == args.repeats
             and all(type(v) is int and v > 0 for v in samples), 'invalid Rust timing samples')
-    checked = validate_rust(case, variant.get('result'), options)
+    checked = validate_rust(case, variant.get('result'), options, strip=strip)
     return {'request_sha256': canonical_hash(request), 'samples_seconds': [v / 1e9 for v in samples],
             'median_internal_seconds': statistics.median(samples) / 1e9,
             'process_seconds_all_samples': wall, 'validated': checked, 'full_result': payload}
@@ -903,10 +915,15 @@ def run_upstream(case, binary, folder, args, environment):
                    '--linear-programming-solver', 'highs', '--verbosity-level', '0',
                    '--only-write-at-the-end', '--output', str(sample / 'output.json'),
                    '--certificate', str(sample / 'certificate.json')]
+        if getattr(args, 'tree_queue', None):
+            command.extend(['--use-tree-search', '1', '--not-anytime-tree-search-queue-size', str(args.tree_queue)])
         _, wall = run_process(command, sample, environment, args.time_limit + 30)
         payload = json.loads((sample / 'output.json').read_text())
         certificate = json.loads((sample / 'certificate.json').read_text())
-        checked = validate_certificate(case, certificate, payload)
+        try:
+            checked = validate_certificate(case, certificate, payload)
+        except ValueError as exc:
+            raise RejectedCertificate(f"{case['name']} {sample.name}: {exc}") from exc
         if index >= args.warmups:
             samples.append({'process_seconds': wall, 'internal_seconds': payload['Output']['Time'],
                             'validated': checked, 'full_result': payload,
@@ -952,6 +969,7 @@ def main():
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--time-limit', type=float, default=2)
     parser.add_argument('--max-states', type=int, default=4096)
+    parser.add_argument('--strip', action='store_true', help='Try the two-sided Rust strip search')
     parser.add_argument('--case', action='append')
     parser.add_argument('--final', action='store_true', help='Mark a run after the source owner freezes the implementation')
     args = parser.parse_args()
@@ -990,6 +1008,8 @@ def main():
               'method': {'warmups': args.warmups, 'repeats': args.repeats,
                          'upstream_mode': 'not-anytime-sequential', 'upstream_lp_solver': 'highs',
                          'upstream_time_limit_seconds': args.time_limit,
+                         'rust_strip_requested': args.strip,
+                         'rust_strip_front_cap': min(args.max_states, 8192) if args.strip else None,
                          'rust_improvement_geometry_probes': args.max_states,
                          'rust_greedy_geometry_probe_cap': 32768,
                          'equal_effort_budgets': False, 'time_to_equal_quality_measured': False,
