@@ -277,6 +277,41 @@ fn solve_with_strategy(
     split_heuristic: SplitHeuristic,
     algorithm: &str,
 ) -> Result<TwoDSolution> {
+    let (mut beam, items, explored) = final_beam(problem, options, strategy, split_heuristic);
+    let Some(best) = beam.drain(..).next() else {
+        return Err(crate::BinPackingError::InvalidSolution {
+            reason: "empty guillotine beam".into(),
+        });
+    };
+    materialize(problem, options, algorithm, best, &items, explored, strategy.note(split_heuristic))
+}
+
+// Expose the terminal alternatives before the ordinary solve drops all but
+// its first state. This stays opt-in so ordinary jobs materialize one layout.
+pub(super) fn finalists(problem: &TwoDProblem, options: &TwoDOptions) -> Result<Vec<TwoDSolution>> {
+    let (beam, items, explored) =
+        final_beam(problem, options, GuillotineStrategy::BestAreaFit, SplitHeuristic::BeamBoth);
+    beam.into_iter()
+        .map(|state| {
+            materialize(
+                problem,
+                options,
+                "guillotine",
+                state,
+                &items,
+                explored,
+                "guillotine finalist",
+            )
+        })
+        .collect()
+}
+
+fn final_beam(
+    problem: &TwoDProblem,
+    options: &TwoDOptions,
+    strategy: GuillotineStrategy,
+    split_heuristic: SplitHeuristic,
+) -> (Vec<BeamState>, Vec<ItemInstance2D>, usize) {
     let mut items = problem.expanded_items();
     items.sort_by(|left, right| {
         let left_side = left.width.max(left.height);
@@ -293,7 +328,6 @@ fn solve_with_strategy(
     let mut beam =
         vec![BeamState { usage_counts: vec![0; problem.sheets.len()], ..BeamState::default() }];
     let mut explored_states = 0_usize;
-    let iterations = items.len();
     let mut proposals = Vec::new();
     let mut uses = Vec::new();
     let mut parent_had_reuse = Vec::new();
@@ -383,28 +417,19 @@ fn solve_with_strategy(
         beam = next;
     }
 
-    let best = match beam.into_iter().next() {
-        Some(best) => best,
-        None => {
-            // Beam is seeded non-empty and every iteration pushes at least one
-            // child per state, so this branch is unreachable in practice.
-            debug_assert!(false, "beam should not be empty");
-            return TwoDSolution::from_layouts(
-                algorithm,
-                true,
-                &problem.sheets,
-                Vec::new(),
-                Vec::new(),
-                SolverMetrics2D {
-                    iterations,
-                    explored_states,
-                    notes: vec!["beam search produced no states".to_string()],
-                },
-                options.min_usable_side,
-            );
-        }
-    };
+    (beam, items, explored_states)
+}
 
+fn materialize(
+    problem: &TwoDProblem,
+    options: &TwoDOptions,
+    algorithm: &str,
+    best: BeamState,
+    items: &[ItemInstance2D],
+    explored_states: usize,
+    note: &str,
+) -> Result<TwoDSolution> {
+    let iterations = items.len();
     let layouts = best
         .sheets
         .into_iter()
@@ -431,11 +456,7 @@ fn solve_with_strategy(
         &problem.sheets,
         layouts,
         best.unplaced.into_iter().map(|index| items[index].clone()).collect(),
-        SolverMetrics2D {
-            iterations,
-            explored_states,
-            notes: vec![strategy.note(split_heuristic).to_string()],
-        },
+        SolverMetrics2D { iterations, explored_states, notes: vec![note.to_string()] },
         options.min_usable_side,
     )
 }

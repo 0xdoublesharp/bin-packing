@@ -32,6 +32,10 @@ pub struct IndexedSolution2D {
 pub fn solve_2d_indexed(problem: &TwoDProblem, options: TwoDOptions) -> Result<IndexedSolution2D> {
     problem.validate_source(true)?;
     problem.ensure_feasible_demands()?;
+    restore_indices(problem, solve_2d(index_names(problem), options)?)
+}
+
+pub(super) fn index_names(problem: &TwoDProblem) -> TwoDProblem {
     let mut indexed = problem.clone();
     for (index, stock) in indexed.sheets.iter_mut().enumerate() {
         stock.name = index.to_string();
@@ -39,7 +43,13 @@ pub fn solve_2d_indexed(problem: &TwoDProblem, options: TwoDOptions) -> Result<I
     for (index, demand) in indexed.demands.iter_mut().enumerate() {
         demand.name = index.to_string();
     }
-    let mut solution = solve_2d(indexed, options)?;
+    indexed
+}
+
+pub(super) fn restore_indices(
+    problem: &TwoDProblem,
+    mut solution: TwoDSolution,
+) -> Result<IndexedSolution2D> {
     let source = |name: &str, len: usize| {
         name.parse::<usize>().ok().filter(|&i| i < len).ok_or_else(|| {
             BinPackingError::InvalidSolution { reason: "solver lost a source row".into() }
@@ -133,9 +143,83 @@ impl Default for CandidateOptions2D {
 /// supported. A single solve may internally try multiple constructions.
 pub fn solve_2d_candidates(
     problem: &TwoDProblem,
-    mut options: TwoDOptions,
+    options: TwoDOptions,
     limits: &CandidateOptions2D,
 ) -> Result<Vec<IndexedSolution2D>> {
+    let mut result = Vec::new();
+    visit(problem, options, limits, false, None, |layout| {
+        result.push(layout);
+        std::ops::ControlFlow::Continue(())
+    })?;
+    Ok(result)
+}
+
+/// Visit complete, distinct candidates including the surviving states of
+/// the guillotine beam. Through-cut searches also sample widths 4, 16
+/// and 32 inside the solve limit. Break to stop before the next solve. Returns the
+/// number of top-level trials attempted, including unsuccessful ones.
+///
+/// # Errors
+/// Applies the same input and budget checks as [solve_2d_candidates].
+pub fn visit_2d_candidates(
+    problem: &TwoDProblem,
+    options: TwoDOptions,
+    limits: &CandidateOptions2D,
+    visitor: impl FnMut(IndexedSolution2D) -> std::ops::ControlFlow<()>,
+) -> Result<usize> {
+    visit(problem, options, limits, true, None, visitor)
+}
+
+/// Rankable shortlist with a uniform-gap baseline and an optional second
+/// trial using the actual clearances. Both count against the same budget.
+/// Each layout reports the kerf used in its construction.
+///
+/// # Errors
+/// As for [solve_2d_candidates], or a mismatched edge table.
+pub fn solve_2d_clearance_candidates(
+    problem: &TwoDProblem,
+    options: TwoDOptions,
+    limits: &CandidateOptions2D,
+    gaps: &[super::spacing::Clearance2D],
+) -> Result<Vec<IndexedSolution2D>> {
+    if gaps.len() != problem.demands.len() {
+        return Err(BinPackingError::InvalidConstraint {
+            field: "clearances".into(),
+            reason: "expected one per demand".into(),
+        });
+    }
+    let largest =
+        gaps.iter().map(|g| g.left.max(g.top).max(g.bottom).max(g.right)).max().unwrap_or(0);
+    let mut baseline = problem.clone();
+    for stock in &mut baseline.sheets {
+        stock.kerf = stock.kerf.max(largest);
+    }
+    let narrow =
+        baseline.sheets.iter().any(|s| u64::from(s.kerf) * 2 >= u64::from(s.width.min(s.height)));
+    let mixed = narrow || gaps.iter().any(|&g| g != super::spacing::Clearance2D::uniform(largest));
+    let mut result = Vec::new();
+    visit(
+        if narrow { problem } else { &baseline },
+        options,
+        limits,
+        false,
+        mixed.then_some((problem, gaps, narrow)),
+        |layout| {
+            result.push(layout);
+            std::ops::ControlFlow::Continue(())
+        },
+    )?;
+    Ok(result)
+}
+
+fn visit(
+    problem: &TwoDProblem,
+    mut options: TwoDOptions,
+    limits: &CandidateOptions2D,
+    include_beam: bool,
+    spaced: Option<(&TwoDProblem, &[super::spacing::Clearance2D], bool)>,
+    mut visitor: impl FnMut(IndexedSolution2D) -> std::ops::ControlFlow<()>,
+) -> Result<usize> {
     if !(1..=12).contains(&limits.max_solves)
         || limits.max_material_cost.is_some_and(|c| !c.is_finite() || c < 0.0)
     {
@@ -158,7 +242,9 @@ pub fn solve_2d_candidates(
     let mut max_sheets = limits.max_sheet_count;
     let mut max_cost = limits.max_material_cost;
     let mut max_waste = limits.max_waste_area;
-    let mut result: Vec<IndexedSolution2D> = Vec::new();
+    problem.ensure_feasible_demands()?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut attempted = 0;
     use TwoDAlgorithm::*;
     let baseline = options.algorithm;
     let general = [
@@ -187,34 +273,79 @@ pub fn solve_2d_candidates(
         .filter(|_| !options.guillotine_required)
         .chain(slicing)
         .filter(|&a| a != baseline);
-    for (pass, algorithm) in
-        std::iter::once(baseline).chain(trials).take(limits.max_solves).enumerate()
+    let uniform = !spaced.is_some_and(|(_, _, narrow)| narrow);
+    let width = options.beam_width;
+    let alternate_widths = [4, 16, 32]
+        .into_iter()
+        .filter(|&w| include_beam && options.guillotine_required && w != width)
+        .map(|w| Some((Guillotine, w)));
+    for (pass, algorithm) in uniform
+        .then_some(Some((baseline, width)))
+        .into_iter()
+        .chain(spaced.map(|_| None))
+        .chain(alternate_widths)
+        .chain(trials.filter(|_| uniform).map(|a| Some((a, width))))
+        .take(limits.max_solves)
+        .enumerate()
     {
-        let candidate = solve_2d_indexed(problem, TwoDOptions { algorithm, ..options.clone() })?;
-        let s = &candidate.solution;
-        if !s.unplaced.is_empty() || (options.guillotine_required && !s.guillotine) {
-            continue;
-        }
-        if pass == 0 {
-            max_sheets.get_or_insert(s.sheet_count);
-            max_cost.get_or_insert(s.total_cost);
-            max_waste.get_or_insert(s.total_waste_area);
-        }
-        if max_sheets.is_some_and(|n| s.sheet_count > n)
-            || max_waste.is_some_and(|area| s.total_waste_area > area)
-            || max_cost.is_some_and(|price| s.total_cost > price)
-        {
-            continue;
-        }
-        if !result.iter().any(|other| {
-            other.stock_indices == candidate.stock_indices
-                && other.demand_indices == candidate.demand_indices
-                && other.solution.layouts == s.layouts
-        }) {
-            result.push(candidate);
+        attempted += 1;
+        let variants = match algorithm {
+            Some((algorithm, beam_width)) => {
+                let trial = TwoDOptions { algorithm, beam_width, ..options.clone() };
+                if include_beam && algorithm == Guillotine {
+                    super::guillotine::finalists(&index_names(problem), &trial)?
+                        .into_iter()
+                        .map(|s| restore_indices(problem, s))
+                        .collect::<Result<Vec<_>>>()?
+                } else {
+                    vec![solve_2d_indexed(problem, trial)?]
+                }
+            }
+            None => {
+                let Some((stock, gaps, _)) = spaced else { continue };
+                super::spacing::solve_2d_spaced(stock, gaps, options.min_usable_side)?
+                    .into_iter()
+                    .collect()
+            }
+        };
+        for (index, candidate) in variants.into_iter().enumerate() {
+            let s = &candidate.solution;
+            if !s.unplaced.is_empty() || (options.guillotine_required && !s.guillotine) {
+                continue;
+            }
+            if pass == 0 && index == 0 {
+                max_sheets.get_or_insert(s.sheet_count);
+                max_cost.get_or_insert(s.total_cost);
+                max_waste.get_or_insert(s.total_waste_area);
+            }
+            if max_sheets.is_some_and(|n| s.sheet_count > n)
+                || max_waste.is_some_and(|area| s.total_waste_area > area)
+                || max_cost.is_some_and(|price| s.total_cost > price)
+            {
+                continue;
+            }
+            let key: Vec<_> = s
+                .layouts
+                .iter()
+                .zip(&candidate.demand_indices)
+                .zip(&candidate.stock_indices)
+                .map(|((layout, demands), &stock)| {
+                    let mut parts: Vec<_> = layout
+                        .placements
+                        .iter()
+                        .zip(demands)
+                        .map(|(p, &row)| (row, p.x, p.y, p.width, p.height, p.rotated))
+                        .collect();
+                    parts.sort_unstable();
+                    (stock, parts)
+                })
+                .collect();
+            if seen.insert(key) && visitor(candidate).is_break() {
+                return Ok(attempted);
+            }
         }
     }
-    Ok(result)
+    Ok(attempted)
 }
 
 #[cfg(test)]
@@ -304,5 +435,40 @@ mod tests {
             run(CandidateOptions2D { max_material_cost: Some(f64::NAN), ..Default::default() })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn progressive_beam_stops_at_callback_and_respects_caps() {
+        let mut p = order();
+        p.sheets.truncate(1);
+        p.sheets[0].height = 16;
+        p.demands[0].quantity = 1;
+        p.demands[1].quantity = 1;
+        p.demands[1].can_rotate = true;
+        p.sheets[0].width = 16;
+        p.demands[1].width = 3;
+        let options = TwoDOptions {
+            algorithm: TwoDAlgorithm::Guillotine,
+            guillotine_required: true,
+            ..Default::default()
+        };
+        let mut layouts = Vec::new();
+        let stop = visit_2d_candidates(&p, options.clone(), &Default::default(), |layout| {
+            layouts.push(layout);
+            std::ops::ControlFlow::Break(())
+        })
+        .expect("cancel");
+        assert_eq!((stop, layouts.len()), (1, 1));
+        let limits = CandidateOptions2D { max_solves: 1, ..Default::default() };
+        let mut count = 0;
+        visit_2d_candidates(&p, options.clone(), &limits, |layout| {
+            assert!(layout.solution.guillotine && layout.solution.unplaced.is_empty());
+            count += 1;
+            std::ops::ControlFlow::Continue(())
+        })
+        .expect("beam");
+        assert!(count > 1);
+        let capped = CandidateOptions2D { max_waste_area: Some(0), ..limits };
+        visit_2d_candidates(&p, options, &capped, |_| panic!("over budget")).expect("caps");
     }
 }

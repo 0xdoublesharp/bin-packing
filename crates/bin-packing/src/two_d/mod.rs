@@ -24,6 +24,7 @@ pub(crate) mod regular;
 mod rotation_search;
 mod shelf;
 mod skyline;
+pub mod spacing;
 pub mod staged;
 mod strips;
 mod tiling;
@@ -35,7 +36,8 @@ pub use model::{
 
 pub use bounds::lower_bound_2d;
 pub use candidates::{
-    CandidateOptions2D, IndexedSolution2D, solve_2d_candidates, solve_2d_indexed,
+    CandidateOptions2D, IndexedSolution2D, solve_2d_candidates, solve_2d_clearance_candidates,
+    solve_2d_indexed, visit_2d_candidates,
 };
 pub use pattern_pool::solve_2d_recombined;
 pub use refine::{

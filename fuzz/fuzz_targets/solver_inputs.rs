@@ -939,6 +939,36 @@ fuzz_target!(|data: &[u8]| {
         ..TwoDOptions::default()
     };
 
+    use bin_packing::two_d::spacing::{Clearance2D, separated, solve_2d_spaced};
+    let gaps: Vec<_> = two_d_problem
+        .demands
+        .iter()
+        .enumerate()
+        .map(|(i, d)| Clearance2D {
+            left: d.width % 7,
+            top: d.height % 5,
+            right: i as u32,
+            bottom: min_usable_side,
+        })
+        .collect();
+    match solve_2d_spaced(&two_d_problem, &gaps, min_usable_side) {
+        Ok(Some(layout)) => {
+            assert!(layout.solution.unplaced.is_empty());
+            assert_two_d_invariants(&two_d_problem, &layout.solution);
+            for (sheet, l) in layout.solution.layouts.iter().enumerate() {
+                let rows = &layout.demand_indices[sheet];
+                let kerf = two_d_problem.sheets[layout.stock_indices[sheet]].kerf;
+                for (i, p) in l.placements.iter().enumerate() {
+                    for (j, q) in l.placements[..i].iter().enumerate() {
+                        assert!(separated(p, gaps[rows[i]], q, gaps[rows[j]], kerf));
+                    }
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(error) => assert!(is_expected_error(&error), "unexpected spacing error: {error:?}"),
+    }
+
     match solve_2d(two_d_problem.clone(), two_d_options) {
         Ok(solution) => {
             assert_two_d_invariants(&two_d_problem, &solution);
