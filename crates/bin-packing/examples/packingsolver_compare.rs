@@ -67,8 +67,8 @@ fn main() -> HarnessResult<()> {
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
     let request: Request = serde_json::from_str(&input)?;
-    if !(1..=10).contains(&request.warmups) || !(1..=51).contains(&request.repeats) {
-        return Err("warmups must be 1..=10 and repeats 1..=51".into());
+    if request.warmups > 10 || !(1..=51).contains(&request.repeats) {
+        return Err("warmups must be 0..=10 and repeats 1..=51".into());
     }
     let variants = match request.dimension.as_str() {
         "one_d" => {
@@ -224,7 +224,7 @@ fn main() -> HarnessResult<()> {
         "warmups": request.warmups,
         "repeats": request.repeats,
         "max_states": request.max_states,
-        "method": "one or more untimed warmups; serial release solves; cloning included; parse, serialization, output comparison and compilation excluded",
+        "method": "optional untimed warmups; serial release solves; cloning included; parse, serialization, output comparison and compilation excluded",
         "variants": variants,
     });
     let mut stdout = io::stdout().lock();
