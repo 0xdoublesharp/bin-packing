@@ -26,7 +26,10 @@ function signatureSource(alias, values) {
     ['loadingOptimized3d','solve3dLoadingOptimized','OptimizationProblemLoading3D','OptimizationOptions','OptimizedSolutionLoading3D'],
     ['irregular','solveIrregular','IrregularProblem','IrregularOptions','IrregularSolution'],
   ];
-  return declarations.map(([key,fn,input,options,output])=>{
+  const limits = values.candidates2d ?
+    `const ${alias}Budgets: ${alias}.CandidateOptions2D[] = [{}, {max_waste_area: 0}, {max_waste_area: null}];\n`
+    + `// @ts-expect-error limits use numeric areas\nconst ${alias}Invalid: ${alias}.CandidateOptions2D = {max_waste_area: '8'};\n` : '';
+  return limits + declarations.map(([key,fn,input,options,output])=>{
     if(!values[key])return `// @ts-expect-error This dimension is excluded from the package.\n${alias}.${fn};\n`;
     return `const ${alias}${fn}: (problem: ${alias}.${input}, options?: ${alias}.${options} | null) => ${alias}.${output} = ${alias}.${fn};\n`
       + `const ${alias}${key}: ${alias}.${output} = ${JSON.stringify(values[key])};\n`;

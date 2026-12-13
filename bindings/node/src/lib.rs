@@ -1,3 +1,7 @@
+#[cfg(feature = "two-d")]
+#[path = "../../candidates.rs"]
+mod candidates;
+
 #[cfg(feature = "three-d")]
 #[path = "../../number_input.rs"]
 mod number_input;
@@ -315,9 +319,7 @@ pub fn solve2d_candidates(
         .map(parse_json::<bin_packing::two_d::CandidateOptions2D>)
         .transpose()?
         .unwrap_or_default();
-    run_solver(&problem, options.as_deref(), |p, o| {
-        bin_packing::two_d::solve_2d_candidates(&p, o, &limits)
-    })
+    run_solver(&problem, options.as_deref(), |p, o| candidates::solve(p, o, &limits))
 }
 
 #[napi]

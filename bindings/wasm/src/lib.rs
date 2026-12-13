@@ -10,6 +10,10 @@
 //! `bin-packing` errors are translated into JavaScript exceptions with the original
 //! error message preserved.
 
+#[cfg(feature = "two-d")]
+#[path = "../../candidates.rs"]
+mod candidates;
+
 #[cfg(feature = "three-d")]
 #[path = "../../number_input.rs"]
 mod number_input;
@@ -480,7 +484,7 @@ pub fn solve_2d_candidates_js(
     limits: JsValue,
 ) -> Result<JsValue, JsError> {
     let limits = options_from_js::<bin_packing::two_d::CandidateOptions2D>(limits)?;
-    run_solver(problem, options, |p, o| bin_packing::two_d::solve_2d_candidates(&p, o, &limits))
+    run_solver(problem, options, |p, o| candidates::solve(p, o, &limits))
 }
 
 #[cfg(feature = "two-d")]

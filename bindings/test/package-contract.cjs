@@ -293,6 +293,18 @@ function packageContract(api, dimensions=[1,2,3,'irregular']) {
     check(layouts.length>0 && layouts.length<=2 && layouts[0].solution.sheet_count===1,'candidate count');
     check(api.solve2dCandidates(bounded,{}, {max_sheet_count:0}).length===0,'material ceiling');
     mustReject(()=>api.solve2dCandidates(bounded,{}, {max_solves:0}),'invalid solve budget');
+    const twoSheets = {
+      sheets: [{name:'stock',width:9,height:4,kerf:1,quantity:2}],
+      demands: [{name:'part',width:4,height:4,quantity:4,can_rotate:false}],
+    };
+    const capped = max_waste_area => api.solve2dCandidates(twoSheets,{}, {max_waste_area});
+    for (const cap of [undefined, null, 8, Number.MAX_SAFE_INTEGER]) {
+      const alternatives = capped(cap);
+      check(alternatives.length > 0 && alternatives.every(c => c.solution.total_waste_area === 8),
+        'waste cap must be optional and inclusive across two sheets');
+    }
+    for (const cap of [0, 7]) check(capped(cap).length===0, 'job-wide waste cap');
+    mustReject(()=>capped(Number.MAX_SAFE_INTEGER+1),'unsafe waste cap', /safe integer/);
     const grid=api.solve2dGridRefined(bounded);
     results.indexed2d=indexed;
     results.candidates2d=layouts;
