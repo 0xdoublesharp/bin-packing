@@ -1659,6 +1659,47 @@ fn polygon_material_cases(cases: &mut Vec<Value>) {
         case["solution"]["layouts"][0]["placements"][0]["x"] = json!(x + 0.25);
     });
     cases.push(valid);
+
+    // Holdout order 04. Two translations 154 mm apart in binary became
+    // 153.999999999999994 mm apart as shortest JSON decimals. Check the
+    // actual serialized layout at full clearance, with no epsilon.
+    problem.bins[0].shape = rectangle(2440., 226.);
+    let ribs = |name, vertices| IrregularDemand { quantity: 3, ..demand(name, shape(vertices)) };
+    problem.demands = vec![
+        ribs("rib", &[(0., 26.), (153., 0.), (153., 33.), (35., 131.), (0., 105.)]),
+        ribs(
+            "seat",
+            &[
+                (0., 0.),
+                (118., 0.),
+                (118., 26.),
+                (153., 26.),
+                (153., 131.),
+                (127., 131.),
+                (0., 35.),
+            ],
+        ),
+        ribs("support", &[(0., 0.), (26., 0.), (61., 105.), (35., 131.), (0., 26.)]),
+        IrregularDemand {
+            quantity: 2,
+            allowed_rotations: vec![
+                RotationRange2D { start: 0., end: 0. },
+                RotationRange2D { start: 180., end: 180. },
+            ],
+            ..demand("rail", shape(&[(0., 0.), (153., 0.), (118., 26.), (26., 26.)]))
+        },
+    ];
+    let options = IrregularOptions { item_spacing: 1., ..options };
+    let result = solve_irregular_strip(problem.clone(), options.clone()).expect("compact ribs");
+    assert_eq!(result.algorithm, "native_irregular_strip");
+    validate_irregular(&problem, &result).expect("strict validation");
+    let input = json!({"source": problem, "options": options});
+    let valid = certificate("irregular_sloped_cleared", "decimal rib contacts", &input, &result);
+    reject(cases, &valid, "rib spacing increased after packing", |case| {
+        case["problem"]["options"]["item_spacing"] = json!(2);
+        case["solution"]["options"]["item_spacing"] = json!(2);
+    });
+    cases.push(valid);
 }
 
 fn saw_schedule_cases(cases: &mut Vec<Value>) {

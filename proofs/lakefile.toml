@@ -16,6 +16,7 @@ roots = [
   "Orthogonal",
   "Sloped",
   "Strip",
+  "Insertion",
   "Conditional",
   "Contour",
   "Slicing",
