@@ -844,10 +844,15 @@ fn scan_tree_guill<const RULE: u8, const BLINK: bool>(
         let sx = node.aw - node.w;
         let sy = node.ah - node.h;
         for &(pw, ph, rot) in orients {
-            if pw > node.aw || ph > node.ah {
+            // Joining on one axis needs only slack there, and the full
+            // available span on the other. Evaluate both cuts together so a
+            // tight tree can skip a node with a single predictable branch.
+            let horizontal = (pw <= sx) & (ph <= node.ah);
+            let vertical = (ph <= sy) & (pw <= node.aw);
+            if !(horizontal | vertical) {
                 continue;
             }
-            if pw <= sx && (!BLINK || !rng.next_u32().is_multiple_of(20)) {
+            if horizontal && (!BLINK || !rng.next_u32().is_multiple_of(20)) {
                 let rem = sx - pw;
                 let cs = node.h.abs_diff(ph);
                 let len = if ph < node.h { pw } else { node.w };
@@ -867,7 +872,7 @@ fn scan_tree_guill<const RULE: u8, const BLINK: bool>(
                     }
                 }
             }
-            if ph <= sy && (!BLINK || !rng.next_u32().is_multiple_of(20)) {
+            if vertical && (!BLINK || !rng.next_u32().is_multiple_of(20)) {
                 let rem = sy - ph;
                 let cs = node.w.abs_diff(pw);
                 let len = if pw < node.w { ph } else { node.h };

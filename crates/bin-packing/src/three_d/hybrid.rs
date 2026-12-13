@@ -7,6 +7,9 @@
 //! One such sum bounds all nine choices for that axis. Two envelopes bound
 //! 81 products. These are upper bounds on scores, never packing certificates.
 
+mod patterns;
+mod projection;
+
 use super::ThreeDProblem;
 use super::conditional::fitting;
 
@@ -177,12 +180,15 @@ impl Table {
     // coordinates before minimizing, then divide by the pooled capacity.
     // Each round is a valid proof, including repeats. At most 111 bits
     // for 16 rounds and u32::MAX copies. No floating-point LP tolerance.
-    fn joint_bound(&self, mut bound: u64, target: u64) -> u64 {
+    fn joint_bound(&self, mut bound: u64, target: u64, reverse: bool) -> u64 {
         if self.rows.len() > 16 || self.rows.len() == self.rotations.len() {
             return bound;
         }
-        let mut selected: Vec<_> =
-            std::iter::once(0).chain(self.rows.iter().map(|r| r.0)).take(self.rows.len()).collect();
+        let mut selected: Vec<_> = if reverse {
+            self.rows.iter().map(|r| r.0 - 1).collect()
+        } else {
+            std::iter::once(0).chain(self.rows.iter().map(|r| r.0)).take(self.rows.len()).collect()
+        };
         let mut accumulated = vec![0u128; self.rotations.len()];
         for round in 1..=16u128 {
             let Some(triple) = self.response(&selected, self.capacity * u128::from(bound)) else {
@@ -211,9 +217,9 @@ impl Table {
     }
 }
 
-/// Evaluate individual products and optionally combine up to sixteen of
-/// them. Stop on reaching a feasible count. O(9^3 * fitting rotations)
-/// time and O(fitting rotations) space, independent of copy counts.
+/// Evaluate the 9³ products in O(9³ × fitting rotations) time, optionally
+/// combining up to sixteen. On small repeated orders also try the bounded
+/// single-bin relaxation. Stop on reaching a feasible count.
 pub(super) fn strengthen<const JOINT: bool>(
     problem: &ThreeDProblem,
     mut bound: u64,
@@ -252,5 +258,13 @@ pub(super) fn strengthen<const JOINT: bool>(
             }
         }
     }
-    if JOINT { table.joint_bound(bound, target) } else { bound }
+    if JOINT {
+        bound = table.joint_bound(bound, target, false);
+        if bound < target
+            && let Some(projected) = patterns::bound(table, target)
+        {
+            bound = bound.max(projected);
+        }
+    }
+    bound
 }

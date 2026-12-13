@@ -26,6 +26,12 @@ used to rank feasible placements.
 Candidate ties break by `(y, x, z, rotation_order, demand_index)`, which makes
 the output stable across runs.
 
+For repeated orders, first-fit placement remembers which leading bins
+rejected a previous copy of each of the first 64 demand rows. Placing a
+box can introduce new anchors in its bin. The solver therefore shortens
+all remembered prefixes to end before that bin. This lets even shuffled
+orders skip unchanged bins without changing the first feasible choice.
+
 ## Extreme-point generation
 
 The engine stores points in `(y, x, z)` order. For bottom-left-back and
@@ -51,9 +57,10 @@ subtraction test all six inequalities without borrowing between fields.
 Undoing a placement removes its point. [The geometric equivalence and
 guard arithmetic](../../proofs/Slicing.lean) are proved in Lean.
 
-Every rotation at an anchor contains a cube whose side is the shortest
-box dimension. If the cube crosses a bin wall or hits a placed box,
-the solver can skip every rotation there. Each anchor remembers one
+The solver lists the distinct allowed orientations once per item. The
+minimum extent along each axis defines a smaller box contained in every
+orientation. If it crosses a wall or hits a placed box, the solver can
+skip every rotation at that anchor. Each anchor remembers one
 previous blocker by index. The solver retests that index against the
 current placement list before using it, since undo can remove a box
 or reuse its index. An inconclusive test falls back to the full scan.
@@ -107,9 +114,12 @@ Contact-point scoring. The raw score is the total area of contact with bin
 walls and already-placed boxes. Because the shared comparator minimizes,
 the implementation stores it as `u64::MAX - raw_contact`.
 
-Neighbour contact is computed as the union of contact rectangles on each face,
-not a naive sum per neighbour, so overlapping contact regions are not double
-counted. This variant is included in Auto tier 1.
+Neighbour contact is the union of contact rectangles on each face.
+Two neighbours touching the same face both extend outward from it.
+If their contact patches overlapped in area, the neighbours would
+overlap in volume. The solver can therefore add the patch areas in a
+single scan with constant extra space. This variant is included in Auto
+tier 1.
 
 ### `extreme_points_euclidean`
 
@@ -127,11 +137,12 @@ the origin and is another stable "pack from the corner" strategy.
 For `n` expanded items, the main cost is:
 
 ```text
-O(n * open_bins * extreme_points_per_bin * orientations)
+O(n * open_bins * extreme_points_per_bin * orientations * placements_per_bin)
 ```
 
-The number of extreme points grows with placements, so dense workloads can
-approach quadratic behavior. All volume and contact-area arithmetic widens to
+The last factor covers a full collision scan and, for contact scoring, a
+scan of neighbouring faces. Cached blockers and rejected bins can avoid
+many of these scans. All volume and contact-area arithmetic widens to
 `u64`.
 
 ## Rust entry point

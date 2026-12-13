@@ -175,6 +175,13 @@ the available stock, place every part and either resolve a shortage or
 use fewer sheets. Existing ties keep their offcut ranking. The label
 `slicing_patterns` identifies a winning layout in the output.
 
+If through-cuts are optional, the full catalogue can also supply four
+arms of a [pinwheel](../three-d/auto.md#interlocking-patterns). This can
+place four 4 × 6 rectangles on a 10 × 10 sheet around a 2 × 2 hole.
+A first through-cut would limit the same sheet to three rectangles.
+The solver keeps the padding for blade clearance and reports this
+construction as `interlocking_patterns` with `guillotine = false`.
+
 ## Nested strip packing (`strip_knapsack`)
 
 Auto also tries building strips along either axis for 24–1,024 parts

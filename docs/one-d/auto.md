@@ -1,7 +1,10 @@
 # Default bar solver (`auto`)
 
 `OneDAlgorithm::Auto` checks for a [repeated order](#repeated-orders)
-before expanding copies. It also checks for [pairs and full triples](#pairs-and-full-triples).
+before expanding copies. It also checks for [pairs and full triples](#pairs-and-full-triples),
+[groups of similar lengths](#groups-of-similar-lengths), and
+[mixed-stock pairs](#mixed-stock-pairs). On mixed stock it can also
+[refit a plan from the longest stock](#mixed-stock-refitting).
 If these shortcuts miss, it starts with
 [FFD](first-fit-decreasing.md). With
 one stock type, a complete layout meeting the [material bound](column-generation.md#pattern-model)
@@ -18,8 +21,10 @@ input and each baseline runs once. Small single-stock jobs can also use
 ```
 if cover := certified_cover(problem, options.exact_pattern_limit):
     return cover
-if matched := match_pairs_or_full_triples(problem, options):
+if matched := match_pairs_triples_or_balanced_groups(problem, options):
     return matched
+if refitted := solve_mixed_with_dominant_stock(problem, options):
+    return refitted
 best := solve_portfolio(problem, options)
 
 if should_attempt_exact(problem, options):
@@ -111,6 +116,108 @@ Because every cut exceeds C/3, no bar can carry more than two points.
 The total price divided by two and rounded up gives a lower bound.
 The checker recomputes prices from demand and verifies the layout.
 
+### Groups of similar lengths
+
+`cardinality_balance` applies to 32–3,072 cuts of one stock type. Use the
+same padded lengths and capacity `C` as for [pairs](#pairs-and-full-triples).
+Let `k = floor(C / shortest)`. The shortcut requires `4 ≤ k ≤ 32` and
+`(k - 1) × longest ≤ C`. This means no bar holds more than `k` cuts,
+and any `k - 1` cuts fit together. The same zero-option switches as for
+pair matching disable this shortcut.
+
+For `n` cuts on `B` bars, at least `n - (k - 1) × B` bars must hold
+`k` cuts each. To bound how many such bars are possible, find the largest
+`t` for which the shortest `k × t` cuts total at most `t × C`.
+Any other selection of that many cuts is at least as long. It follows that
+at least `ceil((n - t) / (k - 1))` bars are needed.
+
+For example, take capacity 40 and padded lengths 9, 10, 11, 12, and 13
+with quantities 7, 8, 2, 5, and 10. The total of 355 suggests nine bars.
+That would require five bars with four cuts each. Even the shortest 20
+cuts total 201, exceeding the 200 available on those five bars. Ten bars
+suffice with two groups of four and eight groups of three.
+
+To reach the bound, the solver reserves the shortest cuts for the required
+groups of `k`. It divides them into `k` equal rows in sorted order. For
+each row it gives the longest cut to the least loaded group, the next
+longest to the next least loaded group, and so on. If a group overflows,
+the solver tries up to 16 swaps that reduce the sum of squared group loads.
+It packs the remaining cuts in groups of at most `k - 1`. Only a complete
+layout that passes physical replay and respects inventory earns a minimum
+count. Otherwise the ordinary portfolio still runs.
+
+Balancing can leave shorter offcuts even when the bar count, cost, and
+total waste are optimal. For example, take 16 cuts of length 9 and 16 of
+length 10 on bars of length 40 with no trim or kerf. Two cuts of each
+length on every bar leave eight offcuts of length 2. Grouping cuts by
+length instead leaves four offcuts of length 4 on the same eight bars.
+Only the second layout leaves pieces long enough for a future cut of
+length 3. Mixed-stock refitting skips balancing because concentrating
+the spare length can make it easier to substitute cheaper, shorter stock.
+
+### Mixed-stock pairs
+
+For an order of at least 32 cuts and more than one stock type,
+`mixed_pair_matching` first checks whether any available bar could hold
+the three shortest cuts, including two kerfs. If so, it leaves the job to
+the ordinary portfolio. The same zero-option switches as for single-stock
+matching disable this shortcut.
+
+When no triple fits, each pair saves one bar. Ignore stock limits and
+match cuts using the largest available value of usable length minus kerf.
+This gives an upper bound on the number of pairs. A layout attaining that
+bound also fixes the number of singletons.
+
+For each pair, waste plus the two cut lengths equals usable length minus
+kerf. For a singleton, waste plus cut length equals usable length. The
+solver computes the smallest possible contribution of each kind of bar
+using the two shortest cuts or the shortest cut, respectively. It breaks
+ties by price and tries to build a maximum matching using those stocks.
+It returns a certified layout only when all cuts fit, quantities respect
+inventory, and the count, waste, and price bounds are attained together.
+When a plan needs both kinds of bars, the shortcut also requires the two
+shortest cuts together to exceed the longest cut. This keeps the cost
+summation order consistent even with fractional prices. Any miss leaves
+the ordinary search available.
+
+For example, take bars with usable lengths 94 and 142 and kerf 1.
+With sixteen cuts of length 60, twelve of length 81, and four of length
+82, the four longest cuts must stand alone. The rest fit in fourteen
+pairs on the long stock. Using short stock for the singletons gives the
+minimum of 18 bars and 90 units of waste.
+
+### Mixed-stock refitting
+
+When an order of at least 32 cuts uses several unlimited stock types,
+the solver checks whether one type can reproduce every other bar's cuts.
+It chooses the longest usable stock and breaks ties by the smallest kerf.
+A bar of usable length U and kerf k can carry at most U − (q − 1)k
+units of actual cut length when it holds q cuts. The difference between
+two such capacities is linear in q, so checking the two endpoints
+suffices. The shortest cut sets an upper bound on q for each stock.
+
+If the longest stock dominates throughout those ranges, the minimum
+bar count for that stock alone equals the mixed-stock minimum. The
+solver tries its bounded single-stock constructors, then reassigns each
+finished bar to a fitting stock that minimizes waste and then cost.
+It compares that candidate with the mixed-stock portfolio. A winning
+refit reports `mixed_stock_refit`. A count lower bound still applies
+to the full order. Matching that bound proves the bar count, while
+`exact` stays false because a different grouping might save waste
+or cost. Column generation stays disabled for mixed stock.
+
+The refit also saves search time. Suppose B bars of the longest stock
+suffice. Their spare capacity equals B × (U + k) minus the sum of cut
+lengths with one k per cut. Opening a different stock consumes at least
+the smallest capacity difference over its range of q. A search can stop
+as soon as these losses exceed the spare capacity, even after crediting
+each remaining elimination round with removing the largest possible
+loss. A tie continues so waste and price can still improve.
+
+The same zero-option switches as for matching disable refitting. If
+stock is capped, the solver skips refitting on the inventory-limited
+pass. The separate procurement estimate can still use it.
+
 ### Bin completion
 
 For one stock type and 32–4,096 cuts, Auto can rebuild the order when first
@@ -123,6 +230,21 @@ layout. These include cuts that fill a bar, exact pairs, and a longest cut
 matched to its largest fitting partner when no two partners could fit.
 It compares the lower bound for the full job with the count of bars set
 aside plus the lower bound for the rest. It keeps the larger bound.
+
+The remaining cuts can have a useful gap even when the total length
+looks feasible. For capacity C, find the smallest unused length in any
+fitting pair by scanning inward from both ends of the sorted cuts.
+Choose a discount d no larger than this gap, half the unused length
+of the longest singleton, or the shortest cut, with 3d < C. Subtract d
+from each cut. A bar with one or two cuts now has adjusted load at most
+C − 3d. Three or more cuts receive at least three discounts, so the same
+limit holds. Divide the adjusted total by C − 3d and round up.
+
+For example, after setting aside 47 exact pairs on Falkenauer U250_13,
+156 cuts would leave only six units free in 55 bars of length 150.
+No remaining pair fills a bar, so a discount of one is valid. The
+adjusted load is 8,088, more than 55 × 147 = 8,085. The last 56 bars
+are necessary.
 
 A best-fit pass packs the remaining cuts. If the count is still open, the
 solver can try two more ways to fill bars.
@@ -159,6 +281,35 @@ their original demand indices even when labels or lengths coincide.
 
 Only a complete replay using fewer bars or resolving a shortage replaces
 the incumbent. A failed attempt carries no implication about feasibility.
+
+**Pricing repeated lengths.** After setting aside the fixed bars, a
+residual order with at least 64 cuts, at most 64 distinct lengths, at
+least two copies per length on average, and adjusted capacity at most
+2,048 can use a small cutting-stock relaxation. A revised simplex basis
+proposes prices and pattern quantities. At every step the solver rounds
+prices to nonnegative integers and computes the maximum price of a bar
+by unbounded knapsack. Even a length with just one available copy may
+repeat in this calculation. This can weaken the bound but still covers
+every feasible bar. The total price of the order divided by that maximum,
+rounded up, is a valid count bound.
+
+Whole copies of proposed patterns form a candidate. The solver repacks
+the remaining cuts and validates the complete plan with the original
+cut identities. Floating-point calculations alone never certify a count.
+Each pass allows up to 192 pivots. For 37–64 lengths and capacity at
+most 256 it allows up to 256 pivots and tries both length orders.
+The number of lengths and capacity further limit the work. Orders
+with at most 36 lengths try pricing just after best fit. Larger sets
+try it only after the other completion methods leave a gap.
+
+After rounding down the proposed pattern counts, the solver can try
+to cover up to 64 leftover cuts with pairs, triples and groups of four.
+A bit identifies each cut, including copies of the same length. The
+solver starts with the cut that has the fewest compatible groups.
+Pairs can spend any available slack. A triple or group of four must
+fill a bar or spend the entire original slack. The search stops after
+16,384 candidate groups or 256 search nodes. If it misses a cover, the
+ordinary repair still runs. Only the independent bound certifies a count.
 
 **A count bound from shortfalls.** For each observed padded length h, write
 the lattice-rounded capacity as C = kh + r with 0 ≤ r < h. Ignore cuts of
@@ -259,9 +410,12 @@ Every option inherited from the underlying algorithms applies:
 | --- | --- | --- |
 | Single stock with a successful repeated-order shortcut | Pattern pricing and residual search | Certified minimum count, before the remaining branches below |
 | Single stock with a successful pairing or full-triple match | Matching and physical replay | Certified minimum count |
+| Single stock with similar cut lengths | Balance groups and replay a complete layout at the bound | Certified minimum count on success |
 | Single stock, 32–4,096 cuts with a gap | Bin completion when enabled | Complete improvement or prior incumbent, with a proof if the bound matches |
-| Large, multi-stock | FFD + BFD + local | Best of the three heuristics |
-| Small, multi-stock | FFD + BFD + local | Exact gate skipped (multi-stock rejected) |
+| Mixed stock meeting the pair and singleton bounds | Match using efficient stocks | Certified minimum count, waste, and cost |
+| Mixed stock with one dominant type and no caps | Refit and compare with the portfolio | Best complete layout and count bound |
+| Other large, multi-stock | FFD + BFD + local | Best of the three heuristics |
+| Other small, multi-stock | FFD + BFD + local | Exact gate skipped (multi-stock rejected) |
 | Small, single-stock, uncapped, ≤ gate thresholds | FFD + BFD + local + exact | The better of (best heuristic, exact result), with a proof if `exact = true` |
 | Small, single-stock, **capped** | FFD + BFD + local | Exact gate skipped (capped inventory) |
 | Infeasible (some cut > every stock's usable length) | Returns `BinPackingError::Infeasible1D` without running any algorithm | (error) |

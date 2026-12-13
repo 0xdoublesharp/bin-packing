@@ -29,6 +29,27 @@ each layer's footprint packing to the shared 2D `place_into_sheet` engine.
 9. Advance the layer y offset by the layer height and repeat until the bin's
    height is exhausted.
 
+## When a layer search can stop early
+
+In the single-stock portfolio, a complete layout using `B` bins wins a
+tie against any later result. Before solving the next floor, the layer
+constructor checks whether all pending boxes can fit in the remaining
+height of a `B − 1` bin plan.
+
+Take all pending boxes at least `h` units tall, in their chosen flat
+orientations. Their footprints require some minimum number of layers,
+each at least `h` high. The solver bounds this count by area and by
+combining four [conservative scales](auto.md#skipping-families-of-volume-bounds)
+on each floor axis. For example, in a 10 × 10 floor, each 6 × 6
+footprint requires its own layer even though two fit by area.
+
+The solver scans heights from tallest to shortest. Every increase in the
+required layer count adds at least the current height to the stack. It
+also checks how many layers that tall each remaining bin could hold.
+If either check rules out a strict improvement, the portfolio keeps its
+earlier layout. These bounds apply only to this layered construction and
+cannot certify a global optimum for unrestricted 3D packing.
+
 ## Known v1 limitation
 
 Layer height is fixed by the first item in the layer. Shorter items sit on

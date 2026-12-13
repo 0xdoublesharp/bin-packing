@@ -6,6 +6,9 @@
 //! Plans with indices into the original descending order, then materializes
 //! only a strictly better complete plan.
 
+mod pricing;
+mod tail;
+
 use std::collections::BTreeMap;
 
 use super::model::{PackedBin, PieceInstance, Stock1D};
@@ -131,6 +134,26 @@ fn fs_bound(cuts: &[Cut], cap: u32) -> usize {
     lower as usize
 }
 
+/// Subtract a uniform price from every cut. If no fitting pair fills
+/// more than C − d and no singleton more than C − 2d, every nonempty
+/// bar has adjusted load at most C − 3d. Longer patterns pay at least
+/// three discounts. Find the fullest pair by a linear two-pointer scan.
+fn pair_gap_bound(cuts: &[Cut], cap: u32, total: u64) -> usize {
+    let Some(last) = cuts.last() else { return 0 };
+    let mut discount = ((cap - last.weight) / 2).min(cuts[0].weight).min((cap - 1) / 3);
+    let (mut i, mut j) = (0, cuts.len() - 1);
+    while i < j && discount > 0 {
+        if let Some(gap) = (cap - cuts[j].weight).checked_sub(cuts[i].weight) {
+            discount = discount.min(gap);
+            i += 1;
+        } else {
+            j -= 1;
+        }
+    }
+    let load = total - u64::from(discount) * cuts.len() as u64;
+    load.div_ceil(u64::from(cap) - 3 * u64::from(discount)) as usize
+}
+
 /// Combined exact integer lower bound on a sorted multiset of cuts.
 fn combined_bound(cuts: &[Cut], cap: u32) -> usize {
     if cuts.is_empty() || cap == 0 {
@@ -146,7 +169,8 @@ fn combined_bound(cuts: &[Cut], cap: u32) -> usize {
     let eff_cap = if step > 1 { cap - cap % step } else { cap };
     let total: u64 = cuts.iter().map(|c| u64::from(c.weight)).sum();
     let vol = total.div_ceil(u64::from(eff_cap)) as usize;
-    vol.max(shortfall_bound(cuts, eff_cap))
+    vol.max(pair_gap_bound(cuts, eff_cap, total))
+        .max(shortfall_bound(cuts, eff_cap))
         .max(l2_bound(cuts, eff_cap))
         .max(fs_bound(cuts, eff_cap))
 }
@@ -1603,7 +1627,7 @@ pub(super) fn improve(
     }
 
     let fixed_len = fixed_bars.len();
-    let lb_rem = (*lower).saturating_sub(fixed_len);
+    let mut lb_rem = (*lower).saturating_sub(fixed_len);
     let limit_rem = limit.saturating_sub(fixed_len);
 
     let best_rem = if rem_cuts.is_empty() {
@@ -1616,6 +1640,22 @@ pub(super) fn improve(
 
         // 1. Start with fast BFD on the reduced residual.
         let mut best = fast_bfd(&rem_cuts, cap);
+
+        // A small set of repeated sizes is the best case for compressed
+        // pricing. A partial improvement competes with the original plan
+        // only after the other constructors, so their budgets stay intact.
+        let early = cap <= 2048
+            && rem_cuts.len() >= 64
+            && rem_cuts.chunk_by(|a, b| a.weight == b.weight).take(37).count() <= 36;
+        let mut priced = None;
+        if early && best.len() > lb_rem {
+            priced = pricing::improve(&rem_cuts, cap, &mut lb_rem, best.len().min(limit_rem + 1));
+            if priced.as_ref().is_some_and(|plan| plan.len() == lb_rem)
+                && let Some(plan) = priced.take()
+            {
+                best = plan;
+            }
+        }
 
         // 2. Diverse exact-complement construction for repeated lengths.
         if best.len() > lb_rem
@@ -1650,6 +1690,13 @@ pub(super) fn improve(
             let improved = improve_by_rebalancing(best, &rem_cuts, cap, lb_rem, &mut rebal_budget);
             best = improved;
         }
+        if !early && best.len() > lb_rem {
+            priced = pricing::improve(&rem_cuts, cap, &mut lb_rem, best.len().min(limit_rem + 1));
+        }
+        if let Some(plan) = priced {
+            best = pick_better(best, plan);
+        }
+        *lower = (*lower).max(fixed_len + lb_rem);
         best
     };
 
@@ -1707,6 +1754,8 @@ mod tests {
             let cuts: Vec<_> =
                 weights.iter().enumerate().map(|(id, &weight)| Cut { id, weight }).collect();
             let opt = optimum(weights, [cap; 6], 0);
+            let load = weights.iter().copied().map(u64::from).sum();
+            assert!(pair_gap_bound(&cuts, cap, load) <= opt, "pair discount {weights:?}");
             assert!(shortfall_bound(&cuts, cap) <= opt, "shortfall {weights:?}");
             assert!(l2_bound(&cuts, cap) <= opt, "l2 {weights:?}");
             assert!(fs_bound(&cuts, cap) <= opt, "fs {weights:?}");

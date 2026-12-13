@@ -1,6 +1,9 @@
-//! Single-stock orders with at most two cuts per bar, or a possible
-//! partition into full triples. A triple search miss proves nothing.
+//! Match pairs, cover by full triples, or balance groups of similar
+//! lengths. A search miss proves nothing.
 
+mod balance;
+
+use super::SolveFor;
 use super::model::{
     OneDOptions, OneDProblem, OneDSolution, PackedBin, PieceInstance, SolverMetrics1D,
 };
@@ -10,25 +13,38 @@ const MAX_LENGTHS: usize = 768;
 const MAX_TRIPLES: usize = 25_000;
 const EXTRA_MOVES: usize = 512;
 
-pub(super) fn solve(problem: &OneDProblem, options: &OneDOptions) -> Option<OneDSolution> {
-    let [stock] = problem.stock.as_slice() else { return None };
+pub(super) fn solve(
+    problem: &OneDProblem,
+    options: &OneDOptions,
+    purpose: SolveFor,
+) -> Option<OneDSolution> {
     if options.auto_exact_max_types == 0
         || options.auto_exact_max_quantity == 0
         || options.exact_pattern_limit == 0
     {
         return None;
     }
-    // Leave short orders to the existing portfolio. Only the triple
-    // ordering passes have a search budget; pair matching is direct.
+    // Leave short orders to the existing portfolio.
     let n = problem.total_quantity();
     if n < 32 {
         return None;
     }
+    let [stock] = problem.stock.as_slice() else { return mixed_pairs(problem) };
     let cap = stock.adjusted_capacity();
     let weight = |i: usize| problem.demands[i].length.saturating_add(stock.kerf);
     let min = (0..problem.demands.len()).map(weight).min()?;
     if min > cap / 2 {
         return singletons(problem, n);
+    }
+    let k = cap / min;
+    // Balancing trades a concentrated offcut for more even loads. This
+    // can change waste and cost after refitting to shorter stock.
+    if matches!(purpose, SolveFor::Order)
+        && n <= MAX_CUTS
+        && (4..=32).contains(&k)
+        && problem.demands.iter().all(|cut| cut.length.saturating_add(stock.kerf) <= cap / (k - 1))
+    {
+        return balance::solve(problem, k as usize);
     }
     let pairs = min > cap / 3;
     if !pairs
@@ -119,9 +135,105 @@ fn add(problem: &OneDProblem, bin: &mut PackedBin, i: usize) -> Option<()> {
     let cut = &problem.demands[i];
     bin.add_piece(
         PieceInstance { demand_index: i, length: cut.length, name: cut.name.clone() },
-        &problem.stock[0],
+        &problem.stock[bin.stock_index],
     )
     .then_some(())
+}
+
+/// With at most two cuts per bar, p pairs imply n - 2p singletons.
+/// Ignoring inventory and using the largest possible pair capacity gives
+/// an upper bound on p by the same exchange argument as `match_pairs`.
+///
+/// At fixed p, waste plus total cut length is the sum of usable lengths
+/// on singletons and usable lengths minus kerf on pairs. Minimize each
+/// contribution separately using the shortest cut or two shortest cuts
+/// and break ties by price. A feasible matching meeting all these lower
+/// bounds simultaneously proves count, waste, and cost. Otherwise decline.
+/// O(r log r + n + s) for r demand rows, n copies, and s stock types.
+fn mixed_pairs(problem: &OneDProblem) -> Option<OneDSolution> {
+    let mut order: Vec<_> = (0..problem.demands.len()).collect();
+    order.sort_unstable_by_key(|&i| (problem.demands[i].length, i));
+    let cuts = || order.iter().flat_map(|&i| std::iter::repeat_n(i, problem.demands[i].quantity));
+    let length = |i: usize| problem.demands[i].length;
+    let mut smallest = cuts();
+    let one = length(smallest.next()?);
+    let two = one.saturating_add(length(smallest.next()?));
+    let three = two.saturating_add(length(smallest.next()?));
+    let available = || problem.stock.iter().enumerate().filter(|(_, s)| s.available != Some(0));
+    if available().any(|(_, s)| s.usable_length().saturating_sub(s.kerf.saturating_mul(2)) >= three)
+    {
+        return None;
+    }
+    let max_pair = available().map(|(_, s)| s.usable_length().saturating_sub(s.kerf)).max()?;
+    let cheapest = |minimum: u32, paired: bool| {
+        available()
+            .filter_map(|(i, s)| {
+                let capacity = s.usable_length().saturating_sub(if paired { s.kerf } else { 0 });
+                (capacity >= minimum).then_some((i, capacity, s))
+            })
+            .min_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| a.2.cost.total_cmp(&b.2.cost))
+                    .then_with(|| a.2.length.cmp(&b.2.length))
+            })
+            .map(|(i, capacity, _)| (i, capacity))
+    };
+    let (single, _) = cheapest(one, false)?;
+    let pair = cheapest(two, true);
+    let mut upper = 0;
+    let mut relaxed = cuts().peekable();
+    while let Some(i) = relaxed.next_back() {
+        if relaxed.next_if(|&j| length(i).saturating_add(length(j)) <= max_pair).is_some() {
+            upper += 1;
+        }
+    }
+
+    // Layouts sum floating-point costs in descending order of occupied
+    // length. Keep all pairs ahead of all singles when prices differ so
+    // the comparison also holds after rounding.
+    let n = problem.total_quantity();
+    if upper > 0 && upper * 2 < n && two <= length(*order.last()?) {
+        return None;
+    }
+    let mut bins = Vec::with_capacity(n - upper);
+    let mut used = vec![0; problem.stock.len()];
+    let mut pending = cuts().peekable();
+    while let Some(i) = pending.next_back() {
+        let partner = pair.and_then(|(stock, capacity)| {
+            pending
+                .next_if(|&j| length(i).saturating_add(length(j)) <= capacity)
+                .map(|j| (stock, j))
+        });
+        let index = partner.map_or(single, |(stock, _)| stock);
+        used[index] += 1;
+        if problem.stock[index].available.is_some_and(|limit| used[index] > limit) {
+            return None;
+        }
+        let mut bin = PackedBin::new(index);
+        add(problem, &mut bin, i)?;
+        if let Some((_, j)) = partner {
+            add(problem, &mut bin, j)?;
+        }
+        bins.push(bin);
+    }
+    if bins.len() != n - upper {
+        return None;
+    }
+    Some(OneDSolution::from_bins(
+        "mixed_pair_matching",
+        true,
+        Some(bins.len() as f64),
+        &problem.stock,
+        &bins,
+        &[],
+        SolverMetrics1D {
+            iterations: 1,
+            generated_patterns: 0,
+            enumerated_patterns: 0,
+            explored_states: 0,
+            notes: vec!["maximum pairing meets the mixed-stock waste and cost bounds".into()],
+        },
+    ))
 }
 
 /// When no two cuts fit together, first fit opens one bar per cut.
@@ -386,6 +498,10 @@ mod tests {
     use super::*;
     use crate::one_d::{CutDemand1D, Stock1D, solve_1d};
 
+    fn solve(problem: &OneDProblem, options: &OneDOptions) -> Option<OneDSolution> {
+        super::solve(problem, options, SolveFor::Order)
+    }
+
     // The input weights and capacity already include one unit of kerf.
     fn order(cap: u32, rows: &[(u32, usize)]) -> OneDProblem {
         OneDProblem {
@@ -407,6 +523,48 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn balanced_groups_prove_a_minimum_above_the_material_bound() {
+        // Material alone permits nine bars. They would need at least
+        // five groups of four cuts, but even the shortest 20 total 201.
+        let mut p = order(40, &[(9, 7), (10, 8), (11, 2), (12, 5), (13, 10)]);
+        p.stock[0].available = Some(10);
+        let opts = OneDOptions::default();
+        let s = solve(&p, &opts).expect("balanced packing");
+        assert_eq!(s.algorithm, "cardinality_balance");
+        assert_eq!((s.stock_count, s.lower_bound, s.total_waste), (10, Some(10.0), 45));
+        assert!(s.exact && s.unplaced.is_empty());
+        assert_eq!(s.layouts.iter().filter(|b| b.cuts.len() == 4).count(), 2);
+        assert!(s.layouts.iter().all(|b| b.used_length <= 39));
+        assert!(solve(&p, &OneDOptions { exact_pattern_limit: 0, ..opts.clone() }).is_none());
+        p.stock[0].available = Some(9);
+        assert!(solve(&p, &opts).is_none());
+    }
+
+    #[test]
+    fn balancing_repairs_overflow_and_preserves_cut_identities() {
+        let rows: Vec<_> = [(9, 5), (10, 11), (11, 3), (12, 6), (13, 7)]
+            .into_iter()
+            .flat_map(|(w, n)| std::iter::repeat_n((w, 1), n))
+            .collect();
+        let p = order(40, &rows);
+        let s = solve_1d(p.clone(), OneDOptions::default()).expect("repaired groups");
+        assert_eq!(s.algorithm, "cardinality_balance");
+        assert!(s.exact && s.metrics.explored_states > 0);
+        assert_eq!((s.stock_count, s.total_waste), (9, 9));
+        let mut expected: Vec<_> = p.demands.iter().map(|d| (&d.name, d.length)).collect();
+        let mut actual: Vec<_> =
+            s.layouts.iter().flat_map(|b| b.cuts.iter().map(|c| (&c.name, c.length))).collect();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+
+        // A prefix may fit in aggregate without yielding a legal packing.
+        // Leave the entire portfolio available on a failed repair.
+        let miss = order(40, &[(7, 10), (8, 1), (9, 10), (10, 11)]);
+        assert!(solve(&miss, &OneDOptions::default()).is_none());
     }
 
     #[test]
@@ -519,6 +677,112 @@ mod tests {
         assert!(solve(&p, &options).is_none());
         let shortage = solve_1d(p, options).expect("limited inventory");
         assert!(!shortage.exact && shortage.unplaced.len() == 1);
+    }
+
+    #[test]
+    fn mixed_matching_uses_real_stock_and_respects_budgets() {
+        let mut p = order(142, &[(61, 16), (82, 12), (83, 4)]);
+        p.stock[0].length = 144;
+        p.stock[0].available = Some(16);
+        p.stock.push(Stock1D {
+            name: "short".into(),
+            length: 96,
+            trim: 2,
+            kerf: 3,
+            cost: 0.25,
+            available: None,
+        });
+        // 60 + 81 fits exactly. Four 82s cannot pair with anything.
+        let s = solve_1d(p.clone(), OneDOptions::default()).expect("mixed pairs");
+        assert_eq!(s.algorithm, "mixed_pair_matching");
+        assert!(s.exact && s.unplaced.is_empty());
+        assert_eq!((s.stock_count, s.lower_bound), (18, Some(18.0)));
+        assert_eq!((s.total_cost, s.total_waste), (29.0, 90));
+        assert_eq!(s.layouts.iter().filter(|b| b.stock_name == "short").count(), 4);
+
+        p.stock[0].available = Some(13);
+        assert!(mixed_pairs(&p).is_none());
+        p.stock[0].available = None;
+        assert!(solve(&p, &OneDOptions { exact_pattern_limit: 0, ..Default::default() }).is_none());
+        // A triple can fit exactly, so the two-cut assumption no longer holds.
+        p.stock[0].length = 184;
+        assert!(mixed_pairs(&p).is_none());
+    }
+
+    #[test]
+    fn mixed_certificates_match_exhaustive_stock_and_partner_choices() {
+        // Enumerate every partition and every stock assignment for four
+        // cuts. No triple is possible even with the smallest lengths.
+        fn optimum(
+            lengths: &[u32],
+            stock: &[Stock1D],
+            counts: &mut [usize],
+        ) -> Option<(usize, u64, u32)> {
+            let Some((&first, tail)) = lengths.split_first() else { return Some((0, 0, 0)) };
+            let mut best = None;
+            for (j, s) in stock.iter().enumerate() {
+                if s.available.is_some_and(|max| counts[j] >= max) {
+                    continue;
+                }
+                counts[j] += 1;
+                for k in 0..=tail.len() {
+                    let mut rest = tail.to_vec();
+                    let used =
+                        if k == tail.len() { first } else { first + s.kerf + rest.swap_remove(k) };
+                    if let Some(slack) = s.usable_length().checked_sub(used)
+                        && let Some((n, waste, price)) = optimum(&rest, stock, counts)
+                    {
+                        let score = (1 + n, u64::from(slack) + waste, s.cost as u32 + price);
+                        if best.is_none_or(|b| score < b) {
+                            best = Some(score);
+                        }
+                    }
+                }
+                counts[j] -= 1;
+            }
+            best
+        }
+
+        let mut proven = 0;
+        for a in 4..=11 {
+            for b in a..=11 {
+                for c in b..=11 {
+                    for d in c..=11 {
+                        let mut p = order(10, &[(a + 1, 1), (b + 1, 1), (c + 1, 1), (d + 1, 1)]);
+                        p.stock.push(Stock1D {
+                            name: "long".into(),
+                            length: 14,
+                            trim: 1,
+                            kerf: 2,
+                            cost: 7.0,
+                            available: None,
+                        });
+                        p.stock.push(Stock1D {
+                            name: "budget".into(),
+                            length: 13,
+                            trim: 1,
+                            kerf: 1,
+                            cost: 4.0,
+                            available: None,
+                        });
+                        for limit in [None, Some(1), Some(0)] {
+                            p.stock[0].available = limit;
+                            if let Some(s) = mixed_pairs(&p) {
+                                let expected = optimum(&[a, b, c, d], &p.stock, &mut [0; 3]);
+                                assert_eq!(
+                                    Some((s.stock_count, s.total_waste, s.total_cost as u32)),
+                                    expected
+                                );
+                                assert_eq!(s.lower_bound, Some(s.stock_count as f64));
+                                assert!(s.exact && s.unplaced.is_empty());
+                                proven += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(proven > 100, "only {proven} certificates checked");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Slicing patterns for repeated 3D boxes.
+//! Slicing trees and optional interlocking patterns for repeated 3D boxes.
 use super::common::build_solution;
 use super::{
     MAX_BIN_COUNT_3D, Placement3D, Rotation3D, SolverMetrics3D, ThreeDProblem, ThreeDSolution,
@@ -23,7 +23,11 @@ pub(crate) fn parts(problem: &ThreeDProblem) -> Vec<Part<Rotation3D>> {
         .collect()
 }
 
-pub(crate) fn candidate(problem: &ThreeDProblem, lower: u64) -> Option<ThreeDSolution> {
+pub(crate) fn candidate(
+    problem: &ThreeDProblem,
+    lower: u64,
+    allow_interlock: bool,
+) -> Option<ThreeDSolution> {
     let [bin] = problem.bins.as_slice() else {
         return None;
     };
@@ -36,6 +40,7 @@ pub(crate) fn candidate(problem: &ThreeDProblem, lower: u64) -> Option<ThreeDSol
         [bin.width, bin.height, bin.depth],
         lower,
         limit,
+        allow_interlock,
         |i, [x, y, z], rotation| {
             let d = &problem.demands[i];
             let (width, height, depth) = rotation.apply(d.width, d.height, d.depth);
@@ -54,5 +59,6 @@ pub(crate) fn candidate(problem: &ThreeDProblem, lower: u64) -> Option<ThreeDSol
             problem.demands.len() + 1
         ));
     }
-    build_solution("slicing_patterns", &problem.bins, packing.layouts, vec![], metrics, true).ok()
+    let name = if packing.interlocked { "interlocking_patterns" } else { "slicing_patterns" };
+    build_solution(name, &problem.bins, packing.layouts, vec![], metrics, !packing.interlocked).ok()
 }

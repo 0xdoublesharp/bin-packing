@@ -68,7 +68,7 @@ fn solve_1d_core(problem: &OneDProblem, options: &OneDOptions) -> Result<OneDSol
         OneDAlgorithm::BestFitDecreasing => heuristics::solve_bfd(problem, options),
         OneDAlgorithm::LocalSearch => heuristics::solve_local_search(problem, options),
         OneDAlgorithm::ColumnGeneration => exact::solve_exact(problem, options),
-        OneDAlgorithm::Auto => solve_auto(problem, options),
+        OneDAlgorithm::Auto => solve_auto(problem, options, SolveFor::Order),
     }
 }
 
@@ -91,7 +91,16 @@ fn estimate_required_stock_counts(
         .collect())
 }
 
-fn solve_auto(problem: &OneDProblem, options: &OneDOptions) -> Result<OneDSolution> {
+enum SolveFor {
+    Order,
+    Refit,
+}
+
+fn solve_auto(
+    problem: &OneDProblem,
+    options: &OneDOptions,
+    purpose: SolveFor,
+) -> Result<OneDSolution> {
     // A certified pattern cover can settle repeated orders before expanding
     // and sorting the cuts. A miss leaves the entire portfolio intact.
     // A zero exact-search threshold requests heuristic starts only (also
@@ -103,7 +112,7 @@ fn solve_auto(problem: &OneDProblem, options: &OneDOptions) -> Result<OneDSoluti
     {
         return Ok(solution);
     }
-    if let Some(solution) = matching::solve(problem, options) {
+    if let Some(solution) = matching::solve(problem, options, purpose) {
         return Ok(solution);
     }
     // Local search already constructs both deterministic baselines in

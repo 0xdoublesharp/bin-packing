@@ -8,6 +8,7 @@ use super::{ItemInstance2D, TwoDProblem, model::effective_bounds};
 use crate::Result;
 
 mod lift;
+mod pricing;
 
 /// Return a lower bound on the number of sheets needed to place every part.
 ///
@@ -359,6 +360,11 @@ impl RefinementGuide {
         Self { lower, weights, pair }
     }
 
+    /// Share the unlifted lower bound and dual weights with the first start.
+    pub(super) fn base_guide(&self) -> (usize, Vec<u64>) {
+        (self.lower, self.weights.clone())
+    }
+
     /// Retain the search weights. Lifted weights depend on individual copies
     /// and cannot in general be represented by one weight per demand.
     pub(super) fn strengthen(self, problem: &TwoDProblem, incumbent: usize) -> (usize, Vec<u64>) {
@@ -372,6 +378,7 @@ fn geometric_bound(problem: &TwoDProblem) -> usize {
 
 /// Compute the strongest single-stock DFF lower bound together with per-demand
 /// dual shadow weights `v*(i) = f_x*(w_i) * f_y*(h_i)` for bottleneck-first packing.
+/// Skip the weights if even the padded area cannot fit in available stock.
 pub(super) fn best_dff_guide(problem: &TwoDProblem) -> Option<(usize, Vec<u64>)> {
     if problem.sheets.len() != 1 || problem.sheets[0].edge_kerf_relief {
         return None;
@@ -390,6 +397,11 @@ pub(super) fn best_dff_guide(problem: &TwoDProblem) -> Option<(usize, Vec<u64>)>
         })
         .sum();
     let area_lb = area_total.div_ceil(cap_w * cap_h) as usize;
+    // Layer construction in 3D often requests just one sheet from an
+    // oversized pool of parts. Prices only guide complete-layout searches.
+    if sheet.quantity.is_some_and(|limit| limit < area_lb) {
+        return Some((area_lb, Vec::new()));
+    }
     let (geo_lb, weights, _) = geometric_bound_with_guide(problem);
     Some((area_lb.max(geo_lb), weights))
 }
@@ -508,6 +520,39 @@ mod tests {
             assert!(axis_scales(capacity).len() <= 17);
             check(capacity, capacity, &mut Vec::new());
         }
+    }
+
+    #[test]
+    fn axis_pricing_finds_a_minimum_missed_by_area_and_ordinary_scales() {
+        // The first three parts are pairwise too wide to sit side by side.
+        // They need nine rows in total, even though all four cover only 57 cells.
+        let parts = [(8, 3, false), (7, 4, false), (2, 2, false), (1, 1, false)];
+        let input = problem(8, 8, &parts);
+        let guide = RefinementGuide::new(&input);
+        assert_eq!(guide.lower, 1);
+        assert_eq!(pricing::improve((&[8, 7, 2, 1], 8), (&[3, 4, 2, 1], 8), 1), 2);
+        assert_eq!(guide.strengthen(&input, 2).0, 2);
+    }
+
+    #[test]
+    fn projected_prices_prove_the_scaled_kerfed_minimum() {
+        let parts = [(799, 299, false), (699, 399, false), (199, 199, false), (99, 99, false)];
+        let mut input = problem(799, 799, &parts);
+        input.sheets[0].kerf = 1;
+        let scales = (AxisScale::Identity, AxisScale::Identity);
+        assert_eq!(lift::strengthen(&input, 2, 1, scales), 2);
+        input.demands[0].can_rotate = true;
+        assert_eq!(lift::strengthen(&input, 2, 1, scales), 1);
+    }
+
+    #[test]
+    fn insufficient_inventory_needs_no_prices_but_still_has_a_count_bound() {
+        let mut input = problem(10, 10, &[(5, 10, false), (5, 10, false)]);
+        input.sheets[0].quantity = Some(1);
+        assert_eq!(best_dff_guide(&input).expect("guide").1.len(), 2);
+        input.sheets[0].kerf = 1;
+        assert_eq!(best_dff_guide(&input), Some((2, Vec::new())));
+        assert_eq!(lower_bound_2d(&input).expect("public bound"), 2);
     }
 
     #[test]

@@ -53,6 +53,43 @@ For D demand rows and Sx and Sy scales, sorting the thresholds and evaluating
 the pairs takes O(D log D + D × Sx × Sy) time and O(D) memory. Aggregate
 area uses `u128`.
 
+## Pricing individual copies
+
+[Refined search](adaptive.md#refining-through-cut-layouts-in-rust) can go
+further on small fixed-orientation jobs. For example, an 8×8 sheet has
+64 square units of material. Four parts of sizes 8×3, 7×4, 2×2, and 1×1
+cover only 57 square units. The first three are too wide for any two to
+sit side by side, so their combined height of 9 forces a second sheet.
+
+The solver can detect this by assigning each of those three parts a width
+weight of one and the last a weight of zero. It checks the largest total
+weight that can fit across the sheet using an integer knapsack calculation.
+Dividing every weight by this maximum gives a conservative scale for the
+width. The same reasoning applies to height. Multiplying each part's two
+scaled weights, summing, and rounding up gives a sheet count lower bound.
+
+Following [Belov et al.](https://doi.org/10.1007/s00291-011-0277-9), the
+solver uses a sequence of linear programs to propose weights, starting
+with each axis in turn. On the active axis, parts of equal length share
+one price. For example, two 7-wide parts of different heights contribute
+their combined height weight to that price. The knapsack still considers
+each physical copy separately. Sharing prices reduces the size of the
+linear program but can miss bounds that need distinct prices.
+
+Each axis gets up to 96 pricing rounds. Only the
+integer checks establish the bound. On jobs with more than 24 parts and
+at least ten parts per sheet at the current bound, the solver skips this
+step to leave more time for layout repair. This rule applies when both
+padded sheet dimensions are at most 320.
+
+Larger sheets with up to 24 fixed-orientation demand rows use a smaller
+grid for pricing. On each axis longer than 96 units, a length `s` on a
+sheet of length `C` becomes `floor(97 × s / (C + 1))`. The sum for any
+chain that fits remains below 97, even with blade gaps already included.
+The grid can weaken a proof but cannot exclude a feasible packing.
+All placements use the original dimensions.
+The standalone `lower_bound_2d` function keeps its original calculation.
+
 ## Interpreting the result
 
 The bound alone cannot establish that the available stock can fulfill the

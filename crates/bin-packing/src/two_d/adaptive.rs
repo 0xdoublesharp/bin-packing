@@ -96,9 +96,11 @@ pub fn solve_2d_restarted(
 /// no edge relief and at most 128 parts. Otherwise the solver behaves like
 /// [`solve_2d_restarted`]. After the first complete pass, it tries to rule
 /// out another sheet saving.
-/// On fixed-orientation jobs with padded sides up to 320 it can use a
-/// separate knapsack calculation for each axis. Other jobs retain the
-/// ordinary bound. The repair is part of the final candidate, so
+/// For fixed orientations the solver can bound each axis with a separate
+/// knapsack calculation. With padded sides above 320 it uses a coarser
+/// grid and limits this step to 24 demand rows. The solver reuses the
+/// deterministic construction across restarts on the same axes. The
+/// repair is part of the final candidate, so
 /// `max_candidates` limits full starts exactly as in [`solve_2d_restarted`].
 /// Extra work is included in the returned solver metrics.
 ///
@@ -118,7 +120,36 @@ enum Search {
     Refined,
 }
 
-fn solve_transposed(problem: &TwoDProblem, options: TwoDOptions) -> Result<TwoDSolution> {
+/// Reuse the deterministic part of each through-cut start. A change of axes
+/// can change both the cutting choices and the dual weights when scales tie,
+/// so each direction needs its own entry. Only the stochastic repair is rerun.
+fn guillotine_pass(
+    problem: &TwoDProblem,
+    options: &TwoDOptions,
+    cache: &mut Option<super::AutoStart>,
+    scales: Option<&super::bounds::RefinementGuide>,
+) -> Result<TwoDSolution> {
+    debug_assert!(options.guillotine_required);
+    let reused = cache.is_some();
+    let start = cache
+        .get_or_insert_with(|| super::start_auto(problem, options, scales.map(|s| s.base_guide())));
+    if let Some(repaired) = start.challenger(problem, options) {
+        return Ok(repaired);
+    }
+    let mut initial = start.initial.clone()?;
+    // Count the construction only on its first use.
+    if reused {
+        initial.metrics.iterations = 0;
+        initial.metrics.explored_states = 0;
+    }
+    Ok(initial)
+}
+
+fn solve_transposed(
+    problem: &TwoDProblem,
+    options: TwoDOptions,
+    cache: Option<&mut Option<super::AutoStart>>,
+) -> Result<TwoDSolution> {
     use std::mem::swap;
 
     let mut flipped = problem.clone();
@@ -130,7 +161,10 @@ fn solve_transposed(problem: &TwoDProblem, options: TwoDOptions) -> Result<TwoDS
         swap(&mut d.width, &mut d.height);
     }
     let min_side = options.min_usable_side;
-    let result = solve_2d(flipped, options)?;
+    let result = match cache {
+        Some(slot) => guillotine_pass(&flipped, &options, slot, None)?,
+        None => solve_2d(flipped, options)?,
+    };
     // A transpose preserves relative rotation and area. Rebuild offcut
     // metrics in the original frame because the partition is axis-sensitive.
     let layouts = result
@@ -209,6 +243,8 @@ fn select(
         && total_quantity <= 128;
     let mut scales = refine.then(|| super::bounds::RefinementGuide::new(&problem));
     let mut guide = None;
+    let mut original = None;
+    let mut transposed = None;
     let mut best = if restart {
         None // Auto already tries the geometric shortcuts within each pass.
     } else {
@@ -264,7 +300,9 @@ fn select(
         };
         candidates_run += 1;
         let attempt = if restart && pass % 2 == 1 {
-            solve_transposed(&problem, solver_options)
+            solve_transposed(&problem, solver_options, refine.then_some(&mut transposed))
+        } else if refine {
+            guillotine_pass(&problem, &solver_options, &mut original, scales.as_ref())
         } else {
             solve_2d(problem.clone(), solver_options)
         };
@@ -586,6 +624,40 @@ mod tests {
     }
 
     #[test]
+    fn reused_through_cut_starts_match_fresh_runs_in_both_directions() {
+        let mut p = squares();
+        p.sheets[0].width = 19;
+        p.sheets[0].kerf = 1;
+        p.demands = (0..20)
+            .map(|i| RectDemand2D {
+                name: i.to_string(),
+                width: 2 + (i * 7) % 12,
+                height: 2 + (i * 9) % 7,
+                quantity: 1,
+                can_rotate: i % 3 == 0,
+            })
+            .collect();
+        let guide = super::super::bounds::RefinementGuide::new(&p);
+        let mut original = None;
+        let mut swapped = None;
+        for seed in [13, 15, 17] {
+            let opts =
+                TwoDOptions { guillotine_required: true, seed: Some(seed), ..Default::default() };
+            let direct = solve_2d(p.clone(), opts.clone()).expect("fresh");
+            let cached = guillotine_pass(&p, &opts, &mut original, Some(&guide)).expect("cached");
+            let transposed = solve_transposed(&p, opts.clone(), None).expect("fresh transpose");
+            let other = solve_transposed(&p, opts, Some(&mut swapped)).expect("cached transpose");
+            for (fresh, mut reused) in [(direct, cached), (transposed, other)] {
+                assert!(reused.metrics.iterations <= fresh.metrics.iterations);
+                assert!(reused.metrics.explored_states <= fresh.metrics.explored_states);
+                reused.metrics.iterations = fresh.metrics.iterations;
+                reused.metrics.explored_states = fresh.metrics.explored_states;
+                assert_eq!(fresh, reused);
+            }
+        }
+    }
+
+    #[test]
     fn transposed_pass_restores_grain_kerf_offcuts_and_shortages() {
         let mut p = squares();
         let sheet = &mut p.sheets[0];
@@ -604,7 +676,7 @@ mod tests {
         });
         let opts =
             TwoDOptions { guillotine_required: true, min_usable_side: 2, ..Default::default() };
-        let s = solve_transposed(&p, opts.clone()).expect("complete");
+        let s = solve_transposed(&p, opts.clone(), None).expect("complete");
         assert!(s.guillotine && s.unplaced.is_empty());
         super::super::bounded_search::validate_solution(&p, &s).expect("valid original axes");
         for layout in &s.layouts {
@@ -615,7 +687,7 @@ mod tests {
             );
         }
         p.sheets[0].quantity = Some(1);
-        let partial = solve_transposed(&p, opts.clone()).expect("partial");
+        let partial = solve_transposed(&p, opts.clone(), None).expect("partial");
         assert!(!partial.unplaced.is_empty());
         for d in partial.unplaced {
             assert!(p.demands.iter().any(|source| {

@@ -1,8 +1,12 @@
-//! Pack repeated box types in count space, then reconstruct a slicing layout.
+//! Pack repeated types in count space, then reconstruct the chosen layouts.
 //! Every count vector has a geometric witness. Deleting leaves realizes any
 //! smaller vector. If the full set of maximal vectors costs too much, keep
 //! one tree per score in each smaller cuboid and mix scores at the final
 //! split. Search for a three-bin to two-bin exchange before placing boxes.
+//! When through-cuts are optional, the full catalogue can also supply the
+//! arms of a pinwheel or individual leaves for reflected corner pairs.
+
+mod interlock;
 
 use std::collections::BTreeSet;
 
@@ -17,6 +21,7 @@ pub(crate) struct Packing<T> {
     pub layouts: Vec<(usize, Vec<T>)>,
     pub explored: usize,
     pub sampled: Option<usize>,
+    pub interlocked: bool,
 }
 
 fn volume([x, y, z]: [u32; 3]) -> u64 {
@@ -34,7 +39,7 @@ const MAX_NODES: usize = 32_768;
 const MAX_WORK: usize = 2_000_000;
 const MAX_PRICED_CELLS: usize = 32_768;
 
-fn covers(a: u64, b: u64) -> bool {
+pub(crate) fn covers(a: u64, b: u64) -> bool {
     ((a | HIGH) - b) & HIGH == HIGH
 }
 
@@ -173,7 +178,7 @@ impl Grid {
 // The flat arena stores child witnesses once, even when reused by many
 // parents. With F patterns per cell and S lengths per axis, constructing
 // a cell costs O(S F³) worst case. MAX_WORK limits the total scan work.
-fn catalogue(grid: &Grid) -> Option<(Vec<Pattern>, usize)> {
+fn catalogue(grid: &Grid) -> Option<(Vec<Pattern>, Vec<usize>)> {
     let cells = grid.cells;
     if cells > MAX_CELLS {
         return None;
@@ -206,7 +211,7 @@ fn catalogue(grid: &Grid) -> Option<(Vec<Pattern>, usize)> {
         arena.append(&mut front);
         starts.push(arena.len());
     }
-    Some((arena, starts[cells - 1]))
+    Some((arena, starts))
 }
 
 // When a full frontier is too costly, keep one winning tree per direction.
@@ -346,7 +351,7 @@ fn emit<R: Copy, T>(
     }
 }
 
-fn lane(counts: u64, i: usize) -> usize {
+pub(crate) fn lane(counts: u64, i: usize) -> usize {
     ((counts >> (8 * i)) & 127) as usize
 }
 
@@ -644,6 +649,41 @@ fn solve_master_lp(counts: &[u64], demand: &[usize]) -> Option<MasterLp> {
     None
 }
 
+/// The LP proposes prices. The maximum charge over the supplied patterns
+/// is recomputed with integers, so rounding only affects their strength.
+fn integer_prices(lp: &MasterLp, counts: &[u64], t: usize) -> ([u64; MAX_TYPES], u64) {
+    let mut prices = [0u64; MAX_TYPES];
+    for (price, &dual) in prices[..t].iter_mut().zip(&lp.duals[..t]) {
+        *price = (dual * 1_048_576.0).round().clamp(0.0, (1u64 << 30) as f64) as u64;
+    }
+    let per_bar = counts
+        .iter()
+        .map(|&c| (0..t).map(|i| prices[i].saturating_mul(lane(c, i) as u64)).sum::<u64>())
+        .max()
+        .unwrap_or(0);
+
+    (prices, per_bar)
+}
+
+/// Integer charges per type and the highest charge among the supplied
+/// patterns. A separate relaxation can reuse the charges as an objective.
+#[cfg(feature = "three-d")]
+pub(crate) fn cover_prices(counts: &[u64], demand: &[usize]) -> Option<([u64; MAX_TYPES], u64)> {
+    let lp = solve_master_lp(counts, demand)?;
+    Some(integer_prices(&lp, counts, demand.len()))
+}
+
+/// A count lower bound requires a set that covers **every** feasible bin
+/// vector, including non-slicing layouts. An ordinary cutting catalogue
+/// is a subset of the feasible set and cannot be used here.
+#[cfg(feature = "three-d")]
+pub(crate) fn cover_bound(counts: &[u64], demand: &[usize]) -> Option<u64> {
+    let (prices, capacity) = cover_prices(counts, demand)?;
+    // Each price is at most 2^30 and total validated demand fits in u32.
+    let load = demand.iter().zip(prices).map(|(&q, p)| q as u64 * p).sum::<u64>();
+    (capacity > 0).then(|| load.div_ceil(capacity))
+}
+
 struct ResidualCtx<'a> {
     counts: &'a [u64],
     t: usize,
@@ -732,16 +772,7 @@ fn select_via_lp(
         return None;
     }
 
-    // Build exact integer dual prices for residual pruning.
-    let mut prices = [0u64; MAX_TYPES];
-    for (price, &dual) in prices[..t].iter_mut().zip(&lp.duals[..t]) {
-        *price = (dual * 1_048_576.0).round().clamp(0.0, (1u64 << 30) as f64) as u64;
-    }
-    let per_bar = pruned
-        .iter()
-        .map(|&c| (0..t).map(|i| prices[i].saturating_mul(lane(c, i) as u64)).sum::<u64>())
-        .max()
-        .unwrap_or(0);
+    let (prices, per_bar) = integer_prices(&lp, &pruned, t);
 
     // Base integer floor of primal basic variables (indices into `pruned`).
     let mut base_runs: Vec<(usize, usize)> = lp
@@ -920,6 +951,7 @@ pub(crate) fn pack<R: Copy, T>(
     size: [u32; 3],
     lower: u64,
     limit: usize,
+    allow_interlock: bool,
     place: impl Fn(usize, [u32; 3], R) -> T,
 ) -> Option<Packing<T>> {
     let vol = volume(size);
@@ -942,10 +974,13 @@ pub(crate) fn pack<R: Copy, T>(
         }
     }
     let grid = Grid::new(parts, size)?;
+    let mut cells = Vec::new();
     let full = catalogue(&grid);
     let reduced = full.is_none();
     let (mut arena, start, original) = match full {
-        Some((arena, start)) => {
+        Some((arena, starts)) => {
+            cells = starts;
+            let start = cells[grid.cells - 1];
             let count = arena.len() - start;
             (arena, start, count)
         }
@@ -1017,11 +1052,31 @@ pub(crate) fn pack<R: Copy, T>(
 
     let plans: Vec<Pattern> = root_ids.iter().map(|&id| arena[id]).collect();
     let mut left = demand;
-    let selected = select(&plans, original, &left, lower)?;
+    let mut selected = select(&plans, original, &left, lower)?;
+    let mut extras = Vec::new();
+    if allow_interlock
+        && !reduced
+        && selected.len() as u64 > lower
+        && let Some((solution, additions)) =
+            interlock::improve(&grid, size, &cells, &arena, &left, lower, selected.len())
+    {
+        selected = solution;
+        extras = additions;
+        // Corner templates use individual leaves after the slicing arena.
+        arena.extend_from_slice(&grid.leaves);
+    }
     let mut layouts = Vec::with_capacity(selected.len());
+    let mut interlocked = false;
     for j in selected {
         let mut placements = Vec::new();
-        emit(&arena, root_ids[j], parts, [0; 3], &mut left, &mut placements, &place);
+        if let Some(&id) = root_ids.get(j) {
+            emit(&arena, id, parts, [0; 3], &mut left, &mut placements, &place);
+        } else {
+            for &(id, offset) in extras.get(j - root_ids.len())? {
+                emit(&arena, id, parts, offset, &mut left, &mut placements, &place);
+            }
+            interlocked |= !placements.is_empty();
+        }
         if placements.is_empty() {
             continue;
         }
@@ -1033,7 +1088,12 @@ pub(crate) fn pack<R: Copy, T>(
     if left.iter().any(|&q| q != 0) {
         return None;
     }
-    Some(Packing { layouts, explored: arena.len(), sampled: reduced.then_some(plans.len()) })
+    Some(Packing {
+        layouts,
+        explored: arena.len(),
+        sampled: reduced.then_some(plans.len()),
+        interlocked,
+    })
 }
 
 #[cfg(test)]
@@ -1152,7 +1212,7 @@ mod box_tests {
     #[test]
     fn compression_fits_a_mixed_catalogue_within_the_scan_budget() {
         let problem = mixed_order([17, 16, 20], 20);
-        let solution = candidate(&problem, 0).expect("THPACK9 order 21");
+        let solution = candidate(&problem, 0, false).expect("THPACK9 order 21");
         assert!(solution.unplaced.is_empty());
         assert!(solution.bin_count <= 20);
         assert_eq!(solution.layouts.iter().map(|b| b.placements.len()).sum::<usize>(), 95);
@@ -1165,7 +1225,7 @@ mod box_tests {
         let grid = Grid::new(&parts(&problem), size).expect("order 22");
         assert_eq!(grid.cells, 4896);
         assert!(catalogue(&grid).is_none());
-        let solution = candidate(&problem, 0).expect("eight containers");
+        let solution = candidate(&problem, 0, false).expect("eight containers");
         assert!(solution.guillotine && !solution.exact);
         assert!(solution.unplaced.is_empty());
         assert_eq!(solution.bin_count, 8);
@@ -1196,7 +1256,7 @@ mod box_tests {
         }
         assert!(left.iter().all(|&n| n == 0));
         problem.bins[0].quantity = Some(7);
-        assert!(candidate(&problem, 0).is_none());
+        assert!(candidate(&problem, 0, false).is_none());
     }
 
     #[test]
@@ -1209,7 +1269,7 @@ mod box_tests {
         let grid = Grid::new(&parts(&problem), size).expect("unit grid");
         assert_eq!(grid.cells, 64);
         assert!(catalogue(&grid).is_none());
-        let solution = candidate(&problem, 0).expect("one bin per type");
+        let solution = candidate(&problem, 0, false).expect("one bin per type");
         assert_eq!(solution.bin_count, MAX_TYPES);
         assert!(solution.metrics.notes[0].contains("Slicing search combined"));
     }
@@ -1283,7 +1343,7 @@ mod box_tests {
             assert_eq!(choose(set, &demand, 26).expect("greedy").len(), 26);
         }
         assert_eq!(select(plans, original, &demand, 25).expect("quick exchange").len(), 25);
-        let solution = candidate(&problem, 0).expect("exchange at stock limit");
+        let solution = candidate(&problem, 0, false).expect("exchange at stock limit");
         assert!(solution.bin_count <= 25);
         assert!(solution.unplaced.is_empty());
     }
@@ -1305,7 +1365,8 @@ mod box_tests {
                 problem.demands[1].allowed_rotations = RotationMask3D::XYZ;
                 let grid = Grid::new(&parts(&problem), size).expect("small grid");
                 let volume = box_volume(width, height, 5);
-                let (full, f) = catalogue(&grid).expect("full");
+                let (full, starts) = catalogue(&grid).expect("full");
+                let f = starts[grid.cells - 1];
                 let (sample, s, _) = priced(&grid, &parts(&problem), volume).expect("priced");
                 for j in 0..=problem.demands.len() {
                     let score = |p: &Pattern| {

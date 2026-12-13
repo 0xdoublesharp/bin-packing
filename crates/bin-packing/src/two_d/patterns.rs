@@ -30,7 +30,7 @@ pub(super) fn challenger(
 
     // Padding both stock and parts on the trailing edges leaves no gap
     // at the outside wall. Rotation preserves depth, so disjoint boxes
-    // must separate along x or y. Each cut projects to a guillotine cut.
+    // must separate along x or y. Only slicing trees certify through-cuts.
     let k = sheet.kerf;
     let size = [sheet.width + k, sheet.height + k, 1];
     let parts: Vec<_> = rows
@@ -44,11 +44,18 @@ pub(super) fn challenger(
             Part { quantity: d.quantity, orientations }
         })
         .collect();
-    let packing = slicing::pack(&parts, size, lower as u64, limit, |i, [x, y, _], rotated| {
-        let d = &rows[i];
-        let (width, height) = if rotated { (d.height, d.width) } else { (d.width, d.height) };
-        Placement2D { name: d.name.clone(), x, y, width, height, rotated }
-    })?;
+    let packing = slicing::pack(
+        &parts,
+        size,
+        lower as u64,
+        limit,
+        !options.guillotine_required,
+        |i, [x, y, _], rotated| {
+            let d = &rows[i];
+            let (width, height) = if rotated { (d.height, d.width) } else { (d.width, d.height) };
+            Placement2D { name: d.name.clone(), x, y, width, height, rotated }
+        },
+    )?;
     let metrics = SolverMetrics2D {
         iterations: packing.layouts.len(),
         explored_states: packing.explored,
@@ -59,8 +66,8 @@ pub(super) fn challenger(
             .collect(),
     };
     TwoDSolution::from_layouts(
-        "slicing_patterns",
-        true,
+        if packing.interlocked { "interlocking_patterns" } else { "slicing_patterns" },
+        !packing.interlocked,
         &problem.sheets,
         packing.layouts,
         Vec::new(),
@@ -77,6 +84,44 @@ mod tests {
         RectDemand2D, Sheet2D, bounded_search::validate_solution, cut_plan::plan_cuts, solve_2d,
         solve_auto_guillotine,
     };
+
+    #[test]
+    fn pinwheel_uses_the_padded_sheet_and_requires_free_placement() {
+        // Four padded 4 × 6 parts encircle a 2 × 2 hole. Any first
+        // through-cut leaves capacity for at most three parts.
+        for k in [0, 1] {
+            let p = TwoDProblem {
+                sheets: vec![Sheet2D {
+                    name: "sheet".into(),
+                    width: 10 - k,
+                    height: 10 - k,
+                    kerf: k,
+                    quantity: Some(4),
+                    cost: 1.0,
+                    edge_kerf_relief: false,
+                }],
+                demands: [(4, 6), (6, 4)]
+                    .into_iter()
+                    .map(|(w, h)| RectDemand2D {
+                        name: w.to_string(),
+                        width: w - k,
+                        height: h - k,
+                        quantity: 8,
+                        can_rotate: false,
+                    })
+                    .collect(),
+            };
+            p.validate().expect("valid stock");
+            let mut options = TwoDOptions::default();
+            let layout = challenger(&p, &options, None).expect("four pinwheels");
+            assert_eq!(layout.algorithm, "interlocking_patterns");
+            assert_eq!(layout.sheet_count, 4);
+            assert!(!layout.guillotine);
+            validate_solution(&p, &layout).expect("kerf and orientation");
+            options.guillotine_required = true;
+            assert!(challenger(&p, &options, None).is_none());
+        }
+    }
 
     #[test]
     fn unit_depth_cuts_save_a_sheet_and_keep_the_blade_gap() {

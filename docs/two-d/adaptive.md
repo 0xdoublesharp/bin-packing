@@ -87,9 +87,11 @@ of passes. Start with `solve_2d` when response time matters most.
 `two_d::adaptive::solve_2d_refined` accepts the same options and return
 type as `solve_2d_restarted`. The extra work requires
 `solver.guillotine_required = true`, one stock type, no edge kerf relief,
-and up to 128 parts. Other jobs follow the
-ordinary restart path. The number of full starts still follows
-`max_candidates`. The final repair can add work even with a one-start budget.
+and up to 128 parts. Other jobs follow the ordinary restart path.
+For eligible jobs the solver builds the initial layout once per cutting
+direction. Each restart reuses that layout and tries a new seed for repair.
+Each attempt still counts toward `max_candidates`. The final repair can add
+work even with a one-start budget.
 
 When every demand sets `can_rotate = false` and both sheet dimensions
 including kerf are at most 320 units, the solver
@@ -99,6 +101,12 @@ knapsack table for the parts before and after that copy. This accounts for
 space that the remaining pieces cannot use. For example, on 4×4 stock,
 fixed 3×1, 2×2, and 3×2 pieces have area 13. No two fit side by side, so
 they need a combined height of 5. Two sheets are both necessary and sufficient.
+
+On unresolved fixed-orientation jobs the solver can also [assign weights
+to parts on each axis](bounds.md#pricing-individual-copies). When either
+padded sheet dimension exceeds 320 units, it skips the first knapsack step
+and tries the weights on a smaller grid for orders with up to 24 demand rows.
+This can prove that another sheet saving is impossible before the next restart.
 
 ```rust
 use bin_packing::two_d::{

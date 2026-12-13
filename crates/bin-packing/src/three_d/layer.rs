@@ -43,9 +43,9 @@ use crate::{BinPackingError, Result};
 /// bubbled up from the inner 2D solver.
 pub(super) fn solve_layer_building(
     problem: &ThreeDProblem,
-    options: &ThreeDOptions,
+    _options: &ThreeDOptions,
 ) -> Result<ThreeDSolution> {
-    solve_with_inner(problem, options, TwoDAlgorithm::Auto, "layer_building")
+    solve_with_inner(problem, None, TwoDAlgorithm::Auto, "layer_building")
 }
 
 /// Solve with layer-building and the `max_rects` 2D inner backend.
@@ -58,9 +58,9 @@ pub(super) fn solve_layer_building(
 /// See [`solve_layer_building`].
 pub(super) fn solve_layer_building_max_rects(
     problem: &ThreeDProblem,
-    options: &ThreeDOptions,
+    _options: &ThreeDOptions,
 ) -> Result<ThreeDSolution> {
-    solve_with_inner(problem, options, TwoDAlgorithm::MaxRects, "layer_building_max_rects")
+    solve_with_inner(problem, None, TwoDAlgorithm::MaxRects, "layer_building_max_rects")
 }
 
 /// Solve with layer-building and the `skyline` 2D inner backend.
@@ -73,9 +73,9 @@ pub(super) fn solve_layer_building_max_rects(
 /// See [`solve_layer_building`].
 pub(super) fn solve_layer_building_skyline(
     problem: &ThreeDProblem,
-    options: &ThreeDOptions,
+    _options: &ThreeDOptions,
 ) -> Result<ThreeDSolution> {
-    solve_with_inner(problem, options, TwoDAlgorithm::Skyline, "layer_building_skyline")
+    solve_with_inner(problem, None, TwoDAlgorithm::Skyline, "layer_building_skyline")
 }
 
 /// Solve with layer-building and the `guillotine` 2D inner backend.
@@ -89,9 +89,9 @@ pub(super) fn solve_layer_building_skyline(
 /// See [`solve_layer_building`].
 pub(super) fn solve_layer_building_guillotine(
     problem: &ThreeDProblem,
-    options: &ThreeDOptions,
+    _options: &ThreeDOptions,
 ) -> Result<ThreeDSolution> {
-    solve_with_inner(problem, options, TwoDAlgorithm::Guillotine, "layer_building_guillotine")
+    solve_with_inner(problem, None, TwoDAlgorithm::Guillotine, "layer_building_guillotine")
 }
 
 /// Solve with layer-building and the `best_fit_decreasing_height` 2D shelf
@@ -105,14 +105,78 @@ pub(super) fn solve_layer_building_guillotine(
 /// See [`solve_layer_building`].
 pub(super) fn solve_layer_building_shelf(
     problem: &ThreeDProblem,
-    options: &ThreeDOptions,
+    _options: &ThreeDOptions,
 ) -> Result<ThreeDSolution> {
-    solve_with_inner(
-        problem,
-        options,
-        TwoDAlgorithm::BestFitDecreasingHeight,
-        "layer_building_shelf",
-    )
+    solve_with_inner(problem, None, TwoDAlgorithm::BestFitDecreasingHeight, "layer_building_shelf")
+}
+
+/// For single-stock portfolios, a complete incumbent wins every tie.
+/// Its count is therefore a strict upper limit on useful layer layouts.
+pub(super) fn challenge(
+    problem: &ThreeDProblem,
+    options: &ThreeDOptions,
+    best: Option<&ThreeDSolution>,
+) -> Result<ThreeDSolution> {
+    let limit = best.filter(|s| problem.bins.len() == 1 && s.unplaced.is_empty());
+    if options.guillotine_required {
+        solve_with_inner(problem, limit, TwoDAlgorithm::Guillotine, "layer_building_guillotine")
+    } else {
+        solve_with_inner(problem, limit, TwoDAlgorithm::Auto, "layer_building")
+    }
+}
+
+/// Identity and three Fekete–Schepers scales, in units of the floor
+/// dimension. At a breakpoint retain x. Otherwise round the scaled
+/// charge down to keep the bound conservative.
+fn floor_charges(extent: u32, capacity: u32) -> [u64; 4] {
+    let x = u64::from(extent);
+    let c = u64::from(capacity);
+    let charge = |k: u64| {
+        let scaled = (k + 1) * x;
+        if scaled.is_multiple_of(c) { x } else { (scaled / c) * c / k }
+    };
+    [x, charge(1), charge(2), charge(3)]
+}
+
+/// Bound the height needed by a *layered* completion in O(16n) time
+/// and constant space. The pending list is sorted by decreasing height.
+/// At each distinct h, the accumulated footprints need at least L layers
+/// of height >= h. Each increase in L forces additional height h, even
+/// if the strongest footprint scale changes between thresholds. These
+/// restrictions concern only this constructor and never certify a global
+/// minimum. A footprint charge is at most 2^30 on validated single stock,
+/// and quantities total at most u32::MAX.
+fn layers_exceed_height(
+    pending: &[OrientedItem],
+    bin: &Bin3D,
+    remaining_height: u32,
+    unopened: usize,
+) -> bool {
+    let available = u64::from(remaining_height) + unopened as u64 * u64::from(bin.height);
+    let capacity = surface_area_u64(bin.width, bin.depth);
+    let mut totals = [[0u64; 4]; 4];
+    let mut previous = 0;
+    let mut required = 0;
+    for group in pending.chunk_by(|a, b| a.y_extent == b.y_extent) {
+        let h = group[0].y_extent;
+        for item in group {
+            let xs = floor_charges(item.x_extent, bin.width);
+            let zs = floor_charges(item.z_extent, bin.depth);
+            for (row, x) in totals.iter_mut().zip(xs) {
+                for (total, z) in row.iter_mut().zip(zs) {
+                    *total += x * z;
+                }
+            }
+        }
+        let layers = totals.iter().flatten().copied().max().unwrap_or(0).div_ceil(capacity);
+        required += (layers - previous) * u64::from(h);
+        let slots = u64::from(remaining_height / h) + unopened as u64 * u64::from(bin.height / h);
+        if required > available || layers > slots {
+            return true;
+        }
+        previous = layers;
+    }
+    false
 }
 
 /// Shared engine backing every `solve_layer_building*` entry point.
@@ -127,7 +191,7 @@ pub(super) fn solve_layer_building_shelf(
 /// current layer.
 fn solve_with_inner(
     problem: &ThreeDProblem,
-    _options: &ThreeDOptions,
+    incumbent: Option<&ThreeDSolution>,
     inner: TwoDAlgorithm,
     name: &'static str,
 ) -> Result<ThreeDSolution> {
@@ -208,6 +272,19 @@ fn solve_with_inner(
                 break;
             };
             let layer_height = first.y_extent;
+            if let Some(best) = incumbent {
+                let opened = bin_placements.len() + 1;
+                if opened >= best.bin_count
+                    || layers_exceed_height(
+                        &pending,
+                        bin,
+                        remaining_height,
+                        best.bin_count - opened - 1,
+                    )
+                {
+                    return Ok(best.clone());
+                }
+            }
 
             // Build the synthetic 2D input. The 2D `height` axis maps
             // onto the 3D depth axis.
@@ -285,8 +362,9 @@ fn solve_with_inner(
 /// stable 2D sorts keep each consecutive run together. After a failed copy
 /// every further copy in that run fails in the same state, including on
 /// each guillotine beam branch. Keep one beyond the area bound so Auto
-/// cannot switch to a complete-sheet shortcut. All candidates lose the
-/// same number of unplaced items, preserving their ranking.
+/// cannot switch to a complete-sheet shortcut. This preserves the ranking
+/// within a fixed portfolio. The smaller list may change which 2D methods
+/// meet the dispatch thresholds.
 /// Revisit this if single-stock 2D selection starts looking ahead at the
 /// remaining demand or Auto randomizes ties between identical footprints.
 fn layer_items<'a>(
@@ -462,6 +540,74 @@ mod tests {
                 quantity: 1,
                 allowed_rotations: RotationMask3D::ALL,
             }],
+        }
+    }
+
+    #[test]
+    fn every_small_floor_chain_preserves_all_four_capacities() {
+        fn enumerate(c: u32, room: u32, min: u32, used: [u64; 4]) {
+            assert!(used.into_iter().all(|v| v <= u64::from(c)));
+            for next in min..=room {
+                let charge = floor_charges(next, c);
+                let sums = std::array::from_fn(|i| used[i] + charge[i]);
+                enumerate(c, room - next, next, sums);
+            }
+        }
+        for capacity in 1..=22 {
+            enumerate(capacity, capacity, 1, [0; 4]);
+        }
+    }
+
+    #[test]
+    fn height_cutoff_combines_footprint_bounds_and_per_bin_slots() {
+        let problem = problem_one_box();
+        let bin = &problem.bins[0];
+        let item = problem.expanded_items().pop().expect("one box");
+        let tall =
+            OrientedItem { item, rotation: Rotation3D::Xyz, x_extent: 6, y_extent: 6, z_extent: 6 };
+        // Three such squares occupy just 108 units of floor area, but at
+        // most one fits per layer and at most one tall layer fits per bin.
+        let trio = vec![tall.clone(); 3];
+        assert!(layers_exceed_height(&trio, bin, 10, 1));
+        assert!(!layers_exceed_height(&trio, bin, 6, 2));
+        // One tall and two short layers need exactly ten height units.
+        let short = OrientedItem { y_extent: 2, ..tall.clone() };
+        let mixed = [tall, short.clone(), short];
+        assert!(layers_exceed_height(&mixed, bin, 9, 0));
+        assert!(!layers_exceed_height(&mixed, bin, 10, 0));
+    }
+
+    #[test]
+    fn bounded_layer_search_keeps_every_strict_improvement() {
+        for seed in 0..12 {
+            let mut problem = problem_one_box();
+            problem.demands = (0..6)
+                .map(|i| BoxDemand3D {
+                    name: i.to_string(),
+                    width: 2 + (i * 7 + seed) % 9,
+                    height: 2 + (i * 5 + seed) % 7,
+                    depth: 3 + (i * 3 + seed) % 6,
+                    quantity: 2,
+                    allowed_rotations: if i % 2 == 0 {
+                        RotationMask3D::ALL
+                    } else {
+                        RotationMask3D::XYZ
+                    },
+                })
+                .collect();
+            for guillotine_required in [true, false] {
+                let opts = ThreeDOptions { guillotine_required, ..Default::default() };
+                let seed = super::super::guillotine::solve_guillotine_3d(&problem, &opts)
+                    .expect("beam seed");
+                let ordinary = challenge(&problem, &opts, None).expect("complete layer search");
+                let bounded =
+                    challenge(&problem, &opts, Some(&seed)).expect("bounded layer search");
+                if ordinary.is_better_than(&seed) {
+                    assert_eq!(ordinary, bounded);
+                } else {
+                    assert!(bounded == seed || bounded == ordinary);
+                }
+            }
         }
     }
 

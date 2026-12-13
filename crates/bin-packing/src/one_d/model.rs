@@ -471,16 +471,7 @@ impl OneDSolution {
             })
             .collect::<Vec<_>>();
 
-        layouts.sort_by(|left, right| {
-            right
-                .used_length
-                .cmp(&left.used_length)
-                .then_with(|| left.stock_name.cmp(&right.stock_name))
-        });
-
-        let total_waste = layouts.iter().map(|layout| u64::from(layout.waste)).sum();
-        // Canonicalize signed zero so total_cmp applies the next objective key to free stock.
-        let total_cost = layouts.iter().fold(0.0, |total, layout| total + layout.cost);
+        let (total_waste, total_cost) = Self::layout_totals(&mut layouts);
 
         let mut unplaced_cuts = unplaced
             .iter()
@@ -500,6 +491,59 @@ impl OneDSolution {
             unplaced: unplaced_cuts,
             metrics,
         }
+    }
+
+    fn layout_totals(layouts: &mut [StockLayout1D]) -> (u64, f64) {
+        layouts.sort_by(|left, right| {
+            right
+                .used_length
+                .cmp(&left.used_length)
+                .then_with(|| left.stock_name.cmp(&right.stock_name))
+        });
+
+        let total_waste = layouts.iter().map(|layout| u64::from(layout.waste)).sum();
+        // Canonicalize signed zero so total_cmp applies the next objective key to free stock.
+        let total_cost = layouts.iter().fold(0.0, |total, layout| total + layout.cost);
+
+        (total_waste, total_cost)
+    }
+
+    /// Retarget a complete packing to unlimited stocks. Each bar can
+    /// minimize its own waste and then price independently. O(bars ×
+    /// stocks + cuts + bars log bars) including the public layout order.
+    pub(super) fn refit_unlimited(&mut self, stock: &[Stock1D]) -> Option<()> {
+        let mut used = vec![0; stock.len()];
+        for layout in &mut self.layouts {
+            let length: u64 = layout.cuts.iter().map(|cut| u64::from(cut.length)).sum();
+            let gaps = layout.cuts.len().checked_sub(1)? as u64;
+            let (idx, bar, occupied, waste) = stock
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, s)| {
+                    if s.available.is_some() {
+                        return None;
+                    }
+                    let occupied = u32::try_from(length + gaps * u64::from(s.kerf)).ok()?;
+                    let waste = s.usable_length().checked_sub(occupied)?;
+                    Some((idx, s, occupied, waste))
+                })
+                .min_by(|a, b| {
+                    a.3.cmp(&b.3)
+                        .then_with(|| a.1.cost.total_cmp(&b.1.cost))
+                        .then_with(|| a.1.length.cmp(&b.1.length))
+                })?;
+            layout.stock_name.clone_from(&bar.name);
+            layout.stock_length = bar.length;
+            layout.used_length = occupied;
+            layout.remaining_length = waste;
+            layout.waste = waste;
+            layout.cost = bar.cost;
+            used[idx] += 1;
+        }
+        (self.total_waste, self.total_cost) = Self::layout_totals(&mut self.layouts);
+        self.stock_requirements = build_stock_requirements(stock, &used, &used);
+        self.exact = false;
+        self.total_cost.is_finite().then_some(())
     }
 
     pub(crate) fn set_required_stock_counts(
@@ -532,8 +576,14 @@ impl OneDSolution {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct OrderedFloat(pub f64);
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OrderedFloat(pub f64);
+
+impl PartialEq for OrderedFloat {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
 
 impl Eq for OrderedFloat {}
 

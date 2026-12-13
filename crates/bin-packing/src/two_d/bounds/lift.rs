@@ -17,7 +17,7 @@ pub(super) fn strengthen(
     let h = sheet.height.saturating_add(sheet.kerf);
     if incumbent <= lower
         || sheet.edge_kerf_relief
-        || w.max(h) as usize > MAX_SIDE
+        || (w.max(h) as usize > MAX_SIDE && problem.demands.len() > 24)
         || problem.demands.len() > MAX_PARTS
         || problem.demands.iter().any(|d| d.can_rotate)
     {
@@ -32,6 +32,11 @@ pub(super) fn strengthen(
     for d in &problem.demands {
         widths.extend(std::iter::repeat_n(d.width.saturating_add(sheet.kerf), d.quantity));
         heights.extend(std::iter::repeat_n(d.height.saturating_add(sheet.kerf), d.quantity));
+    }
+    if w.max(h) as usize > MAX_SIDE {
+        let w = project(&mut widths, w);
+        let h = project(&mut heights, h);
+        return super::pricing::improve((&widths, w), (&heights, h), lower);
     }
     let x = Axis::new(&widths, w, pair.0);
     let y = Axis::new(&heights, h, pair.1);
@@ -52,7 +57,26 @@ pub(super) fn strengthen(
             }
         }
     }
-    best
+    // Long chains on densely populated sheets make axis pricing expensive.
+    // In that regime use the four ordinary lifts and leave time for repair.
+    if n > 24 && n >= 10 * best {
+        return best;
+    }
+    super::pricing::improve((&widths, w), (&heights, h), best)
+}
+
+/// Map large dimensions to a bounded grid. For any chain with sum <= C,
+/// sum(floor(97 * length / (C+1))) <= floor(97 * C / (C+1)) <= 96.
+/// Tiny sides may map to zero. The pricing DP still visits each copy once.
+fn project(lengths: &mut [u32], capacity: u32) -> u32 {
+    const GRID: u32 = 96;
+    if capacity <= GRID {
+        return capacity;
+    }
+    for side in lengths {
+        *side = (u64::from(*side) * u64::from(GRID + 1) / (u64::from(capacity) + 1)) as u32;
+    }
+    GRID
 }
 
 #[derive(Clone)]
@@ -132,6 +156,25 @@ fn add_copy(dp: &mut [u16], length: usize, weight: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_axis_preserves_all_chains_even_with_subcell_pieces() {
+        let original = [1, 2, 3, 100, 397, 399, 400, 401, 799, 800];
+        let mut sides = original;
+        let capacity = project(&mut sides, 800);
+        assert_eq!(sides[0], 0);
+        assert_eq!(sides[9], capacity);
+        for mask in 0..(1 << original.len()) {
+            let lengths = |dims: &[u32]| {
+                dims.iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, &v)| v)
+                    .sum::<u32>()
+            };
+            assert!(lengths(&original) > 800 || lengths(&sides) <= capacity);
+        }
+    }
 
     #[test]
     fn lifting_preserves_all_feasible_chains_with_duplicate_lengths() {

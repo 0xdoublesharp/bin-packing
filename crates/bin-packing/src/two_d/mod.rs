@@ -160,25 +160,47 @@ fn is_fast_single_stock(problem: &TwoDProblem) -> bool {
         && problem.demands.iter().map(|d| d.quantity).sum::<usize>() > 16
 }
 
-fn solve_auto(problem: TwoDProblem, options: TwoDOptions) -> Result<TwoDSolution> {
-    let shortcut = structural_candidate(&problem, &options);
-    if let Some((solution, true)) = shortcut {
-        return Ok(solution);
+/// The guillotine constructors up to this point do not use the random seed.
+/// A restart on the same axes can reuse them and vary only the final search.
+/// Unrestricted constructors do use the seed and must always be rebuilt.
+struct AutoStart {
+    initial: Result<TwoDSolution>,
+    guide: Option<(usize, Vec<u64>)>,
+}
+
+impl AutoStart {
+    fn challenger(&self, problem: &TwoDProblem, options: &TwoDOptions) -> Option<TwoDSolution> {
+        adaptive_spaces::challenger(
+            problem,
+            options,
+            self.initial.as_ref().ok(),
+            self.guide.as_ref()?,
+        )
     }
-    let fast_single = is_fast_single_stock(&problem);
-    // Reuse the maximizing dual scales and weights throughout the search.
-    let guide = bounds::best_dff_guide(&problem);
+}
+
+fn start_auto(
+    problem: &TwoDProblem,
+    options: &TwoDOptions,
+    cached_guide: Option<(usize, Vec<u64>)>,
+) -> AutoStart {
+    let shortcut = structural_candidate(problem, options);
+    if let Some((solution, true)) = shortcut {
+        return AutoStart { initial: Ok(solution), guide: None };
+    }
+    let fast_single = is_fast_single_stock(problem);
+    let guide = cached_guide.or_else(|| bounds::best_dff_guide(problem));
     let lower = guide.as_ref().map_or(0, |g| g.0);
     let mut ensemble = if options.guillotine_required {
         if fast_single {
-            solve_auto_guillotine_fast(&problem, &options, lower)
+            solve_auto_guillotine_fast(problem, options, lower)
         } else {
-            solve_auto_guillotine(&problem, &options)
+            solve_auto_guillotine(problem, options)
         }
     } else if fast_single {
-        solve_auto_unrestricted_fast(&problem, &options, lower)
+        solve_auto_unrestricted_fast(problem, options, lower)
     } else {
-        solve_auto_unrestricted(&problem, &options)
+        solve_auto_unrestricted(problem, options)
     };
     let already_optimal = fast_single
         && ensemble.as_ref().is_ok_and(|s| s.unplaced.is_empty() && s.sheet_count <= lower);
@@ -186,30 +208,35 @@ fn solve_auto(problem: TwoDProblem, options: TwoDOptions) -> Result<TwoDSolution
     // bound) already settles sheet count. Otherwise the shared slicing engine,
     // strip knapsack, and lazy slicing-tree / SWAR R&R challenger close the gap.
     if shortcut.is_none() && !already_optimal {
-        if let Some(s) = patterns::challenger(&problem, &options, ensemble.as_ref().ok()) {
+        if let Some(s) = patterns::challenger(problem, options, ensemble.as_ref().ok()) {
             ensemble = Ok(s);
         }
         let hit_lb = fast_single
             && ensemble.as_ref().is_ok_and(|s| s.unplaced.is_empty() && s.sheet_count <= lower);
-        if !hit_lb && let Some(s) = strips::challenger(&problem, &options, ensemble.as_ref().ok()) {
-            ensemble = Ok(s);
-        }
-        let hit_lb = fast_single
-            && ensemble.as_ref().is_ok_and(|s| s.unplaced.is_empty() && s.sheet_count <= lower);
-        if !hit_lb
-            && let Some(guide) = &guide
-            && let Some(s) =
-                adaptive_spaces::challenger(&problem, &options, ensemble.as_ref().ok(), guide)
-        {
+        if !hit_lb && let Some(s) = strips::challenger(problem, options, ensemble.as_ref().ok()) {
             ensemble = Ok(s);
         }
     }
+    if let Some((other, _)) = shortcut {
+        if ensemble.as_ref().ok().is_none_or(|best| other.is_better_than(best)) {
+            ensemble = Ok(other);
+        }
+        return AutoStart { initial: ensemble, guide: None };
+    }
+    let hit_lb = fast_single
+        && ensemble.as_ref().is_ok_and(|s| s.unplaced.is_empty() && s.sheet_count <= lower);
+    AutoStart { initial: ensemble, guide: if hit_lb { None } else { guide } }
+}
+
+fn solve_auto(problem: TwoDProblem, options: TwoDOptions) -> Result<TwoDSolution> {
+    let start = start_auto(&problem, &options, None);
+    let mut ensemble = start.challenger(&problem, &options).map_or(start.initial, Ok);
+    let lower = start.guide.as_ref().map_or(0, |g| g.0);
     // A slicing layout is legal even when through-cuts are optional. For
     // small, still-open orders let that neighborhood compete on its own
     // seed. Never discard a better unrestricted result.
-    if fast_single
+    if is_fast_single_stock(&problem)
         && !options.guillotine_required
-        && shortcut.is_none()
         && ensemble.as_ref().is_ok_and(|s| {
             // In a crowded sheet, rebuilding a whole cutting tree costs
             // more than it saves. Limit the target to eight parts per sheet.
@@ -219,7 +246,7 @@ fn solve_auto(problem: TwoDProblem, options: TwoDOptions) -> Result<TwoDSolution
                 && s.sheet_count > lower
                 && parts.div_ceil(8) < s.sheet_count
         })
-        && let Some(guide) = &guide
+        && let Some(guide) = &start.guide
     {
         let slicing = TwoDOptions { guillotine_required: true, ..options.clone() };
         if let Ok(mut saw) = solve_auto_guillotine_fast(&problem, &slicing, lower) {
@@ -231,11 +258,7 @@ fn solve_auto(problem: TwoDProblem, options: TwoDOptions) -> Result<TwoDSolution
             }
         }
     }
-    match (ensemble, shortcut) {
-        (Ok(best), Some((other, _))) if other.is_better_than(&best) => Ok(other),
-        (Err(_), Some((other, _))) => Ok(other),
-        (result, _) => result,
-    }
+    ensemble
 }
 
 /// Fast single-stock unrestricted cascade: runs the 4 SWAR MaxRects strategies

@@ -33,6 +33,13 @@ All seven variants share one beam-search engine:
 If an item cannot fit any open or newly opened bin in a branch, that branch
 records the item as unplaced and continues with the remaining items.
 
+While processing copies of the same demand, each branch remembers the
+first bin with any feasible placement. A cut only subdivides existing
+space. Every earlier bin that failed all rotations will therefore keep
+failing on this branch and its descendants. The next copy can start at
+that first feasible bin, even if the previous copy went into a later
+one. The scan starts over whenever the demand changes.
+
 ## Ranking rules
 
 Primary ranking is lower-is-better:
@@ -114,8 +121,10 @@ change that. Including encounter order in the key preserves ties.
 
 After enumerating the placements, selecting from `P` proposals and
 sorting the survivors costs `O(P + k log k)` time and `O(k)` additional
-storage. Copying each surviving sibling after the first costs up to the
-size of its parent's partial layout.
+storage. Siblings share their open bins and unplaced items. Each sibling
+copies the list of bin references and the stock counts. It copies a
+bin's free cuboids and placements only when it modifies that bin while
+another branch still holds a reference.
 
 ## Rust entry point
 

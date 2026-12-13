@@ -1,10 +1,13 @@
+mod mixed;
+
 use rand::{Rng, SeedableRng, prelude::SliceRandom, rngs::SmallRng};
 use std::collections::BTreeSet;
 
 use crate::{BinPackingError, Result};
 
 use super::model::{
-    OneDOptions, OneDProblem, OneDSolution, PackedBin, PieceInstance, SolverMetrics1D, Stock1D,
+    OneDOptions, OneDProblem, OneDSolution, OrderedFloat, PackedBin, PieceInstance,
+    SolverMetrics1D, Stock1D,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +77,10 @@ pub(super) fn solve_portfolio(
 ) -> Result<OneDSolution> {
     let mut baseline_pieces = problem.expanded_pieces();
     sort_pieces_descending(&mut baseline_pieces);
+
+    if let Some(solution) = mixed::solve(problem, options, &baseline_pieces)? {
+        return Ok(solution);
+    }
 
     let (mut initial_ffd, mut initial_ffd_unplaced) =
         pack_ordered(problem, baseline_pieces.clone(), PlacementStrategy::FirstFit)?;
@@ -410,11 +417,35 @@ fn pack_scanned(
     ordered_pieces: Vec<PieceInstance>,
     strategy: PlacementStrategy,
 ) -> Result<(Vec<PackedBin>, Vec<PieceInstance>)> {
+    scan_with_slack(problem, ordered_pieces, strategy, None)?
+        .ok_or_else(|| BinPackingError::Unsupported("unbounded stock scan stopped early".into()))
+}
+
+type Packing = (Vec<PackedBin>, Vec<PieceInstance>);
+
+fn scan_with_slack(
+    problem: &OneDProblem,
+    ordered_pieces: Vec<PieceInstance>,
+    strategy: PlacementStrategy,
+    mut slack: Option<mixed::Slack<'_>>,
+) -> Result<Option<Packing>> {
     let mut bins: Vec<PackedBin> = Vec::new();
     let mut usage_counts = vec![0_usize; problem.stock.len()];
     let mut unplaced = Vec::new();
 
+    // With unlimited inventory a new bar that cannot take any remaining cut
+    // is independent of the suffix. Precompute the shortest future length
+    // in the actual (possibly perturbed) order, including duplicate lengths.
+    let mut shortest = Vec::new();
+    if problem.stock.len() > 1 && problem.stock.iter().all(|s| s.available.is_none()) {
+        let mut min = u32::MAX;
+        for piece in ordered_pieces.iter().rev() {
+            shortest.push(min);
+            min = min.min(piece.length);
+        }
+    }
     for (piece_index, piece) in ordered_pieces.iter().enumerate() {
+        let min_future = shortest.pop();
         if let Some(bin_index) = choose_existing_bin(problem, &bins, piece, strategy) {
             let stock_index = bins[bin_index].stock_index;
             let stock = &problem.stock[stock_index];
@@ -430,7 +461,13 @@ fn pack_scanned(
             &bins,
             &ordered_pieces[piece_index + 1..],
             strategy,
+            min_future,
         ) {
+            if let Some(limit) = &mut slack
+                && !limit.charge(stock_index)
+            {
+                return Ok(None);
+            }
             let stock = &problem.stock[stock_index];
             let mut bin = PackedBin::new(stock_index);
             let piece_name = piece.name.clone();
@@ -457,7 +494,7 @@ fn pack_scanned(
         }
     }
 
-    Ok((bins, unplaced))
+    Ok(Some((bins, unplaced)))
 }
 
 fn choose_existing_bin(
@@ -492,25 +529,37 @@ fn choose_new_stock(
     bins: &[PackedBin],
     remaining_pieces: &[PieceInstance],
     strategy: PlacementStrategy,
+    min_future: Option<u32>,
 ) -> Option<usize> {
     let candidate_indices = feasible_new_stock_indices(problem, piece, usage_counts);
     if candidate_indices.len() <= 1 {
         return candidate_indices.into_iter().next();
     }
 
+    // All candidates induce the same future decisions when the new bar
+    // cannot participate and inventory cannot run out. Only the immediate
+    // waste and price can then affect the projected score.
+    let shortest = min_future
+        .unwrap_or_else(|| remaining_pieces.iter().map(|p| p.length).min().unwrap_or(u32::MAX));
+    if min_future.is_some()
+        && candidate_indices.iter().all(|&idx| {
+            let stock = &problem.stock[idx];
+            stock.usable_length().saturating_sub(piece.length).saturating_sub(stock.kerf) < shortest
+        })
+    {
+        return candidate_indices
+            .into_iter()
+            .min_by(|&a, &b| compare_immediate_new_stock(problem, piece, a, b));
+    }
+
+    let prefix = Projection::new(problem, bins, remaining_pieces.len(), strategy, shortest);
     candidate_indices
         .into_iter()
         .filter_map(|stock_index| {
-            project_new_stock_choice(
-                problem,
-                bins,
-                usage_counts,
-                piece,
-                stock_index,
-                remaining_pieces,
-                strategy,
-            )
-            .map(|projection| (stock_index, projection))
+            prefix
+                .clone()
+                .finish(problem, usage_counts, piece, stock_index, remaining_pieces)
+                .map(|projection| (stock_index, projection))
         })
         .min_by(|left, right| {
             compare_stock_projections(&left.1, &right.1)
@@ -524,8 +573,15 @@ fn choose_new_stock_greedy(
     piece: &PieceInstance,
     usage_counts: &[usize],
 ) -> Option<usize> {
-    feasible_new_stock_indices(problem, piece, usage_counts)
-        .into_iter()
+    problem
+        .stock
+        .iter()
+        .enumerate()
+        .filter(|(i, stock)| {
+            stock.usable_length() >= piece.length
+                && stock.available.is_none_or(|max| usage_counts[*i] < max)
+        })
+        .map(|(i, _)| i)
         .min_by(|left, right| compare_immediate_new_stock(problem, piece, *left, *right))
 }
 
@@ -554,6 +610,141 @@ struct StockProjection {
     total_cost: f64,
 }
 
+// A projected bar only needs its room after the next kerf and its stock
+// index. Bars too short for the remaining cuts contribute to totals but
+// need no index entry. Insertion order among surviving bars is unchanged.
+#[derive(Clone)]
+struct Projection {
+    score: StockProjection,
+    shortest: u32,
+    bars: Vec<(u32, usize)>,
+    maxima: Vec<u32>,
+    by_room: BTreeSet<(u32, OrderedFloat, usize)>,
+}
+
+impl Projection {
+    // A range maximum tree finds the leftmost fit. Best fit minimizes
+    // (room minus length, price, index), equivalently (room, price, index).
+    // For n cuts and fixed stock types this makes each suffix O(n log n)
+    // time and O(n) space, including the prefix shared by all choices.
+    fn new(
+        problem: &OneDProblem,
+        bins: &[PackedBin],
+        remaining: usize,
+        strategy: PlacementStrategy,
+        shortest: u32,
+    ) -> Self {
+        let maxima = match strategy {
+            PlacementStrategy::FirstFit => {
+                vec![0; 2 * (bins.len() + 1 + remaining).next_power_of_two()]
+            }
+            PlacementStrategy::BestFit => Vec::new(),
+        };
+        let mut projection = Self {
+            score: StockProjection {
+                unplaced_count: 0,
+                stock_count: 0,
+                total_waste: 0,
+                total_cost: -0.0,
+            },
+            shortest,
+            bars: Vec::new(),
+            maxima,
+            by_room: BTreeSet::new(),
+        };
+        for bin in bins {
+            let stock = &problem.stock[bin.stock_index];
+            projection.open(stock, bin.stock_index, bin.remaining_length(stock));
+        }
+        projection
+    }
+
+    fn open(&mut self, stock: &Stock1D, stock_index: usize, remaining: u32) {
+        self.score.total_waste += u64::from(remaining);
+        self.score.total_cost += stock.cost;
+        self.score.stock_count += 1;
+        let room = remaining.saturating_sub(stock.kerf);
+        if room >= self.shortest {
+            let index = self.bars.len();
+            self.bars.push((room, stock_index));
+            self.update(index, stock.cost, room);
+        }
+    }
+
+    fn update(&mut self, index: usize, cost: f64, room: u32) {
+        if self.maxima.is_empty() {
+            if room >= self.shortest {
+                let inserted = self.by_room.insert((room, OrderedFloat(cost), index));
+                debug_assert!(inserted);
+            }
+        } else {
+            let mut node = self.maxima.len() / 2 + index;
+            self.maxima[node] = room;
+            while node > 1 {
+                let maximum = self.maxima[node].max(self.maxima[node ^ 1]);
+                node /= 2;
+                if self.maxima[node] == maximum {
+                    break;
+                }
+                self.maxima[node] = maximum;
+            }
+        }
+    }
+
+    fn take(&mut self, length: u32) -> Option<usize> {
+        if self.maxima.is_empty() {
+            let key = *self.by_room.range((length, OrderedFloat(-0.0), 0)..).next()?;
+            let removed = self.by_room.remove(&key);
+            debug_assert!(removed);
+            return Some(key.2);
+        }
+        if self.maxima[1] < length {
+            return None;
+        }
+        let base = self.maxima.len() / 2;
+        let mut node = 1;
+        while node < base {
+            node *= 2;
+            node += usize::from(self.maxima[node] < length);
+        }
+        Some(node - base)
+    }
+
+    fn finish(
+        mut self,
+        problem: &OneDProblem,
+        usage_counts: &[usize],
+        piece: &PieceInstance,
+        stock_index: usize,
+        remaining_pieces: &[PieceInstance],
+    ) -> Option<StockProjection> {
+        let mut usage = usage_counts.to_vec();
+        let stock = &problem.stock[stock_index];
+        self.open(stock, stock_index, stock.usable_length().checked_sub(piece.length)?);
+        usage[stock_index] += 1;
+        for next in remaining_pieces {
+            if let Some(i) = self.take(next.length) {
+                let (room, j) = self.bars[i];
+                let stock = &problem.stock[j];
+                let remaining = room.checked_sub(next.length)?;
+                self.score.total_waste -= u64::from(next.length) + u64::from(stock.kerf);
+                let free = remaining.saturating_sub(stock.kerf);
+                self.bars[i].0 = free;
+                self.update(i, stock.cost, free);
+            } else if let Some(j) = choose_new_stock_greedy(problem, next, &usage) {
+                let stock = &problem.stock[j];
+                self.open(stock, j, stock.usable_length().checked_sub(next.length)?);
+                usage[j] += 1;
+            } else {
+                self.score.unplaced_count += 1;
+            }
+        }
+        Some(self.score)
+    }
+}
+
+// Literal replay serves as an independent oracle for the indexed simulation.
+#[cfg(test)]
 fn project_new_stock_choice(
     problem: &OneDProblem,
     bins: &[PackedBin],
@@ -898,6 +1089,75 @@ mod tests {
     }
 
     #[test]
+    fn mixed_stock_projections_match_physical_replay() {
+        let mut rng = seeded_rng(Some(1826));
+        for round in 0..72 {
+            let mut p = problem();
+            p.stock = (0..4)
+                .map(|i| Stock1D {
+                    name: format!("stock{i}"),
+                    length: rng.random_range(50..=100),
+                    kerf: [0, 3, 7, 100][i],
+                    trim: rng.random_range(0..=8),
+                    cost: [0.0, -0.0, 1.3, 1.3][i],
+                    available: (round % 3 > 0 && i <= round % 5).then(|| rng.random_range(0..=7)),
+                })
+                .collect();
+            p.demands = (0..36)
+                .map(|i| CutDemand1D {
+                    name: format!("d{i}"),
+                    length: rng.random_range(if round % 6 == 0 { 52..=74 } else { 1..=76 }),
+                    quantity: 1,
+                })
+                .collect();
+            let mut pieces = p.expanded_pieces();
+            if round % 2 == 0 {
+                sort_pieces_descending(&mut pieces);
+            }
+            for strategy in [PlacementStrategy::FirstFit, PlacementStrategy::BestFit] {
+                let mut bins = Vec::new();
+                let mut unplaced = Vec::new();
+                let mut usage = vec![0; p.stock.len()];
+                for (i, piece) in pieces.iter().enumerate() {
+                    if let Some(idx) = choose_existing_bin(&p, &bins, piece, strategy) {
+                        let stock = &p.stock[bins[idx].stock_index];
+                        assert!(bins[idx].add_piece(piece.clone(), stock));
+                        continue;
+                    }
+                    let tail = &pieces[i + 1..];
+                    let min = tail.iter().map(|p| p.length).min().unwrap_or(u32::MAX);
+                    let projection = Projection::new(&p, &bins, tail.len(), strategy, min);
+                    let chosen = feasible_new_stock_indices(&p, piece, &usage)
+                        .into_iter()
+                        .map(|j| {
+                            let replay = project_new_stock_choice(
+                                &p, &bins, &usage, piece, j, tail, strategy,
+                            )
+                            .expect("eligible stock fits the first cut");
+                            let indexed = projection.clone().finish(&p, &usage, piece, j, tail);
+                            assert_eq!(indexed, Some(replay));
+                            (j, replay)
+                        })
+                        .min_by(|(a, left), (b, right)| {
+                            compare_stock_projections(left, right)
+                                .then_with(|| compare_immediate_new_stock(&p, piece, *a, *b))
+                        });
+                    if let Some((j, _)) = chosen {
+                        let mut bin = PackedBin::new(j);
+                        assert!(bin.add_piece(piece.clone(), &p.stock[j]));
+                        bins.push(bin);
+                        usage[j] += 1;
+                    } else {
+                        unplaced.push(piece.clone());
+                    }
+                }
+                let actual = pack_scanned(&p, pieces.clone(), strategy).expect("indexed forecast");
+                assert_eq!(actual, (bins, unplaced), "round {round} {strategy:?}");
+            }
+        }
+    }
+
+    #[test]
     fn choose_new_stock_prefers_lower_waste_then_cost_then_length() {
         let piece = PieceInstance { demand_index: 0, name: "piece".to_string(), length: 8 };
 
@@ -923,7 +1183,15 @@ mod tests {
             demands: vec![CutDemand1D { name: "piece".to_string(), length: 8, quantity: 1 }],
         };
         assert_eq!(
-            choose_new_stock(&lower_waste, &piece, &[0, 0], &[], &[], PlacementStrategy::BestFit),
+            choose_new_stock(
+                &lower_waste,
+                &piece,
+                &[0, 0],
+                &[],
+                &[],
+                PlacementStrategy::BestFit,
+                None
+            ),
             Some(1)
         );
 
@@ -949,7 +1217,15 @@ mod tests {
             demands: vec![CutDemand1D { name: "piece".to_string(), length: 8, quantity: 1 }],
         };
         assert_eq!(
-            choose_new_stock(&lower_cost, &piece, &[0, 0], &[], &[], PlacementStrategy::BestFit),
+            choose_new_stock(
+                &lower_cost,
+                &piece,
+                &[0, 0],
+                &[],
+                &[],
+                PlacementStrategy::BestFit,
+                None
+            ),
             Some(1)
         );
 
@@ -975,7 +1251,15 @@ mod tests {
             demands: vec![CutDemand1D { name: "piece".to_string(), length: 8, quantity: 1 }],
         };
         assert_eq!(
-            choose_new_stock(&shorter_stock, &piece, &[0, 0], &[], &[], PlacementStrategy::BestFit),
+            choose_new_stock(
+                &shorter_stock,
+                &piece,
+                &[0, 0],
+                &[],
+                &[],
+                PlacementStrategy::BestFit,
+                None
+            ),
             Some(1)
         );
     }

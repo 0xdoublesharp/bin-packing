@@ -19,6 +19,8 @@
 //! After all items the best leaf under [`ThreeDSolution::is_better_than`]
 //! is returned.
 
+use std::rc::Rc;
+
 use super::common::{FreeCuboid3D, build_solution, volume_u64};
 use super::model::{
     Bin3D, ItemInstance3D, MAX_BIN_COUNT_3D, Placement3D, Rotation3D, SolverMetrics3D,
@@ -52,19 +54,25 @@ enum GuillotineSplit {
     MaxVolumeSplit,
 }
 
+/// Sibling branches initially share the same bins. Placing one box
+/// copies only the modified bin if another branch still references it.
+#[derive(Debug, Clone)]
+struct OpenBin {
+    bin_index: usize,
+    free: Vec<FreeCuboid3D>,
+    placements: Vec<Placement3D>,
+}
+
 /// One live beam-search state.
 #[derive(Debug, Clone, Default)]
 struct BeamNode {
-    /// Free cuboids per currently open bin.
-    free_per_bin: Vec<Vec<FreeCuboid3D>>,
-    /// Placements per currently open bin.
-    placements_per_bin: Vec<Vec<Placement3D>>,
-    /// Bin-type index (into `problem.bins`) for each currently open bin.
-    bin_indices: Vec<usize>,
+    bins: Vec<Rc<OpenBin>>,
+    /// Bins preceding this offset cannot fit another copy of the active demand.
+    first_possible: usize,
     /// Per-bin-type usage counts, used to honour `Bin3D.quantity` caps.
     bin_quantity_used: Vec<usize>,
     /// Items this branch has given up on.
-    unplaced: Vec<ItemInstance3D>,
+    unplaced: Rc<Vec<ItemInstance3D>>,
     /// Primary ranking score accumulated across the branch (lower better).
     score: u64,
     /// Secondary split-scoring key accumulated across the branch.
@@ -267,15 +275,20 @@ fn run_variant(
     let mut uses = Vec::new();
     let mut orientations = Vec::new();
     let mut explored_states = 0usize;
+    let mut previous = None;
     for item in &items {
         explored_states = explored_states.saturating_add(frontier.len());
         orientations.clear();
         orientations.extend(item.orientations());
         proposals.entries.clear();
         proposals.sequence = 0;
-        for (parent, node) in frontier.iter().enumerate() {
+        for (parent, node) in frontier.iter_mut().enumerate() {
+            if previous != Some(item.demand_index) {
+                node.first_possible = 0;
+            }
             expand_node(parent, node, problem, &orientations, ranking, split, &mut proposals)?;
         }
+        previous = Some(item.demand_index);
 
         // Only surviving siblings need a copy of a parent. Move the parent
         // into its last child, including the common single-successor case.
@@ -296,7 +309,7 @@ fn run_variant(
             if let Some((slot, rotation)) = p.placement {
                 apply_placement(&mut child, problem, item, slot, rotation);
             } else {
-                child.unplaced.push(item.clone());
+                Rc::make_mut(&mut child.unplaced).push(item.clone());
             }
             child.score = p.key.0;
             child.secondary_score = p.key.1;
@@ -346,7 +359,7 @@ fn root_cuboid(bin: &Bin3D) -> FreeCuboid3D {
 /// branch that loses the top-k selection must still report a bin cap error.
 fn expand_node(
     parent: usize,
-    node: &BeamNode,
+    node: &mut BeamNode,
     problem: &ThreeDProblem,
     orientations: &[(Rotation3D, u32, u32, u32)],
     ranking: GuillotineRanking,
@@ -366,13 +379,20 @@ fn expand_node(
         }
         found
     };
-    let mut placed = false;
-    for (i, free_list) in node.free_per_bin.iter().enumerate() {
-        for (j, &free) in free_list.iter().enumerate() {
-            placed |= propose(Slot::Open(i, j), free);
+    // A guillotine split only replaces a cuboid with subsets of itself.
+    // No descendant can fit this same item in a bin that failed every
+    // orientation here. Keep the earliest feasible bin, even if a later
+    // one produces the winning proposal, to preserve encounter order.
+    let mut first = node.bins.len();
+    for (i, bin) in node.bins.iter().enumerate().skip(node.first_possible) {
+        for (j, &free) in bin.free.iter().enumerate() {
+            if propose(Slot::Open(i, j), free) {
+                first = first.min(i);
+            }
         }
     }
-    if placed {
+    node.first_possible = first;
+    if first < node.bins.len() {
         return Ok(());
     }
 
@@ -390,10 +410,10 @@ fn expand_node(
         proposals.offer(parent, (node.score, node.secondary_score), None);
         return Ok(());
     };
-    if node.bin_indices.len() >= MAX_BIN_COUNT_3D {
+    if node.bins.len() >= MAX_BIN_COUNT_3D {
         return Err(BinPackingError::Unsupported(format!(
             "3D bin count cap exceeded: opened {} bins, MAX_BIN_COUNT_3D = {MAX_BIN_COUNT_3D}",
-            node.bin_indices.len()
+            node.bins.len()
         )));
     }
     let found = propose(Slot::Fresh(bin_index), root_cuboid(bin));
@@ -411,14 +431,17 @@ fn apply_placement(
     let (open_idx, free_idx) = match slot {
         Slot::Open(i, j) => (i, j),
         Slot::Fresh(i) => {
-            child.bin_indices.push(i);
-            child.free_per_bin.push(vec![root_cuboid(&problem.bins[i])]);
-            child.placements_per_bin.push(Vec::new());
+            child.bins.push(Rc::new(OpenBin {
+                bin_index: i,
+                free: vec![root_cuboid(&problem.bins[i])],
+                placements: Vec::new(),
+            }));
             child.bin_quantity_used[i] = child.bin_quantity_used[i].saturating_add(1);
-            (child.bin_indices.len() - 1, 0)
+            (child.bins.len() - 1, 0)
         }
     };
-    let free_list = &mut child.free_per_bin[open_idx];
+    let bin = Rc::make_mut(&mut child.bins[open_idx]);
+    let free_list = &mut bin.free;
     let free = free_list.swap_remove(free_idx);
     let (w, h, d) = rotation.apply(item.width, item.height, item.depth);
 
@@ -472,7 +495,7 @@ fn apply_placement(
         depth: d,
         rotation,
     };
-    child.placements_per_bin[open_idx].push(placement);
+    bin.placements.push(placement);
 }
 
 fn primary_score(ranking: GuillotineRanking, free: FreeCuboid3D, w: u32, h: u32, d: u32) -> u64 {
@@ -522,11 +545,16 @@ fn assemble_solution(
     iterations: usize,
     explored_states: usize,
 ) -> Result<ThreeDSolution> {
-    let BeamNode { bin_indices, placements_per_bin, unplaced, .. } = node;
-
-    let bin_count = bin_indices.len();
-    let bin_placements: Vec<(usize, Vec<Placement3D>)> =
-        bin_indices.into_iter().zip(placements_per_bin).collect();
+    let BeamNode { bins, unplaced, .. } = node;
+    let unplaced = Rc::unwrap_or_clone(unplaced);
+    let bin_count = bins.len();
+    let bin_placements = bins
+        .into_iter()
+        .map(|bin| {
+            let bin = Rc::unwrap_or_clone(bin);
+            (bin.bin_index, bin.placements)
+        })
+        .collect();
 
     let metrics = SolverMetrics3D {
         iterations,
@@ -561,6 +589,54 @@ mod tests {
 
     fn trivial_problem() -> ThreeDProblem {
         ThreeDProblem { bins: vec![bin("b", 10, 10, 10)], demands: vec![demand("a", 3, 3, 3, 1)] }
+    }
+
+    #[test]
+    fn repeated_beam_items_match_an_uncached_scan_even_after_shape_changes() {
+        let mut tight = bin("small", 9, 8, 7);
+        tight.quantity = Some(4);
+        let problem = ThreeDProblem {
+            bins: vec![tight, bin("large", 10, 10, 10)],
+            demands: vec![
+                demand("wide", 8, 6, 5, 17),
+                demand("slim", 2, 3, 4, 28),
+                demand("tiny", 1, 2, 2, 24),
+            ],
+        };
+        // A separate demand for every copy forces a full scan at each step.
+        let expanded = ThreeDProblem {
+            bins: problem.bins.clone(),
+            demands: problem
+                .demands
+                .iter()
+                .flat_map(|d| {
+                    std::iter::repeat_n(BoxDemand3D { quantity: 1, ..d.clone() }, d.quantity)
+                })
+                .collect(),
+        };
+        for beam_width in [1, 5, 13] {
+            let opts = ThreeDOptions { beam_width, ..Default::default() };
+            let grouped = solve_guillotine_3d(&problem, &opts).expect("grouped");
+            let individual = solve_guillotine_3d(&expanded, &opts).expect("separate");
+            assert_eq!(grouped, individual);
+        }
+    }
+
+    #[test]
+    fn beam_siblings_only_copy_the_bin_that_changes() {
+        let problem = trivial_problem();
+        let item = &problem.expanded_items()[0];
+        let mut first = BeamNode { bin_quantity_used: vec![0], ..Default::default() };
+        for _ in 0..2 {
+            apply_placement(&mut first, &problem, item, Slot::Fresh(0), Rotation3D::Xyz);
+        }
+        let mut sibling = first.clone();
+        apply_placement(&mut sibling, &problem, item, Slot::Open(1, 0), Rotation3D::Xyz);
+        assert!(Rc::ptr_eq(&first.bins[0], &sibling.bins[0]));
+        assert!(!Rc::ptr_eq(&first.bins[1], &sibling.bins[1]));
+        assert_eq!(first.bins[1].placements.len(), 1);
+        assert_eq!(sibling.bins[1].placements.len(), 2);
+        assert_eq!(first.bins[1].free.len(), 3);
     }
 
     #[test]

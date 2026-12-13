@@ -37,9 +37,8 @@ pub(super) enum ExtremePointsScoring {
     FreeVolume,
     /// Bottom-left-back: lexicographic `(ep.y, ep.x, ep.z)` tuple.
     BottomLeftBack,
-    /// Contact-point: negated sum of wall and neighbour contact area, with
-    /// the neighbour contribution computed as the *union* of the face
-    /// overlaps (not the per-neighbour sum).
+    /// Contact-point: negated area of wall and neighbour contacts.
+    /// Neighbours form disjoint patches on each face.
     ContactPoint,
     /// Euclidean: `ep.x^2 + ep.y^2 + ep.z^2`, widened to `u64` before
     /// multiplication.
@@ -148,12 +147,50 @@ pub(super) fn try_place_into_bin(
     Some(install(state, bin, item, chosen))
 }
 
-/// Search without committing a placement. Only collision hints are updated.
-/// Each hint costs O(1) to test before the O(placements) collision scan.
+/// Materialize each permitted orientation once per item, outside the
+/// bin and anchor loops. Their coordinatewise minimum is a sub-box of
+/// every orientation, even when the rotation mask fixes only one axis.
+struct Probes {
+    choices: [(Rotation3D, u32, u32, u32); 6],
+    len: usize,
+    common: [u32; 3],
+}
+
+impl Probes {
+    fn new(item: &ItemInstance3D) -> Self {
+        let mut probes =
+            Self { choices: [(Rotation3D::Xyz, 0, 0, 0); 6], len: 0, common: [u32::MAX; 3] };
+        for choice @ (_, w, h, d) in item.orientations() {
+            probes.choices[probes.len] = choice;
+            probes.len += 1;
+            for (side, extent) in probes.common.iter_mut().zip([w, h, d]) {
+                *side = (*side).min(extent);
+            }
+        }
+        probes
+    }
+
+    fn rotations(&self) -> &[(Rotation3D, u32, u32, u32)] {
+        &self.choices[..self.len]
+    }
+}
+
 fn find_candidate(
     state: &mut BinState,
     bin: &Bin3D,
     item: &ItemInstance3D,
+    scoring: ExtremePointsScoring,
+) -> Option<Candidate> {
+    probe_bin(state, bin, item, &Probes::new(item), scoring)
+}
+
+/// Search without committing a placement. Only collision hints are updated.
+/// Each hint costs O(1) to test before the O(placements) collision scan.
+fn probe_bin(
+    state: &mut BinState,
+    bin: &Bin3D,
+    item: &ItemInstance3D,
+    probes: &Probes,
     scoring: ExtremePointsScoring,
 ) -> Option<Candidate> {
     let bin_volume = volume_u64(bin.width, bin.height, bin.depth);
@@ -161,19 +198,18 @@ fn find_candidate(
         return None;
     }
     let mut best: Option<Candidate> = None;
-    let shortest = item.width.min(item.height).min(item.depth);
     for (&(ep_y, ep_x, ep_z), blocker) in &mut state.eps {
-        // Every rotation contains the anchored cube of side `shortest`.
-        // A wall or a single obstacle crossing it rules out all rotations.
+        // A wall or a single obstacle crossing the common sub-box
+        // rules out all rotations at this anchor.
         let origin = [ep_x, ep_y, ep_z];
-        let Some(cube) = collision_limit(bin, origin, [shortest; 3]) else {
+        let Some(common) = collision_limit(bin, origin, probes.common) else {
             continue;
         };
         let mut obstacle = blocker.and_then(|index| state.points.get(index)).copied();
-        if obstacle.is_some_and(|key| overlaps(key, cube)) {
+        if obstacle.is_some_and(|key| overlaps(key, common)) {
             continue;
         }
-        for (rotation, w, h, d) in item.orientations() {
+        for &(rotation, w, h, d) in probes.rotations() {
             let Some(limit) = collision_limit(bin, origin, [w, h, d]) else {
                 continue;
             };
@@ -183,7 +219,7 @@ fn find_candidate(
             if let Some(index) = state.points.iter().position(|&key| overlaps(key, limit)) {
                 *blocker = Some(index);
                 let key = state.points[index];
-                if overlaps(key, cube) {
+                if overlaps(key, common) {
                     break;
                 }
                 obstacle = Some(key);
@@ -292,15 +328,45 @@ fn solve_with_policy(
     let mut bin_quantity_used = vec![0; problem.bins.len()];
     let mut unplaced = Vec::new();
 
+    // For each repeated demand, remember how many leading bins rejected
+    // its last copy. A placement in bin i can create new anchors there,
+    // but no earlier bin changes. Clamping all prefixes to i restores
+    // that invariant even when the next item has a different shape.
+    // Bound the per-placement update to 64 entries and skip unique orders.
+    let mut rejected =
+        if matches!(policy, BinPolicy::FirstFit) && problem.demands.len() < items.len() {
+            vec![0; problem.demands.len().min(64)]
+        } else {
+            Vec::new()
+        };
     for item in items {
-        if !place_item_multi_bin(
+        // Synthetic block items may use their own numbering. Only reuse
+        // a row if its complete geometry and rotation mask match.
+        let row = item.demand_index;
+        let cacheable = row < rejected.len() && {
+            let d = &problem.demands[row];
+            (d.width, d.height, d.depth, d.allowed_rotations)
+                == (item.width, item.height, item.depth, item.allowed_rotations)
+        };
+        let first = if cacheable { rejected[row] } else { 0 };
+        let placed = place_item_multi_bin(
             problem,
             &item,
             &mut states,
             &mut bin_quantity_used,
             scoring,
             policy,
-        )? {
+            first,
+        )?;
+        if let Some(index) = placed {
+            for prefix in &mut rejected {
+                *prefix = (*prefix).min(index);
+            }
+        }
+        if cacheable {
+            rejected[row] = placed.unwrap_or(states.len());
+        }
+        if placed.is_none() {
             unplaced.push(item);
         }
     }
@@ -455,8 +521,8 @@ impl Candidate {
 
 /// Try to place `item` in any open bin; if none accept it, open a new bin
 /// (best-fit by bin volume, honouring `Bin3D.quantity` caps). Returns
-/// `Ok(true)` if placement succeeded and `Ok(false)` if every feasible bin
-/// type is exhausted for this item.
+/// the updated bin index or `None` if every feasible bin type is exhausted.
+/// Bins before `first` are known to have rejected the same item.
 fn place_item_multi_bin(
     problem: &ThreeDProblem,
     item: &ItemInstance3D,
@@ -464,13 +530,15 @@ fn place_item_multi_bin(
     bin_quantity_used: &mut [usize],
     scoring: ExtremePointsScoring,
     policy: BinPolicy,
-) -> Result<bool> {
+    first: usize,
+) -> Result<Option<usize>> {
+    let probes = Probes::new(item);
     // Best-fit compares remaining volume, since bin sizes can differ. Both
     // policies keep the first open bin on a tie.
     let mut best: Option<(usize, Candidate)> = None;
-    for (index, state) in states.iter_mut().enumerate() {
+    for (index, state) in states.iter_mut().enumerate().skip(first) {
         let bin = &problem.bins[state.bin_index];
-        if let Some(candidate) = find_candidate(state, bin, item, scoring) {
+        if let Some(candidate) = probe_bin(state, bin, item, &probes, scoring) {
             if best.is_none_or(|(_, current)| candidate.score < current.score) {
                 best = Some((index, candidate));
             }
@@ -482,7 +550,7 @@ fn place_item_multi_bin(
     if let Some((index, chosen)) = best {
         let state = &mut states[index];
         install(state, &problem.bins[state.bin_index], item, chosen);
-        return Ok(true);
+        return Ok(Some(index));
     }
 
     let Some((index, bin)) = problem
@@ -491,24 +559,26 @@ fn place_item_multi_bin(
         .enumerate()
         .filter(|(index, bin)| {
             bin.quantity.is_none_or(|cap| bin_quantity_used[*index] < cap)
-                && item
-                    .orientations()
-                    .any(|(_, w, h, d)| w <= bin.width && h <= bin.height && d <= bin.depth)
+                && probes
+                    .rotations()
+                    .iter()
+                    .any(|&(_, w, h, d)| w <= bin.width && h <= bin.height && d <= bin.depth)
         })
         .min_by_key(|(_, bin)| volume_u64(bin.width, bin.height, bin.depth))
     else {
-        return Ok(false);
+        return Ok(None);
     };
     check_bin_count_cap(states.len())?;
     let mut state = BinState::new(index);
-    if try_place_into_bin(&mut state, bin, item, scoring).is_none() {
+    let Some(chosen) = probe_bin(&mut state, bin, item, &probes, scoring) else {
         return Err(BinPackingError::InvalidSolution {
             reason: "compatible empty bin rejected an item".into(),
         });
-    }
+    };
+    install(&mut state, bin, item, chosen);
     bin_quantity_used[index] += 1;
     states.push(state);
-    Ok(true)
+    Ok(Some(states.len() - 1))
 }
 
 /// Score a candidate placement under `scoring`. All results are normalised
@@ -565,12 +635,11 @@ fn score_candidate(
     }
 }
 
-/// Contact-point scoring: wall contact plus the *union* of neighbour-face
-/// overlap areas, summed across all six faces of the candidate box.
-///
-/// The neighbour contribution deliberately uses the union of overlap
-/// rectangles rather than a per-neighbour sum, so that a single face
-/// touching several neighbours does not double-count the shared regions.
+/// Contact with walls and neighbours in O(placements) time and O(1) space.
+/// Two neighbours touching the same face overlap in the normal direction
+/// immediately outside it. Positive-area overlap of their contact patches
+/// would therefore imply positive-volume overlap of the neighbours.
+/// Consequently, the sum of patch areas is exactly their union area.
 #[allow(clippy::too_many_arguments)]
 fn contact_point_score(
     bin: &Bin3D,
@@ -611,187 +680,21 @@ fn contact_point_score(
         total = total.saturating_add(surface_area_u64(w, h));
     }
 
-    // Neighbour contact on the six faces. For each face, collect the
-    // axis-aligned rectangles where a neighbour's matching face lies flush
-    // against the candidate face, then compute the union area.
-
-    // Face at x = x_lo: neighbours with `other.x + other.width == x_lo`.
-    let mut rects_x_lo: Vec<(u32, u32, u32, u32)> = Vec::new();
-    // Face at x = x_hi: neighbours with `other.x == x_hi`.
-    let mut rects_x_hi: Vec<(u32, u32, u32, u32)> = Vec::new();
-    // Face at y = y_lo: neighbours with `other.y + other.height == y_lo`.
-    let mut rects_y_lo: Vec<(u32, u32, u32, u32)> = Vec::new();
-    // Face at y = y_hi: neighbours with `other.y == y_hi`.
-    let mut rects_y_hi: Vec<(u32, u32, u32, u32)> = Vec::new();
-    // Face at z = z_lo: neighbours with `other.z + other.depth == z_lo`.
-    let mut rects_z_lo: Vec<(u32, u32, u32, u32)> = Vec::new();
-    // Face at z = z_hi: neighbours with `other.z == z_hi`.
-    let mut rects_z_hi: Vec<(u32, u32, u32, u32)> = Vec::new();
-
-    let yz_cand = ((y_lo, y_hi), (z_lo, z_hi));
-    let xz_cand = ((x_lo, x_hi), (z_lo, z_hi));
-    let xy_cand = ((x_lo, x_hi), (y_lo, y_hi));
-
-    for placement in placements {
-        let p_x_lo = placement.x;
-        let p_x_hi = placement.x + placement.width;
-        let p_y_lo = placement.y;
-        let p_y_hi = placement.y + placement.height;
-        let p_z_lo = placement.z;
-        let p_z_hi = placement.z + placement.depth;
-
-        let yz_other = ((p_y_lo, p_y_hi), (p_z_lo, p_z_hi));
-        let xz_other = ((p_x_lo, p_x_hi), (p_z_lo, p_z_hi));
-        let xy_other = ((p_x_lo, p_x_hi), (p_y_lo, p_y_hi));
-
-        if p_x_hi == x_lo
-            && let Some(rect) = intersect_2d(yz_cand.0, yz_cand.1, yz_other.0, yz_other.1)
-        {
-            rects_x_lo.push(rect);
-        }
-        if p_x_lo == x_hi
-            && let Some(rect) = intersect_2d(yz_cand.0, yz_cand.1, yz_other.0, yz_other.1)
-        {
-            rects_x_hi.push(rect);
-        }
-        if p_y_hi == y_lo
-            && let Some(rect) = intersect_2d(xz_cand.0, xz_cand.1, xz_other.0, xz_other.1)
-        {
-            rects_y_lo.push(rect);
-        }
-        if p_y_lo == y_hi
-            && let Some(rect) = intersect_2d(xz_cand.0, xz_cand.1, xz_other.0, xz_other.1)
-        {
-            rects_y_hi.push(rect);
-        }
-        if p_z_hi == z_lo
-            && let Some(rect) = intersect_2d(xy_cand.0, xy_cand.1, xy_other.0, xy_other.1)
-        {
-            rects_z_lo.push(rect);
-        }
-        if p_z_lo == z_hi
-            && let Some(rect) = intersect_2d(xy_cand.0, xy_cand.1, xy_other.0, xy_other.1)
-        {
-            rects_z_hi.push(rect);
+    for p in placements {
+        let x_end = p.x + p.width;
+        let y_end = p.y + p.height;
+        let z_end = p.z + p.depth;
+        let dx = x_hi.min(x_end).saturating_sub(x_lo.max(p.x));
+        let dy = y_hi.min(y_end).saturating_sub(y_lo.max(p.y));
+        let dz = z_hi.min(z_end).saturating_sub(z_lo.max(p.z));
+        if x_end == x_lo || x_hi == p.x {
+            total += surface_area_u64(dy, dz);
+        } else if y_end == y_lo || y_hi == p.y {
+            total += surface_area_u64(dx, dz);
+        } else if z_end == z_lo || z_hi == p.z {
+            total += surface_area_u64(dx, dy);
         }
     }
-
-    total = total.saturating_add(union_area(&rects_x_lo));
-    total = total.saturating_add(union_area(&rects_x_hi));
-    total = total.saturating_add(union_area(&rects_y_lo));
-    total = total.saturating_add(union_area(&rects_y_hi));
-    total = total.saturating_add(union_area(&rects_z_lo));
-    total = total.saturating_add(union_area(&rects_z_hi));
-
-    total
-}
-
-/// Intersect two 2D half-open intervals on the face plane. Each interval
-/// is `[lo, hi)` on its axis. Returns `(a_lo, a_hi, b_lo, b_hi)` on a
-/// non-empty overlap and `None` otherwise.
-fn intersect_2d(
-    axis_a: (u32, u32),
-    axis_b: (u32, u32),
-    other_axis_a: (u32, u32),
-    other_axis_b: (u32, u32),
-) -> Option<(u32, u32, u32, u32)> {
-    let la = axis_a.0.max(other_axis_a.0);
-    let ha = axis_a.1.min(other_axis_a.1);
-    let lb = axis_b.0.max(other_axis_b.0);
-    let hb = axis_b.1.min(other_axis_b.1);
-    if la < ha && lb < hb { Some((la, ha, lb, hb)) } else { None }
-}
-
-/// Compute the union area of a set of axis-aligned rectangles, each
-/// specified as `(a_lo, a_hi, b_lo, b_hi)` on a 2D face plane.
-///
-/// Uses an event sweep over the first axis and recomputes merged active
-/// spans on the second axis between events. Complexity is `O(n² log n)`
-/// for `n` input rectangles; the contact sets are small, and this avoids
-/// the previous coordinate-grid scan with an inner coverage search.
-fn union_area(rects: &[(u32, u32, u32, u32)]) -> u64 {
-    if rects.is_empty() {
-        return 0;
-    }
-    if let [(lo_a, hi_a, lo_b, hi_b)] = rects {
-        return u64::from((*hi_a).saturating_sub(*lo_a))
-            .saturating_mul(u64::from((*hi_b).saturating_sub(*lo_b)));
-    }
-
-    let mut events: Vec<UnionEvent> = Vec::with_capacity(rects.len() * 2);
-    for &(lo_a, hi_a, lo_b, hi_b) in rects {
-        if lo_a >= hi_a || lo_b >= hi_b {
-            continue;
-        }
-        events.push(UnionEvent { x: lo_a, lo: lo_b, hi: hi_b, opening: true });
-        events.push(UnionEvent { x: hi_a, lo: lo_b, hi: hi_b, opening: false });
-    }
-    if events.is_empty() {
-        return 0;
-    }
-
-    events.sort_unstable_by_key(|event| event.x);
-
-    let mut active: Vec<(u32, u32)> = Vec::with_capacity(rects.len());
-    let mut scratch: Vec<(u32, u32)> = Vec::with_capacity(rects.len());
-    let mut area = 0_u64;
-    let mut prev_x = events[0].x;
-    let mut index = 0;
-
-    while index < events.len() {
-        let x = events[index].x;
-        let dx = x.saturating_sub(prev_x);
-        if dx > 0 {
-            let covered = merged_interval_len(&active, &mut scratch);
-            area = area.saturating_add(u64::from(dx).saturating_mul(covered));
-        }
-
-        while index < events.len() && events[index].x == x {
-            let event = events[index];
-            if event.opening {
-                active.push((event.lo, event.hi));
-            } else if let Some(active_index) =
-                active.iter().position(|interval| *interval == (event.lo, event.hi))
-            {
-                active.swap_remove(active_index);
-            }
-            index += 1;
-        }
-        prev_x = x;
-    }
-
-    area
-}
-
-#[derive(Debug, Clone, Copy)]
-struct UnionEvent {
-    x: u32,
-    lo: u32,
-    hi: u32,
-    opening: bool,
-}
-
-fn merged_interval_len(active: &[(u32, u32)], scratch: &mut Vec<(u32, u32)>) -> u64 {
-    scratch.clear();
-    scratch.extend_from_slice(active);
-    scratch.sort_unstable();
-
-    let mut total = 0_u64;
-    let mut current: Option<(u32, u32)> = None;
-    for &(lo, hi) in scratch.iter() {
-        current = match current {
-            None => Some((lo, hi)),
-            Some((cur_lo, cur_hi)) if lo <= cur_hi => Some((cur_lo, cur_hi.max(hi))),
-            Some((cur_lo, cur_hi)) => {
-                total = total.saturating_add(u64::from(cur_hi - cur_lo));
-                Some((lo, hi))
-            }
-        };
-    }
-    if let Some((lo, hi)) = current {
-        total = total.saturating_add(u64::from(hi - lo));
-    }
-
     total
 }
 
@@ -1035,15 +938,99 @@ mod tests {
     }
 
     #[test]
-    fn union_area_counts_overlapping_rectangles_once() {
-        let rects = vec![(0, 4, 0, 4), (2, 6, 1, 3)];
-        assert_eq!(union_area(&rects), 20);
+    fn rejected_prefix_matches_rescanning_every_bin_for_interleaved_copies() {
+        let mut problem = problem_one_box();
+        let bin = &mut problem.bins[0];
+        bin.quantity = Some(6);
+        let mut large = bin.clone();
+        large.name = "large".into();
+        large.width = 13;
+        problem.bins.push(large);
+        problem.demands = [(7, 8, 4), (3, 5, 6), (4, 2, 2), (6, 6, 4)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (width, height, depth))| BoxDemand3D {
+                name: i.to_string(),
+                width,
+                height,
+                depth,
+                quantity: 32,
+                allowed_rotations: if i % 2 == 0 {
+                    RotationMask3D::UPRIGHT
+                } else {
+                    RotationMask3D::ALL
+                },
+            })
+            .collect();
+        let mut ungrouped = problem.clone();
+        ungrouped.demands = (0..32)
+            .flat_map(|_| problem.demands.iter().map(|d| BoxDemand3D { quantity: 1, ..d.clone() }))
+            .collect();
+        let interleaved = ungrouped.expanded_items();
+        let items: Vec<_> = interleaved
+            .iter()
+            .map(|source| ItemInstance3D {
+                demand_index: source.demand_index % problem.demands.len(),
+                ..source.clone()
+            })
+            .collect();
+        for scoring in [
+            ExtremePointsScoring::VolumeFitResidual,
+            ExtremePointsScoring::ResidualSpace,
+            ExtremePointsScoring::ContactPoint,
+        ] {
+            let solve = |p, items| {
+                solve_with_policy(p, items, scoring, BinPolicy::FirstFit, "probe")
+                    .expect("placement")
+            };
+            assert_eq!(solve(&problem, items.clone()), solve(&ungrouped, interleaved.clone()));
+        }
     }
 
     #[test]
-    fn union_area_sums_disjoint_and_touching_rectangles() {
-        let rects = vec![(0, 2, 0, 2), (2, 4, 0, 2), (10, 12, 10, 12)];
-        assert_eq!(union_area(&rects), 12);
+    fn contact_patches_on_every_face_match_unit_surface_count() {
+        let bin = &problem_one_box().bins[0];
+        let mut neighbours = Vec::new();
+        // Tile the exterior of the candidate [1,5) x [1,4) x [1,3)
+        // with unit cubes. Edge and vertex contacts have zero area.
+        for x in 0..6 {
+            for y in 0..5 {
+                for z in 0..4 {
+                    if (1..5).contains(&x) && (1..4).contains(&y) && (1..3).contains(&z) {
+                        continue;
+                    }
+                    neighbours.push(Placement3D {
+                        name: String::new(),
+                        x,
+                        y,
+                        z,
+                        width: 1,
+                        height: 1,
+                        depth: 1,
+                        rotation: Rotation3D::Xyz,
+                    });
+                }
+            }
+        }
+        assert_eq!(contact_point_score(bin, &neighbours, 1, 1, 1, 4, 3, 2), 52);
+        assert_eq!(contact_point_score(bin, &[], 0, 0, 0, 4, 3, 2), 26);
+    }
+
+    #[test]
+    fn contact_patches_are_clipped_to_the_candidate_face() {
+        let bin = &problem_one_box().bins[0];
+        let neighbour = Placement3D {
+            name: String::new(),
+            x: 0,
+            y: 0,
+            z: 0,
+            width: 2,
+            height: 6,
+            depth: 4,
+            rotation: Rotation3D::Xyz,
+        };
+        let other = Placement3D { y: 6, height: 4, depth: 10, ..neighbour.clone() };
+        assert_eq!(contact_point_score(bin, &[neighbour, other], 2, 4, 3, 4, 5, 5), 2 + 15);
     }
 
     #[test]

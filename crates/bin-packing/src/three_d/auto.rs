@@ -19,17 +19,19 @@ use crate::Result;
 /// Run each solver function against `(problem, options)`, parallelising with
 /// rayon when the `parallel` feature is enabled and multiple cores exist.
 fn run_candidates(
-    candidates: &[SolverFn],
+    candidates: &[Constructor],
     problem: &ThreeDProblem,
     options: &ThreeDOptions,
+    best: Option<&ThreeDSolution>,
 ) -> Vec<Result<ThreeDSolution>> {
+    let run = |solver: &Constructor| solver.run(problem, options, best);
     #[cfg(feature = "parallel")]
     if crate::parallel::use_parallel() {
         use rayon::prelude::*;
-        return candidates.par_iter().map(|solver| solver(problem, options)).collect();
+        return candidates.par_iter().map(run).collect();
     }
 
-    candidates.iter().map(|solver| solver(problem, options)).collect()
+    candidates.iter().map(run).collect()
 }
 
 /// Solve a 3D bin-packing problem by trying several algorithms and returning
@@ -55,32 +57,53 @@ pub(super) fn solve_auto(
 
 type SolverFn = fn(&ThreeDProblem, &ThreeDOptions) -> Result<ThreeDSolution>;
 
+#[derive(Clone, Copy)]
+enum Constructor {
+    Ordinary(SolverFn),
+    Layers,
+}
+
+impl Constructor {
+    fn run(
+        self,
+        problem: &ThreeDProblem,
+        options: &ThreeDOptions,
+        best: Option<&ThreeDSolution>,
+    ) -> Result<ThreeDSolution> {
+        match self {
+            Self::Ordinary(solve) => solve(problem, options),
+            Self::Layers => super::layer::challenge(problem, options, best),
+        }
+    }
+}
+
 fn solve_portfolio<const HYBRID: bool>(
     problem: &ThreeDProblem,
     options: &ThreeDOptions,
     lower: u64,
 ) -> Result<ThreeDSolution> {
-    let candidates: &[SolverFn] = if options.guillotine_required {
+    use Constructor::{Layers, Ordinary};
+    let candidates: &[Constructor] = if options.guillotine_required {
         &[
-            super::guillotine::solve_guillotine_3d,
-            super::guillotine::solve_guillotine_3d_best_short_side_fit,
-            super::guillotine::solve_guillotine_3d_best_long_side_fit,
-            super::guillotine::solve_guillotine_3d_shorter_leftover_axis,
-            super::guillotine::solve_guillotine_3d_longer_leftover_axis,
-            super::guillotine::solve_guillotine_3d_min_volume_split,
-            super::guillotine::solve_guillotine_3d_max_volume_split,
-            super::layer::solve_layer_building_guillotine,
+            Ordinary(super::guillotine::solve_guillotine_3d),
+            Ordinary(super::guillotine::solve_guillotine_3d_best_short_side_fit),
+            Ordinary(super::guillotine::solve_guillotine_3d_best_long_side_fit),
+            Ordinary(super::guillotine::solve_guillotine_3d_shorter_leftover_axis),
+            Ordinary(super::guillotine::solve_guillotine_3d_longer_leftover_axis),
+            Ordinary(super::guillotine::solve_guillotine_3d_min_volume_split),
+            Ordinary(super::guillotine::solve_guillotine_3d_max_volume_split),
+            Layers,
         ]
     } else {
-        let all: &[SolverFn] = &[
-            super::extreme_points::solve_extreme_points,
-            super::extreme_points::solve_extreme_points_residual_space,
-            super::extreme_points::solve_extreme_points_contact_point,
-            super::guillotine::solve_guillotine_3d,
-            super::layer::solve_layer_building,
-            super::sorted::solve_first_fit_decreasing_volume,
-            super::multi_start::solve_multi_start,
-            super::local_search::solve_local_search,
+        let all: &[Constructor] = &[
+            Ordinary(super::extreme_points::solve_extreme_points),
+            Ordinary(super::extreme_points::solve_extreme_points_residual_space),
+            Ordinary(super::extreme_points::solve_extreme_points_contact_point),
+            Ordinary(super::guillotine::solve_guillotine_3d),
+            Layers,
+            Ordinary(super::sorted::solve_first_fit_decreasing_volume),
+            Ordinary(super::multi_start::solve_multi_start),
+            Ordinary(super::local_search::solve_local_search),
         ];
         if options.multistart_runs > 0 { all } else { &all[..6] }
     };
@@ -110,7 +133,7 @@ fn solve_portfolio<const HYBRID: bool>(
     let mut remaining = candidates;
     if lower > 0 {
         remaining = &candidates[1..];
-        match candidates[0](problem, options) {
+        match candidates[0].run(problem, options, None) {
             Ok(mut s) if eligible(&s) => {
                 certify(&mut s);
                 if s.exact && s.unplaced.is_empty() {
@@ -127,13 +150,13 @@ fn solve_portfolio<const HYBRID: bool>(
         }
     }
     let mut tried = candidates.len();
-    if let Some(mut s) = super::patterns::candidate(problem, lower) {
+    if let Some(mut s) = super::patterns::candidate(problem, lower, !options.guillotine_required) {
         tried += 1;
         certify(&mut s);
         if s.exact {
             s.metrics.notes.push(format!(
-                "auto: tried 2 algorithms, slicing_patterns reached the bin count bound {}",
-                s.bin_count
+                "auto: tried 2 algorithms, {} reached the bin count bound {}",
+                s.algorithm, s.bin_count
             ));
             return Ok(s);
         }
@@ -174,7 +197,7 @@ fn solve_portfolio<const HYBRID: bool>(
         let mut ran = tried - remaining.len();
         for &solver in remaining {
             ran += 1;
-            match solver(problem, options) {
+            match solver.run(problem, options, best.as_ref()) {
                 Ok(mut sol) if eligible(&sol) => {
                     if best.as_ref().is_none_or(|b| sol.is_better_than(b)) {
                         if sol.unplaced.is_empty() {
@@ -193,7 +216,7 @@ fn solve_portfolio<const HYBRID: bool>(
             }
         }
     } else {
-        for result in run_candidates(remaining, problem, options) {
+        for result in run_candidates(remaining, problem, options, best.as_ref()) {
             match result {
                 Ok(sol)
                     if eligible(&sol) && best.as_ref().is_none_or(|b| sol.is_better_than(b)) =>

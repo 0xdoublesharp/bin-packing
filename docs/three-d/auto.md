@@ -125,6 +125,29 @@ the 64-bit score limit, exchange arithmetic and conservation of each
 count after trimming. The [benchmark report](../experiments/2026-12-11-same-host.md)
 separates the 47 development orders from the additional tests.
 
+### Interlocking patterns
+
+When through-cuts are optional, a full cutting catalogue can help find
+layouts that no first cut can separate. The solver assigns a price to
+each type from the fractional cutting-stock problem. It looks for a
+layout worth more than the highest priced slicing pattern.
+
+- For six copies of a box, try three pairs of opposite corners.
+  A pair consists of one legal orientation and its point reflection
+  through the bin center. Check that all six boxes are disjoint.
+- For a pinwheel, place four rectangular regions around a central
+  opening on a face and optionally fill the slab behind it. Each region
+  holds a complete slicing tree. For fixed left and right thicknesses,
+  sweep the bottom thickness downward. As more top thicknesses fit,
+  keep the best compatible top and left regions. This removes one
+  nested loop. The sweep stops after 16,384 steps across all faces.
+
+An extra pattern must reduce the selected bin count. The solver replays
+the actual placements, trims surplus copies, and checks stock limits.
+If a new pattern contributes boxes, the result reports
+`interlocking_patterns` and `guillotine = false`. The slicing proofs cover
+the component trees. They do not verify the assembly or the search.
+
 ## Matching faces
 
 When two boxes have identical faces, joining them along that face fills
@@ -145,6 +168,19 @@ shape a block contains. Two blocks can join only when their combined
 counts fit the available supply. When all rotations are legal, equivalent
 rotations can share one entry. Full-face slabs can also combine by adding
 their thicknesses along the remaining axis.
+
+When the inventory fits in 128 bits, the solver can check two blocks
+for duplicate copies and compare their combined inventory with earlier
+blocks before allocating a list of counts. Each single-copy shape takes
+one bit. For a shape with supply `s > 1`, choose the next power of two
+`G > s` and reserve `G` as the high bit of that shape's field.
+
+First reject any shared single-copy bit. The solver can now add both
+words, then add `G − s − 1` in each repeated shape's field. A field's high
+bit is set exactly when the sum exceeds `s`. Its largest possible value
+is `2s + G − s − 1 < 2G`, so no carry reaches the next field. The original
+sum gives an exact key for legal joins. Larger inventories use sorted
+lists of shape counts. Both paths check the final cover against demand.
 
 The cover search tries whole-bin blocks first, then allows smaller blocks.
 It must account for every copy exactly once. The solver restores original
@@ -256,6 +292,54 @@ evaluates individual triples. The [joint checker](../testing-confidence.md#lean-
 can replay a witness for the combined bound. The five triples
 `[1,1,3], [1,2,1], [2,1,1], [1,2,3], [2,1,1]` give a joint load of
 91/90 bins. The first four alone give exactly one.
+
+### Integer contents of a single bin
+
+With two to five types, the solver can apply all 729 volume tests
+to the contents of **one bin at a time**. For example, the order
+of 50 boxes of 36 × 28 × 24 and 60 of 40 × 32 × 20 in 60 × 40 × 72
+bins needs 19 bins even with all rotations allowed. Rounding a single
+global volume score misses this minimum.
+
+Enumerate integer counts up to the requested quantities that fit by
+volume. Abandon this bound if the list would exceed 1,024 vectors or
+a count would exceed 127. Reject a vector only when a scale test
+proves it impossible. Up to 24 candidates also get the combined
+rotation test. Keeping only maximal surviving vectors still covers
+every feasible bin, including interlocking layouts.
+
+The fractional cutting-stock solver suggests nonnegative prices.
+Round them to integers, then recompute the maximum charge over **all**
+surviving maximal vectors. The total charge for the order divided by
+this maximum, rounded up, is a lower bound. A missed geometric
+obstruction can only weaken it.
+
+### Pricing rotations together
+
+For THPACK9 order 11, the same 110 boxes go into larger 60 × 52 × 64
+bins. A weighted combination of the volume tests shows that every box
+uses **more than one eighth** of a bin in every permitted orientation.
+Eight boxes cannot fit together. Each bin holds at most seven, so
+`ceil(110 / 7) = 16` bins are necessary. A 16-bin layout proves the count.
+
+To find such a combination when the first bound falls short, assign
+one variable to each fitting orientation, at most 30 in all. The 729
+volume tests all constrain the same variables. A linear program tries
+to maximize the total price of a bin, allowing fractional counts.
+It uses the previous cutting-stock prices, or equal prices if every
+type is worth more than half the most expensive type. The search stops
+after at most 96 simplex pivots.
+
+The linear program only suggests weights. The solver rounds them to
+nonnegative integers and recomputes the weighted capacity and every
+orientation's charge with integer arithmetic. For each type, the cheapest
+orientation gives a safe minimum charge. If this rules out a maximal
+vector, the solver checks the full volume catalogue again. A smaller
+vector covered by the rejected one might still fit. The solver keeps the
+stronger of the two count bounds.
+
+The Lean scale checkers cover the component inequalities. They do not
+replay the catalogue search or the choice of weights.
 
 ## Tier 1
 

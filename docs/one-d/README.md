@@ -79,8 +79,10 @@ or `trim >= length` (via `usable_length == 0`). Non-finite or negative
 
 ## Multi-stock selection
 
-When multiple `Stock1D` entries are declared, every algorithm uses the same
-**`choose_new_stock` comparator** whenever it has to open a fresh bin:
+The default solver can [prove a mixed-stock matching](auto.md#mixed-stock-pairs)
+when no bar can hold three cuts, or [refit a plan](auto.md#mixed-stock-refitting)
+from a bar type that can substitute for all others. During first-fit, best-fit, and
+local search, the `choose_new_stock` comparator ranks fresh bars as follows.
 
 1. Only stocks where `usable_length() >= piece.length` and inventory is not
    yet exhausted (`available.map(|a| used < a)`) are eligible.
@@ -92,7 +94,15 @@ When multiple `Stock1D` entries are declared, every algorithm uses the same
    - **`length`** — break remaining ties toward the smaller raw stock
      (prefer using up short offcuts before long ones).
 
-FFD, BFD, and local search all use this comparator. Column generation does
+Each projection indexes only the room remaining after the next kerf.
+First fit searches a tree of maximum residual lengths. Best fit searches
+an ordered set by residual length, cost, and bar position. For a fixed
+number of stock types and n cuts, one projection takes O(n log n) time
+and O(n) space. With unlimited stock, if no new bar can take another cut
+after the current one, all candidates induce the same future choices.
+The immediate ranking then gives the result without a projection.
+
+Column generation does
 not support multi-stock; it returns `BinPackingError::Unsupported` if given
 more than one stock entry. See [column-generation.md](column-generation.md).
 

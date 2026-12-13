@@ -185,18 +185,58 @@ fn one_rotation_must_serve_all_scale_coordinates() {
 }
 
 #[test]
+fn reflected_pairs_and_pinwheels_recover_the_last_bin_only_when_allowed() {
+    let pairs = problem([14; 3], &[([2, 6, 8], 20), ([8, 4, 10], 50)], RotationMask3D::ALL);
+    let wheel = problem(
+        [21, 18, 24],
+        &[([5, 11, 14], 30), ([9, 12, 10], 28), ([7, 13, 17], 37), ([10, 10, 8], 23)],
+        RotationMask3D::ALL,
+    );
+    for (mut p, count) in [(pairs, 9), (wheel, 16)] {
+        let mut opts = ThreeDOptions { seed: Some(0), ..Default::default() };
+        let layout = solve_auto(&p, &opts).expect("unrestricted packing");
+        check(&p, &layout);
+        assert_eq!(layout.algorithm, "interlocking_patterns");
+        assert_eq!(layout.bin_count, count);
+        assert!(!layout.guillotine);
+        opts.guillotine_required = true;
+        let cuttable = solve_auto(&p, &opts).expect("through-cuts");
+        check(&p, &cuttable);
+        assert!(cuttable.guillotine);
+        assert_ne!(cuttable.algorithm, "interlocking_patterns");
+        p.bins[0].quantity = Some(count);
+        assert!(crate::three_d::patterns::candidate(&p, 0, false).is_none());
+        let tight = crate::three_d::patterns::candidate(&p, 0, true).expect("stock limit");
+        check(&p, &tight);
+        p.bins[0].quantity = Some(count - 1);
+        assert!(crate::three_d::patterns::candidate(&p, 0, true).is_none());
+    }
+}
+
+#[test]
+fn integer_bin_contents_strengthen_the_global_volume_bound() {
+    let p = problem([60, 40, 72], &[([36, 28, 24], 50), ([40, 32, 20], 60)], RotationMask3D::ALL);
+    let global = exhaustive_scales(&p).1;
+    assert!(global < 19);
+    assert_eq!(hybrid::strengthen::<true>(&p, global, u64::MAX), 19);
+    let layout = solve_auto(&p, &Default::default()).expect("matching packing");
+    check(&p, &layout);
+    assert!(layout.exact && layout.bin_count == 19);
+}
+
+#[test]
 fn slicing_patterns_reconstruct_a_complete_mixed_order_and_respect_inventory() {
     let mut p = problem([10, 6, 16], &[([2, 6, 8], 20), ([8, 4, 10], 50)], RotationMask3D::ALL);
     let opts = ThreeDOptions { guillotine_required: true, seed: Some(0), ..Default::default() };
     p.bins[0].quantity = Some(25);
-    let s = crate::three_d::patterns::candidate(&p, 0).expect("pattern");
+    let s = crate::three_d::patterns::candidate(&p, 0, false).expect("pattern");
     check(&p, &s);
     assert!(s.guillotine && !s.exact && s.bin_count == 25);
     let chosen = solve_auto(&p, &opts).expect("auto");
     check(&p, &chosen);
     assert!(chosen.guillotine && chosen.exact && chosen.bin_count == 25);
     p.bins[0].quantity = Some(24);
-    assert!(crate::three_d::patterns::candidate(&p, 0).is_none());
+    assert!(crate::three_d::patterns::candidate(&p, 0, false).is_none());
 }
 
 #[test]
@@ -208,12 +248,12 @@ fn exchanges_and_mixed_cuts_work_at_the_stock_limit() {
         (problem([25, 21, 25], &[([7, 8, 3], 56), ([12, 11, 4], 28)], RotationMask3D::ALL), 2),
     ] {
         p.bins[0].quantity = Some(count);
-        let s = crate::three_d::patterns::candidate(&p, 0).expect("complete exchange");
+        let s = crate::three_d::patterns::candidate(&p, 0, false).expect("complete exchange");
         check(&p, &s);
         assert_eq!(s.bin_count, count);
         assert!(s.guillotine && !s.exact);
         p.bins[0].quantity = Some(count - 1);
-        assert!(crate::three_d::patterns::candidate(&p, 0).is_none());
+        assert!(crate::three_d::patterns::candidate(&p, 0, false).is_none());
     }
 }
 
@@ -223,16 +263,16 @@ fn patterns_trim_to_demand_across_masks_and_fall_back_at_limits() {
         for i in 0..10 {
             let p =
                 problem([6, 5, 4], &[([2, 2, 3], 11), ([3, 2, 2], 5 + i), ([1, 2, 3], 1)], mask);
-            let sol = crate::three_d::patterns::candidate(&p, 0).expect("mixed demand");
+            let sol = crate::three_d::patterns::candidate(&p, 0, false).expect("mixed demand");
             check(&p, &sol);
             assert!(sol.guillotine);
         }
     }
     let p =
         problem([MAX_DIMENSION_3D; 3], &[([1, 1, 1], 12), ([2, 2, 2], 12)], RotationMask3D::ALL);
-    assert!(crate::three_d::patterns::candidate(&p, 0).is_none());
+    assert!(crate::three_d::patterns::candidate(&p, 0, false).is_none());
     let p = problem([80, 1, 1], &[([1, 1, 1], 12), ([2, 1, 1], 12)], RotationMask3D::XYZ);
-    assert!(crate::three_d::patterns::candidate(&p, 0).is_none());
+    assert!(crate::three_d::patterns::candidate(&p, 0, false).is_none());
 }
 
 #[test]

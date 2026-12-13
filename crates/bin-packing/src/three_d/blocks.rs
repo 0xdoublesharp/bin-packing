@@ -7,7 +7,7 @@
 //! monotone restriction, so a miss or poor layout says nothing about optimality.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use super::common::{build_solution, surface_area_u64, volume_u64};
 use super::extreme_points::{ExtremePointsScoring, solve_with_scoring_on_items};
@@ -108,6 +108,9 @@ impl RotSet {
 
     /// All outer rotations `h` such that `compose(h, base)` lies in `self`.
     fn right_shift(self, base: Rotation3D) -> Self {
+        if base == Rotation3D::Xyz || self == Self::ALL {
+            return self;
+        }
         let mut bits = 0u8;
         for h in ALL_ROTATIONS {
             if self.contains(compose(h, base)) {
@@ -439,11 +442,67 @@ struct CoverCtx<'a> {
     max_cand_leaves: usize,
 }
 
+/// A lossless multiset key. Single-copy shapes need just one bit.
+/// For supply s > 1, let G be the first power of two greater than s.
+/// Allocate a field of width log2(G) + 1 with guard bit G. Two valid
+/// counts sum to at most 2s. Adding G - s - 1 sets the guard precisely
+/// when their sum exceeds s, without reaching 2G or carrying into an
+/// adjacent field. Singletons must be checked before the addition.
+struct PackedCounts {
+    singletons: u128,
+    guards: u128,
+    bias: u128,
+    /// One word per forest node, initially the unit vectors for leaves.
+    words: Vec<u128>,
+}
+
+impl PackedCounts {
+    fn new(supply: &[u16]) -> Option<Self> {
+        let mut bits = 0;
+        let mut singletons = 0;
+        let mut guards = 0;
+        let mut bias = 0;
+        let mut words = Vec::with_capacity(supply.len());
+        for &n in supply {
+            let width = if n == 1 { 1 } else { n.checked_ilog2()? + 2 };
+            if bits + width > u128::BITS {
+                return None;
+            }
+            let unit = 1u128 << bits;
+            words.push(unit);
+            if n == 1 {
+                singletons |= unit;
+            } else {
+                let guard = 1u128 << (width - 1);
+                guards |= guard << bits;
+                bias |= (guard - u128::from(n) - 1) << bits;
+            }
+            bits += width;
+        }
+        Some(Self { singletons, guards, bias, words })
+    }
+
+    fn combine(&self, left: u128, right: u128) -> Option<u128> {
+        if left & right & self.singletons != 0 {
+            return None;
+        }
+        let sum = left + right;
+        ((sum + self.bias) & self.guards == 0).then_some(sum)
+    }
+}
+
+#[derive(Eq, Hash, PartialEq)]
+enum Inventory {
+    Packed(u128),
+    Sparse(Counts),
+}
+
 struct MultisetForest {
     blocks: Vec<Block>,
     supply: Vec<u16>,
-    /// Map `(canonical_size, counts) -> (block_id, RotSet)` to deduplicate shape-equivalent subtrees.
-    seen: BTreeMap<([u32; 3], Counts), (usize, RotSet)>,
+    packed: Option<PackedCounts>,
+    /// Only queried by key. Traversal order is independent of the hash seed.
+    seen: HashMap<([u32; 3], Inventory), (usize, RotSet)>,
     budget: usize,
     s3_mode: bool,
 }
@@ -451,13 +510,18 @@ struct MultisetForest {
 impl MultisetForest {
     fn new(shapes: &[ShapeInfo], budget: usize, s3_mode: bool) -> Self {
         let mut blocks = Vec::with_capacity(shapes.len() * 4);
-        let mut supply = Vec::with_capacity(shapes.len());
-        let mut seen = BTreeMap::new();
+        let supply: Vec<_> = shapes.iter().map(|sh| sh.items.len() as u16).collect();
+        let packed = PackedCounts::new(&supply);
+        let mut seen = HashMap::with_capacity(shapes.len());
         for (id, sh) in shapes.iter().enumerate() {
             let counts = vec![(id as u16, 1u16)];
             let vol = volume_u64(sh.size[0], sh.size[1], sh.size[2]);
             let canon_size = if s3_mode { sorted3(sh.size) } else { sh.size };
-            seen.insert((canon_size, counts.clone()), (id, sh.allowed));
+            let inventory = match &packed {
+                Some(p) => Inventory::Packed(p.words[id]),
+                None => Inventory::Sparse(counts.clone()),
+            };
+            seen.insert((canon_size, inventory), (id, sh.allowed));
             blocks.push(Block {
                 size: sh.size,
                 allowed: sh.allowed,
@@ -466,9 +530,8 @@ impl MultisetForest {
                 leaves: 1,
                 source: Source::Shape(id as u16),
             });
-            supply.push(sh.items.len() as u16);
         }
-        Self { blocks, supply, seen, budget, s3_mode }
+        Self { blocks, supply, packed, seen, budget, s3_mode }
     }
 
     fn try_join_inner(
@@ -482,6 +545,12 @@ impl MultisetForest {
             return None;
         }
         self.budget -= 1;
+        let merged =
+            || add_counts(&self.blocks[left].counts, &self.blocks[right].counts, &self.supply);
+        let inventory = match &self.packed {
+            Some(p) => Inventory::Packed(p.combine(p.words[left], p.words[right])?),
+            None => Inventory::Sparse(merged()?),
+        };
         let sl = apply_size(g_left, self.blocks[left].size);
         let sr = apply_size(g_right, self.blocks[right].size);
         if sl[(axis + 1) % 3] != sr[(axis + 1) % 3] || sl[(axis + 2) % 3] != sr[(axis + 2) % 3] {
@@ -500,19 +569,28 @@ impl MultisetForest {
         if allowed.is_empty() || fitting_rotation(size, allowed, bin).is_none() {
             return None;
         }
-        let counts =
-            add_counts(&self.blocks[left].counts, &self.blocks[right].counts, &self.supply)?;
         let canon_size = if self.s3_mode { sorted3(size) } else { size };
-        let key = (canon_size, counts.clone());
-        if let Some(&(old_id, old_rot)) = self.seen.get(&key)
-            && (old_rot.0 & allowed.0) == allowed.0
-        {
-            return allow_existing.then_some((old_id, false));
+        let entry = self.seen.entry((canon_size, inventory));
+        if let std::collections::hash_map::Entry::Occupied(old) = &entry {
+            let &(old_id, old_rot) = old.get();
+            if (old_rot.0 & allowed.0) == allowed.0 {
+                return allow_existing.then_some((old_id, false));
+            }
         }
+        // Only materialize sparse counts for surviving blocks. The cover
+        // search still verifies those counts against the original supply.
+        let counts = match &entry.key().1 {
+            Inventory::Packed(word) => {
+                let counts = merged()?;
+                self.packed.as_mut()?.words.push(*word);
+                counts
+            }
+            Inventory::Sparse(counts) => counts.clone(),
+        };
         let id = self.blocks.len();
         let vol = volume_u64(size[0], size[1], size[2]);
         let leaves = self.blocks[left].leaves.saturating_add(self.blocks[right].leaves);
-        self.seen.insert(key, (id, allowed));
+        entry.insert_entry((id, allowed));
         self.blocks.push(Block {
             size,
             allowed,
@@ -2033,6 +2111,37 @@ mod tests {
             }
         }
         assert!(expected.into_iter().all(|q| q == 0));
+    }
+
+    #[test]
+    fn packed_inventory_matches_all_small_component_sums() {
+        let packed = PackedCounts::new(&[1, 2, 1, 4, 3]).expect("compact counts");
+        let mut inventories = Vec::new();
+        for i in 0..240 {
+            let counts = [i % 2, i / 2 % 3, i / 6 % 2, i / 12 % 5, i / 60 % 4];
+            let word = counts.iter().zip(&packed.words).map(|(n, unit)| n * unit).sum::<u128>();
+            inventories.push((counts, word));
+        }
+        for (a, left) in &inventories {
+            for (b, right) in &inventories {
+                let valid = a.iter().zip(b).zip([1, 2, 1, 4, 3]).all(|((x, y), s)| x + y <= s);
+                assert_eq!(packed.combine(*left, *right), valid.then_some(left + right));
+            }
+        }
+    }
+
+    #[test]
+    fn packed_inventory_handles_the_top_bit_and_falls_back_when_full() {
+        let single = PackedCounts::new(&[1; 128]).expect("all bits used");
+        assert_eq!(single.combine(u128::MAX, 0), Some(u128::MAX));
+        assert_eq!(single.combine(u128::MAX, 1 << 127), None);
+        let mut supply = vec![1; 125];
+        supply.push(2);
+        let mixed = PackedCounts::new(&supply).expect("top bit is the last guard");
+        assert_eq!(mixed.combine(1 << 126, 1 << 126), None);
+        assert_eq!(mixed.combine(1 << 125, 1 << 125), Some(1 << 126));
+        supply.push(1);
+        assert!(PackedCounts::new(&supply).is_none());
     }
 
     #[test]
