@@ -10,9 +10,6 @@
 //!   disjoint rectilinear partition of the unused region, filtered by
 //!   `min_usable_side`. Rewards consolidation without a tunable knob:
 //!   merging two adjacent drops into one strictly increases the sum.
-//!
-//! See `docs/superpowers/specs/2026-04-14-waste-consolidation-2d-design.md`
-//! for the formal definitions.
 
 use super::model::{Placement2D, Rect, Sheet2D};
 

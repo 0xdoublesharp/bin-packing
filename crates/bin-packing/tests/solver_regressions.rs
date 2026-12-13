@@ -974,7 +974,7 @@ fn column_generation_rejects_inventory_capped_stock_with_unsupported_error() {
 
 // ---------------------------------------------------------------------------
 // Algorithm name contract: these strings are part of the public `serde`
-// surface and appear in README.md. A rename would silently break downstream
+// surface. A rename would silently break downstream
 // consumers that match on `solution.algorithm`.
 // ---------------------------------------------------------------------------
 
@@ -999,9 +999,7 @@ fn one_d_algorithm_strings_match_documented_names() {
 
 #[test]
 fn two_d_base_algorithm_strings_match_documented_names() {
-    // Each of these base variants is documented in README.md and Node bindings
-    // call into this string to label the chosen heuristic. Renaming any of
-    // them is a breaking change — lock them down with an explicit assertion.
+    // Node callers use these stable labels to identify the selected heuristic.
     let problem = sample_2d_problem();
 
     for (algorithm, expected) in [

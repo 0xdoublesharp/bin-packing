@@ -11,7 +11,7 @@ try {
   const npm=process.platform==='win32'?process.execPath:'npm';
   const npmPrefix=process.platform==='win32'?[process.env.npm_execpath?.endsWith('npm-cli.js')?process.env.npm_execpath:path.join(path.dirname(process.execPath),'node_modules/npm/bin/npm-cli.js')]:[];
   const packed=Object.values(JSON.parse(execFileSync(npm,[...npmPrefix,'--cache',path.join(work,'npm-cache'),'pack','--ignore-scripts','--json','--pack-destination',work],{cwd,encoding:'utf8'})))[0];
-  for(const required of ['index.js','wrapper.js','wrapper.d.ts'])if(!packed.files.some(f=>f.path===required))throw new Error(`native package missing ${required}`);
+  for(const required of ['index.js','wrapper.js','wrapper.d.ts','README.md'])if(!packed.files.some(f=>f.path===required))throw new Error(`native package missing ${required}`);
   const unpack=path.join(work,'unpack');mkdirSync(unpack);
   execFileSync('tar',['-xzf',path.join(work,packed.filename),'-C',unpack]);
   const api=require(path.join(unpack,'package'));
@@ -28,6 +28,9 @@ try {
       const native=JSON.parse(readFileSync(path.join(dir,'package.json'),'utf8'));
       assert.equal(native.name,`${manifest.name}-${target.platformArchABI}`);
       assert.equal(native.version,manifest.version);
+      const readme=readFileSync(path.join(dir,'README.md'),'utf8');
+      assert.ok(readme.startsWith('# '+native.name+'\n'));
+      assert.ok(readme.includes('https://www.npmjs.com/package/'+manifest.name));
       const binary=`${manifest.napi.binaryName}.${target.platformArchABI}.node`;
       assert.equal(native.main,binary);
       assert.ok(readFileSync(path.join(dir,binary)).length>0,'native artifact must be present');

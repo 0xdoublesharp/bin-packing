@@ -19,15 +19,22 @@ def archive_path(name):
 
 def guidance(name):
     path = PurePosixPath(name.casefold())
-    return (path.suffix in {'.md', '.mdx', '.mdc', '.markdown', '.rules'} or
+    return (path.suffix in {'.md', '.mdx', '.mdc', '.markdown', '.rules', '.instructions',
+                            '.rst', '.adoc'} or
             path.name in {'.cursorrules', '.windsurfrules', '.editorconfig'} or
-            any(d in path.parts for d in ('.agents', '.claude', '.cursor', '.codex', 'skills')))
+            any(d in path.parts for d in ('.agents', '.claude', '.cursor', '.codex',
+                                          '.windsurf', '.vscode', 'skills')))
 
 
 def errors(files):
     """Accept repository-relative names mapped to text, with None for non-documents."""
     failures = [f'{p}: keep plans and archives out of Git' for p in files if archive_path(p)]
     pages = {p: text for p, text in files.items() if text is not None}
+    if len(pages.get('AGENTS.md', '').encode()) > 1024:
+        failures.append('AGENTS.md exceeds the 1 KiB router budget')
+    if sum(len(text.encode()) for text in pages.values()) > 16 * 1024:
+        failures.append('tracked guidance exceeds 16 KiB')
+    folders = {str(d) for p in files for d in PurePosixPath(p).parents}
     seen = set()
     pending = ['README.md', 'AGENTS.md']
     while pending:
@@ -44,7 +51,9 @@ def errors(files):
             if url.scheme or url.netloc or not url.path:
                 continue
             dest = os.path.normpath(os.path.join(os.path.dirname(page), unquote(url.path)))
-            if dest not in files:
+            if dest in folders:
+                dest = dest + '/README.md' if dest + '/README.md' in pages else dest
+            if dest not in files and dest not in folders:
                 failures.append(f'{page}: missing tracked target {dest}')
             elif dest in pages:
                 pending.append(dest)
@@ -57,7 +66,13 @@ def errors(files):
 def main():
     root = Path(os.environ.get('BIN_PACKING_SOURCE') or Path(__file__).resolve().parents[1])
     names = subprocess.check_output(['git', 'ls-files', '-z'], cwd=root).decode().split('\0')
-    files = {p: (root / p).read_text() if guidance(p) else None for p in names if p}
+    files = {}
+    for name in filter(None, names):
+        path = root / name
+        if guidance(name) and path.is_symlink():
+            print(f'{name}: guidance must be a regular file', file=sys.stderr)
+            return 1
+        files[name] = path.read_text() if guidance(name) else None
     failures = errors(files)
     for error in failures:
         print(error, file=sys.stderr)

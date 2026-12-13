@@ -943,8 +943,7 @@ fuzz_target!(|data: &[u8]| {
         Ok(solution) => {
             assert_two_d_invariants(&two_d_problem, &solution);
 
-            // This flag filters Auto's candidate set. Explicit algorithms keep
-            // their own compatibility contract (see docs/two-d/auto.md).
+            // Only Auto filters its candidate set with this flag.
             if guillotine_required && two_d_algorithm == TwoDAlgorithm::Auto {
                 assert!(
                     solution.guillotine,

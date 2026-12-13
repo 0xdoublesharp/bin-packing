@@ -34,6 +34,9 @@ require_cmd typos
 require_cmd python3
 require_cmd node
 
+if [[ -e "${BIN_PACKING_SOURCE:-$repo_root}/.git" ]]; then
+  python3 -B scripts/check_policy.py
+fi
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests
 cargo fmt --all --check
 taplo fmt --check

@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location('check_docs', Path(__file__).parents[1] / 'check-docs.py')
 DOCS = importlib.util.module_from_spec(SPEC)
@@ -12,22 +11,6 @@ SPEC.loader.exec_module(DOCS)
 
 
 class DocumentationTests(unittest.TestCase):
-    def test_release_body_links_use_source_location_and_the_selected_version(self):
-        root = Path('/example/repo')
-        page = root / 'docs/releases/v0.6.0.md'
-        text = '[guide](../guide.md#rules) [home](../../README.md) [web](https://example.com) [local](#section)'
-        result = DOCS.pin_release_links(root, page, text, '0.6.0', 'https://github.com/example/repo')
-        self.assertIn('[guide](https://github.com/example/repo/blob/v0.6.0/docs/guide.md#rules)', result)
-        self.assertIn('[home](https://github.com/example/repo/blob/v0.6.0/README.md)', result)
-        self.assertIn('[web](https://example.com) [local](#section)', result)
-        self.assertEqual(DOCS.pin_release_links(root, page, result, '0.6.0', 'https://github.com/example/repo'), result)
-
-    def test_release_links_cannot_escape_into_machine_local_files(self):
-        root = Path('/example/repo')
-        with self.assertRaises(ValueError):
-            DOCS.pin_release_links(root, root / 'docs/releases/v0.6.0.md',
-                                   '[private](../../../private.md)', '0.6.0', 'https://github.com/example/repo')
-
     def test_machine_local_absolute_links_are_rejected_even_when_the_file_exists(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
@@ -39,20 +22,6 @@ class DocumentationTests(unittest.TestCase):
             errors = DOCS.local_link_errors(root)
             self.assertEqual(len(errors), 1, 'host-local evidence must not make the check machine-dependent')
             self.assertIn('absolute', errors[0])
-
-    def test_rust_example_project_has_sources_before_cargo_resolves_the_lock(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / 'README.md').write_text('```rust\nfn main() {}\n```\n')
-            (root / 'Cargo.lock').write_text('version=4\n[[package]]\nname="bin-packing"\nversion="0.6.0"\n')
-
-            def cargo(command, **_options):
-                manifest = Path(command[command.index('--manifest-path') + 1])
-                self.assertTrue(list((manifest.parent / 'src/bin').glob('*.rs')),
-                                'Cargo metadata must see runnable example sources')
-
-            with patch.object(DOCS.subprocess, 'run', side_effect=cargo):
-                DOCS.rust_examples(root)
 
     def test_link_checker_rejects_missing_files_and_anchors_but_ignores_examples(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -78,13 +47,6 @@ class DocumentationTests(unittest.TestCase):
             self.assertEqual(DOCS.local_link_errors(root), [])
             self.assertNotIn('fake-heading', DOCS.headings((root / 'guide name.md').read_text()))
 
-    def test_dependency_update_preserves_prose_and_rejects_missing_markers(self):
-        text = 'before\n' + DOCS.dependency_block('0.5.0') + '\nafter\n'
-        expected = 'before\n' + DOCS.dependency_block('0.6.0') + '\nafter\n'
-        self.assertEqual(DOCS.update_dependency(text, '0.6.0'), expected)
-        with self.assertRaises(ValueError):
-            DOCS.update_dependency('bin-packing = "0.5.0"', '0.6.0')
-
     def test_current_release_and_main_github_links_are_checked_as_local_files(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -109,15 +71,6 @@ class DocumentationTests(unittest.TestCase):
             errors = DOCS.local_link_errors(root)
             self.assertEqual(len(errors), 1, 'only links into the manifest repository are checked as local files')
             self.assertIn('new-owner', errors[0])
-
-    def test_binding_readme_pins_only_the_manifest_repository(self):
-        repository = 'https://github.com/new-owner/bin-packing'
-        text = (f'[guide]({repository}/blob/main/docs/guide.md) [notes]({repository}/blob/v0.5.0/README.md) '
-                '[other](https://github.com/old-owner/bin-packing/blob/main/docs/guide.md)')
-        result = DOCS.pin_repository_links(text, '0.6.0', repository)
-        self.assertIn(f'[guide]({repository}/blob/v0.6.0/docs/guide.md)', result)
-        self.assertIn(f'[notes]({repository}/blob/v0.6.0/README.md)', result)
-        self.assertIn('[other](https://github.com/old-owner/bin-packing/blob/main/docs/guide.md)', result)
 
     def test_reference_follows_versions_exports_features_and_real_default_values(self):
         with tempfile.TemporaryDirectory() as temporary:

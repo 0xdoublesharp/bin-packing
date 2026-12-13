@@ -32,8 +32,18 @@ class VersionTests(unittest.TestCase):
                     self.assertEqual(package['version'], version)
                     self.assertNotIn('source', package)
 
-    def test_current_version_has_release_notes(self):
-        version = toml('Cargo.toml')['workspace']['package']['version']
-        path = ROOT / 'docs' / 'releases' / f'v{version}.md'
-        self.assertTrue(path.is_file(), f'Missing release notes: {path.name}')
-        self.assertEqual(path.read_text().splitlines()[0], f'# v{version}')
+    def test_release_uses_github_notes_without_tracked_bodies(self):
+        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+        self.assertIn('generate_release_notes: true', workflow)
+        self.assertNotIn('body_path:', workflow)
+
+    def test_package_entrypoints_and_installed_types_exist(self):
+        for target in ('node', 'wasm'):
+            base = ROOT / 'bindings' / target
+            package = json.loads((base / 'package.json').read_text())
+            self.assertIn('README.md', package['files'])
+            self.assertTrue((base / 'README.md').is_file())
+            for entry in ('main', 'types'):
+                path = package[entry].removeprefix('./')
+                self.assertTrue(any(path == f or (f.endswith('/') and path.startswith(f))
+                                    for f in package['files']), path)

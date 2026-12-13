@@ -18,7 +18,9 @@ class PolicyTests(unittest.TestCase):
 
     def test_guidance_includes_alternate_editor_rules(self):
         for path in ('CLAUDE.md', '.cursorrules', '.cursor/rules/a.mdc',
-                     'skills/test/SKILL.md', '.agents/test.rules', '.github/copilot-instructions.md'):
+                     'skills/test/SKILL.md', '.agents/test.rules', '.github/copilot-instructions.md',
+                     '.windsurf/rules/domain.txt', '.vscode/settings.json', 'guide.instructions',
+                     'docs/design.rst', 'docs/notes.adoc', '.editorconfig'):
             self.assertTrue(POLICY.guidance(path))
         self.assertFalse(POLICY.guidance('src/solver.rs'))
 
@@ -30,3 +32,15 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(len(POLICY.errors(pages)), 2)
         pages['README.md'] = '[entry](docs/index.md) [gone](bad.md)'
         self.assertEqual(POLICY.errors(pages), ['README.md: missing tracked target bad.md'])
+
+    def test_budgets_measure_bytes_and_include_nested_guidance(self):
+        files = {'README.md': '[guide](guide.md)', 'AGENTS.md': 'é' * 512, 'guide.md': ''}
+        self.assertEqual(POLICY.errors(files), [])
+        files['AGENTS.md'] += 'é'
+        files['guide.md'] = 'x' * 16384
+        self.assertEqual(len(POLICY.errors(files)), 2)
+
+    def test_links_to_source_folders_and_directory_readmes(self):
+        pages = {'AGENTS.md': '[tests](crates/test)', 'README.md': '[node](bindings/node/)',
+                 'crates/test/example.rs': None, 'bindings/node/README.md': 'Install with npm.'}
+        self.assertEqual(POLICY.errors(pages), [])
