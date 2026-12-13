@@ -475,7 +475,6 @@ fn solve_auto_guillotine(problem: &TwoDProblem, options: &TwoDOptions) -> Result
     }
 }
 
-#[cfg(any(test, feature = "three-d"))]
 pub(crate) use model::ItemInstance2D;
 
 /// Place a list of pre-instanced items onto a single sheet of the given
