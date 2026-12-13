@@ -122,7 +122,6 @@
 
 #[cfg(any(feature = "one-d", feature = "two-d"))]
 mod axis;
-pub mod cut_plan;
 mod error;
 #[cfg(feature = "irregular")]
 pub mod irregular;
@@ -139,7 +138,6 @@ pub mod two_d;
 #[cfg(feature = "three-d")]
 pub mod three_d;
 
-pub use cut_plan::CutPlanError;
 pub use error::{BinPackingError, Result};
 
 /// Ordinary solvers materialize one item per copy, typically in several

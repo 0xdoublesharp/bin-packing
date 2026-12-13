@@ -5,7 +5,7 @@
 use std::cmp::Reverse;
 
 use super::model::gcd;
-use super::{Placement2D, SolverMetrics2D, TwoDOptions, TwoDProblem, TwoDSolution, cut_plan};
+use super::{Placement2D, SolverMetrics2D, TwoDOptions, TwoDProblem, TwoDSolution, geometry};
 use crate::axis::area_u64;
 
 #[cfg(test)]
@@ -405,7 +405,7 @@ fn candidate_with(
             rotated: t.rotated,
         })
         .collect();
-    let guillotine = cut_plan::is_slicing(&placements, width, height);
+    let guillotine = geometry::is_slicing(&placements, width, height);
     if options.guillotine_required && !guillotine {
         return None;
     }
@@ -501,7 +501,7 @@ pub(super) fn pack_one_sheet(
             rotated: t.rotated,
         })
         .collect();
-    if guillotine_required && !cut_plan::is_slicing(&placements, width, height) {
+    if guillotine_required && !geometry::is_slicing(&placements, width, height) {
         return None;
     }
     for part in &mut placements {
@@ -651,7 +651,7 @@ mod tests {
             .to_vec();
         let (solution, _) = candidate(&p, &Default::default()).expect("two strips");
         assert!(solution.guillotine);
-        cut_plan::plan_cuts(&solution, &Default::default()).expect("cut between strips");
+        crate::two_d::geometry::assert_slicing(&solution);
     }
 
     #[test]

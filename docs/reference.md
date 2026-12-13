@@ -67,11 +67,6 @@ Web initialization helpers are additional to the functions below.
 | Function | Native | Combined WASM | 1D WASM | 2D WASM | 3D WASM | Irregular WASM |
 | --- | --- | --- | --- | --- | --- | --- |
 | `lowerBound2d` | Yes | Yes | — | Yes | — | — |
-| `plan1dCuts` | Yes | Yes | Yes | — | — | — |
-| `plan1d_cuts` | Yes | — | — | — | — | — |
-| `plan2dCuts` | Yes | Yes | — | Yes | — | — |
-| `plan2dSawCuts` | Yes | Yes | — | Yes | — | — |
-| `plan2d_cuts` | Yes | — | — | — | — | — |
 | `solve1D` | Yes | — | — | — | — | — |
 | `solve1d` | Yes | Yes | Yes | — | — | — |
 | `solve1dJson` | — | Yes | — | — | — | — |
@@ -80,7 +75,10 @@ Web initialization helpers are additional to the functions below.
 | `solve2D` | Yes | — | — | — | — | — |
 | `solve2d` | Yes | Yes | — | Yes | — | — |
 | `solve2dAdaptive` | Yes | Yes | — | Yes | — | — |
+| `solve2dCandidates` | Yes | Yes | — | Yes | — | — |
 | `solve2dConstrained` | Yes | Yes | — | Yes | — | — |
+| `solve2dGridRefined` | Yes | Yes | — | Yes | — | — |
+| `solve2dIndexed` | Yes | Yes | — | Yes | — | — |
 | `solve2dJson` | — | Yes | — | — | — | — |
 | `solve2dOptimized` | Yes | Yes | — | Yes | — | — |
 | `solve2dRefined` | Yes | Yes | — | Yes | — | — |
@@ -122,6 +120,17 @@ not maximum work limits; see each model guide for bounds.
 }
 ```
 
+### CandidateOptions2D
+
+```json
+{
+  "max_material_cost": null,
+  "max_sheet_count": null,
+  "max_solves": 8,
+  "max_waste_area": null
+}
+```
+
 ### ConstrainedOptions2D
 
 ```json
@@ -139,61 +148,6 @@ not maximum work limits; see each model guide for bounds.
   "beam_width": 8,
   "max_states": 4096,
   "objective": "bin_count"
-}
-```
-
-### CutPlanOptions1D
-
-```json
-{
-  "cut_cost": null,
-  "fence_reset_cost": null,
-  "preset": "chop_saw"
-}
-```
-
-### CutPlanOptions2D
-
-```json
-{
-  "cut_cost": null,
-  "fence_reset_cost": null,
-  "preset": "table_saw",
-  "rotate_cost": null,
-  "tool_up_down_cost": null,
-  "travel_cost": null
-}
-```
-
-### CutPlanPresetCosts
-
-```json
-{
-  "chop_saw": {
-    "cut_cost": 1.0,
-    "fence_reset_cost": 0.3
-  },
-  "cnc_router": {
-    "cut_cost": 1.0,
-    "fence_reset_cost": 0.0,
-    "rotate_cost": 0.0,
-    "tool_up_down_cost": 0.2,
-    "travel_cost": 0.01
-  },
-  "panel_saw": {
-    "cut_cost": 1.0,
-    "fence_reset_cost": 0.3,
-    "rotate_cost": 5.0,
-    "tool_up_down_cost": 0.0,
-    "travel_cost": 0.0
-  },
-  "table_saw": {
-    "cut_cost": 1.0,
-    "fence_reset_cost": 0.5,
-    "rotate_cost": 2.0,
-    "tool_up_down_cost": 0.0,
-    "travel_cost": 0.0
-  }
 }
 ```
 
@@ -248,62 +202,6 @@ not maximum work limits; see each model guide for bounds.
   "objective": "bin_count",
   "packing_max_states": 256,
   "seed": 0
-}
-```
-
-### ReuseOptions2D
-
-```json
-{
-  "max_candidate_solves": 6,
-  "max_future_parts": 256,
-  "max_material_cost": null,
-  "max_sheet_count": null
-}
-```
-
-### SawPlanOptions2D
-
-```json
-{
-  "batch_across_sheets": false,
-  "machine": "table_saw",
-  "min_usable_side": 0,
-  "objective": "weighted_effort",
-  "search": {
-    "baseline_max_states": 20000,
-    "beam_width": 32,
-    "max_states": 4000
-  },
-  "weights": {
-    "cut": 1.0,
-    "handling": 1.0,
-    "initial_setup": 5.0,
-    "rotation": 2.0,
-    "setup_change": 5.0
-  }
-}
-```
-
-### SawSearchLimits2D
-
-```json
-{
-  "baseline_max_states": 20000,
-  "beam_width": 32,
-  "max_states": 4000
-}
-```
-
-### SawWeights2D
-
-```json
-{
-  "cut": 1.0,
-  "handling": 1.0,
-  "initial_setup": 5.0,
-  "rotation": 2.0,
-  "setup_change": 5.0
 }
 ```
 
@@ -362,5 +260,15 @@ not maximum work limits; see each model guide for bounds.
   "min_usable_side": 0,
   "multistart_runs": 12,
   "seed": null
+}
+```
+
+### TwoDRefineOptions
+
+```json
+{
+  "max_attempts": 50000,
+  "max_items": 12,
+  "max_scaled_side": 24
 }
 ```

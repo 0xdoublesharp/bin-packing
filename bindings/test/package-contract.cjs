@@ -266,8 +266,6 @@ function packageContract(api, dimensions=[1,2,3,'irregular']) {
     let extra=0;
     for(let depth=0;depth<135;depth++)extra={nested:extra};
     mustReject(()=>api[`solve${dimension}d`]({toJSON:()=>({...problem,extra})},options),'deep toJSON input must fail',/nesting depth/);
-    if(dimension===1)check(api.plan1dCuts(problem,solution).bar_plans.length===solution.layouts.length,'1D cut plan');
-    if(dimension===2)check(api.plan2dCuts(solution).sheet_plans.length===solution.layouts.length,'2D cut plan');
     const json=api[`solve${dimension}dJson`];
     if(json)check(JSON.stringify(JSON.parse(json(JSON.stringify(problem),JSON.stringify(options))))===JSON.stringify(solution),'JSON/object disagreement');
     results[dimension]=solution;
@@ -285,18 +283,22 @@ function packageContract(api, dimensions=[1,2,3,'irregular']) {
     results.minCost1d=cheap;
   }
   if(dimensions.includes(2)) {
-    const part={name:'a',width:2,height:2,x:0,y:0,rotated:false};
-    for(const placements of [[{...part,x:999}],[part,{...part,x:1,y:1}]]) {
-      const invalid={layouts:[{sheet_name:'s',width:10,height:10,placements}]};
-      for(const preset of ['table_saw','cnc_router']) {
-        mustReject(()=>api.plan2dCuts(invalid,{preset}),'impossible cut layout must fail');
-      }
-    }
     const problem={sheets:[{name:'large',width:1000000,height:1000000}],demands:[{name:'p',width:1,height:1,quantity:1,can_rotate:false}]};
     const solution=api.solve2d(problem,{algorithm:'guillotine'});
     check(solution.total_sum_sq_usable_drop_areas>1e21,'large metric fixture');
-    check(api.plan2dCuts(solution).sheet_plans.length===1,'large solve-to-cut roundtrip');
     const bounded={sheets:[{name:'sheet',width:10,height:10}],demands:[{name:'p',width:5,height:5,quantity:4,can_rotate:false}]};
+    const indexed=api.solve2dIndexed(bounded);
+    check(indexed.copy_indices[0].join(',')==='0,1,2,3','source copies');
+    const layouts=api.solve2dCandidates(bounded,{}, { max_solves: 2 });
+    check(layouts.length>0 && layouts.length<=2 && layouts[0].solution.sheet_count===1,'candidate count');
+    check(api.solve2dCandidates(bounded,{}, {max_sheet_count:0}).length===0,'material ceiling');
+    mustReject(()=>api.solve2dCandidates(bounded,{}, {max_solves:0}),'invalid solve budget');
+    const grid=api.solve2dGridRefined(bounded);
+    results.indexed2d=indexed;
+    results.candidates2d=layouts;
+    results.grid2d=grid;
+    check(grid.refinement.minimum_sheet_count_proven===true,'grid refinement');
+    check(api.solve2dGridRefined(bounded,{}, { max_attempts:0 }).refinement.skip_reason==='zero_budget','grid budget');
     const adaptive=api.solve2dAdaptive(bounded);
     verifySolution(2,bounded,adaptive.solution);
     check(api.lowerBound2d(bounded)===1&&adaptive.lower_bound===1,'count lower bound');

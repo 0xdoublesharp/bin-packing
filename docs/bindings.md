@@ -27,30 +27,28 @@ within one backend/toolchain, and can differ between architectures.
 | Physical staged guillotine tree | `solve2dStaged`, `solve2dStagedOptimized`; [staged cutting](two-d/staged.md) |
 | Upright nesting, stack rules, axles or unloading | `solve3dLoading`, `solve3dLoadingOptimized`; [loading](three-d/loading.md) |
 | Polygons, holes, circles or arcs | `solveIrregular`; [irregular nesting](irregular.md) |
-| Legacy sequence/cost after packing | `plan1dCuts(problem, solution, options?)`, `plan2dCuts(solution, options?)` |
-| Workpiece-aware schedule for an existing layout | `plan2dSawCuts(job, options?)`; [saw planner](two-d/saw-planner.md) |
+| Track duplicate part names or rank several layouts | `solve2dIndexed`, `solve2dCandidates` |
+| Refine a layout on a grid | `solve2dGridRefined` |
+
+For machine schedules and tool-aware CNC routing, use the separate
+`cut-planning` bindings. See the [migration guide](../README.md#cut-plans).
 
 Rust-only bounded entry points such as arc-flow, pattern recombination, mixed
-rotation, bin repair and forecast reuse are documented in the dimension guides.
+rotation and bin repair are documented in the dimension guides.
 They are not algorithm strings accepted by the ordinary JavaScript solvers.
 
-## Linear cuts and an ordered plan
-
-Keep the original problem: the 1D cut planner needs its stock kerf. It omits a
-final separating cut when the last piece exactly exhausts usable stock.
+## Linear cutting stock
 
 <!-- bin-packing:example -->
 ```js
 const assert = require('node:assert/strict');
-const { solve1d, plan1dCuts } = require('@0xdoublesharp/bin-packing');
+const { solve1d } = require('@0xdoublesharp/bin-packing');
 const problem = {
   stock: [{ name: 'bar', length: 10, kerf: 1 }],
   demands: [{ name: 'rail', length: 4, quantity: 2 }],
 };
 const solution = solve1d(problem, { algorithm: 'first_fit_decreasing' });
-const plan = plan1dCuts(problem, solution, { preset: 'chop_saw' });
 assert.equal(solution.stock_count, 1);
-assert.equal(plan.bar_plans[0].num_cuts, 2);
 ```
 
 ## Select valuable demand under limited stock

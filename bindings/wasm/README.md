@@ -115,7 +115,7 @@ the `exports` map, so a single install works everywhere:
 ### Bundler (Vite / webpack / esbuild / Next.js)
 
 ```js
-import { solve1d, solve2d, plan2dCuts } from '@0xdoublesharp/bin-packing-wasm';
+import { solve1d, solve2d } from '@0xdoublesharp/bin-packing-wasm';
 
 const cutList = solve1d(
   {
@@ -130,24 +130,6 @@ const cutList = solve1d(
 
 console.log(cutList.stock_count, cutList.total_waste);
 
-// Generate a cut plan from a finished 2D layout
-const layout = solve2d(
-  {
-    sheets: [{ name: 'plywood', width: 96, height: 48, kerf: 2 }],
-    demands: [
-      { name: 'panel', width: 24, height: 18, quantity: 4, can_rotate: true },
-    ],
-  },
-  { algorithm: 'auto' },
-);
-
-const cutPlan = plan2dCuts(layout, { preset: 'table_saw' });
-
-// cutPlan.total_cost — aggregate cost across all sheets
-// cutPlan.sheet_plans — per-sheet plans; each carries:
-//   .steps        — ordered cut steps (cut, line_cut, rotate, fence_reset, …)
-//   .total_cost   — cost for this sheet
-//   .num_cuts, .num_rotations, .num_fence_resets, .num_tool_ups, .travel_distance
 ```
 
 The bundler target imports its `.wasm` module. Enable WebAssembly ESM support
@@ -221,14 +203,13 @@ setup required.
 <!-- bin-packing:example -->
 ```js
 const assert = require('node:assert/strict');
-const { solve1d, plan1dCuts, version } = require('@0xdoublesharp/bin-packing-wasm/nodejs');
+const { solve1d, version } = require('@0xdoublesharp/bin-packing-wasm/nodejs');
 const problem = {
   stock: [{ name: 'bar', length: 10 }],
   demands: [{ name: 'rail', length: 5, quantity: 2 }],
 };
 const solution = solve1d(problem, { algorithm: 'first_fit_decreasing' });
 assert.equal(solution.stock_count, 1);
-assert.equal(plan1dCuts(problem, solution).bar_plans[0].num_cuts, 1);
 assert.match(version(), /^\d+\.\d+\.\d+$/);
 ```
 
@@ -306,34 +287,15 @@ material.
 
 ## API
 
-### `plan2dCuts(solution, options?)`
+### Indexed layouts and alternatives
 
-```ts
-function plan2dCuts(solution: TwoDSolution, options?: CutPlanOptions2D): CutPlanSolution2D;
-```
+`solve2dIndexed(problem, options?)` preserves stock and demand row indices.
+`solve2dCandidates(problem, options?, limits?)` returns distinct complete
+layouts. By default, a complete baseline caps waste, sheet count and cost.
+For a grid search use `solve2dGridRefined`. The existing `solve2dRefined`
+performs adaptive refinement.
 
-Generates an ordered cut plan for every sheet in a finished `TwoDSolution`.
-Presets (`options.preset`): `table_saw`, `panel_saw`, `cnc_router`.
-
-The returned plan carries per-sheet steps and a `total_cost`. Each entry in
-`sheet_plans` includes an ordered `steps` array and counters for cuts,
-rotations, fence resets, tool ups, and total travel distance.
-
-Throws when `table_saw` or `panel_saw` is used on a non-guillotine layout
-(`NonGuillotineNotCuttable`) or when a cost override is invalid
-(`InvalidOptions`). Use `cnc_router` as the universal fallback for any layout.
-
-### `plan1dCuts(problem, solution, options?)`
-
-```ts
-function plan1dCuts(problem: OneDProblem, solution: OneDSolution, options?: CutPlanOptions1D): CutPlanSolution1D;
-```
-
-Generates an ordered cut plan for every bar in a finished `OneDSolution`.
-Pass the original problem as the first argument so kerf comes from the stock
-definitions. The
-only preset is `chop_saw`. Each `bar_plans` entry carries ordered `steps`
-(`cut` and `fence_reset`) and a `total_cost`.
+Machine scheduling has moved to the separate `cut-planning` package.
 
 ### `solve1d(problem, options?)`
 
@@ -465,13 +427,6 @@ pnpm run build
 # Run the Node smoke test
 pnpm test
 ```
-
-## Workpiece-aware saw jobs
-
-`plan2dSawCuts(job, options?)` is available in combined and `two-d` builds for every
-target. It accepts explicit stock/demand provenance and returns one authoritative
-physical schedule. See [the API and migration guide](https://github.com/0xdoublesharp/bin-packing/blob/v0.7.0/docs/two-d/saw-planner.md).
-After building, run `node ../../examples/saw-planner.mjs wasm` or use `two-d`.
 
 ## License
 

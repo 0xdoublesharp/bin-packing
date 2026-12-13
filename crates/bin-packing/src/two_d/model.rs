@@ -465,7 +465,11 @@ impl FreeBounds {
 }
 
 impl TwoDProblem {
-    pub(crate) fn validate(&self) -> Result<()> {
+    /// Check stock and demand rows without expanding copies.
+    ///
+    /// # Errors
+    /// Returns a packing error for malformed rows or duplicate stock names.
+    pub fn validate(&self) -> Result<()> {
         self.validate_source(false)
     }
 
@@ -859,7 +863,9 @@ impl TwoDSolution {
         })
     }
 
-    pub(crate) fn is_better_than(&self, other: &Self) -> bool {
+    /// Compare two ordinary solver results by the default material ranking.
+    /// Both results must use the same problem and offcut threshold.
+    pub fn is_better_than(&self, other: &Self) -> bool {
         // Lexicographic ranking key:
         //   (unplaced_count, sheet_count, total_waste_area, total_cost,
         //    -max_usable_drop_area, -total_sum_sq_usable_drop_areas)

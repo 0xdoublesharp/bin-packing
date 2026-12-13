@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use arbitrary::{Arbitrary, Unstructured};
 use bin_packing::BinPackingError;
-use bin_packing::cut_plan::CutPlanError;
 use bin_packing::one_d::{
     CutDemand1D, OneDAlgorithm, OneDOptions, OneDProblem, OneDSolution, Stock1D, solve_1d,
 };
@@ -12,7 +11,6 @@ use bin_packing::three_d::{
     Bin3D, BoxDemand3D, RotationMask3D, ThreeDAlgorithm, ThreeDOptions, ThreeDProblem,
     ThreeDSolution, solve_3d,
 };
-use bin_packing::two_d::cut_plan::{CutPlanOptions2D, CutPlanPreset2D, plan_cuts};
 use bin_packing::two_d::{
     Placement2D, RectDemand2D, Sheet2D, TwoDAlgorithm, TwoDOptions, TwoDProblem, TwoDSolution,
     solve_2d,
@@ -90,7 +88,6 @@ struct TwoDSeed {
     beam_width: u8,
     multistart_runs: u8,
     min_usable_side: u8,
-    cut_plan_preset: u8,
 }
 
 #[derive(Debug, Arbitrary)]
@@ -164,14 +161,6 @@ fn map_two_d_algorithm(value: u8) -> TwoDAlgorithm {
         17 => TwoDAlgorithm::BestFitDecreasingHeight,
         18 => TwoDAlgorithm::MultiStart,
         _ => TwoDAlgorithm::RotationSearch,
-    }
-}
-
-fn map_cut_plan_preset(value: u8) -> CutPlanPreset2D {
-    match value % 3 {
-        0 => CutPlanPreset2D::TableSaw,
-        1 => CutPlanPreset2D::PanelSaw,
-        _ => CutPlanPreset2D::CncRouter,
     }
 }
 
@@ -928,7 +917,6 @@ fuzz_target!(|data: &[u8]| {
     let two_d_algorithm = map_two_d_algorithm(two_d.algorithm);
     let two_d_seed_value = two_d.seed;
     let guillotine_required = two_d.guillotine_required;
-    let cut_plan_preset = map_cut_plan_preset(two_d.cut_plan_preset);
     // beam_width must be >= 1 or the solver spins in a degenerate loop — match
     // the `.max(1)` clamp used inside `solve_guillotine`.
     let beam_width = usize::from(two_d.beam_width.max(1)).min(8);
@@ -964,28 +952,11 @@ fuzz_target!(|data: &[u8]| {
                 );
             }
 
-            // Post-condition: cut plan must succeed (or fail with the only
-            // expected error) and, when Ok, must produce a finite total cost.
-            let cut_options = CutPlanOptions2D { preset: cut_plan_preset, ..Default::default() };
-            match plan_cuts(&solution, &cut_options) {
-                Ok(cut_plan) => {
-                    assert!(
-                        cut_plan.total_cost.is_finite(),
-                        "cut_plan.total_cost must be finite, got {}",
-                        cut_plan.total_cost
-                    );
-                }
-                Err(CutPlanError::NonGuillotineNotCuttable { .. }) => {
-                    // Only allowed for single-blade presets; CncRouter must
-                    // always succeed.
-                    assert!(
-                        cut_plan_preset == CutPlanPreset2D::TableSaw
-                            || cut_plan_preset == CutPlanPreset2D::PanelSaw,
-                        "CncRouter should never return NonGuillotineNotCuttable"
-                    );
-                }
-                Err(other) => {
-                    panic!("unexpected cut-plan error: {other:?}");
+            for layout in &solution.layouts {
+                let (w, h) = layout.checked_extent().expect("valid sheet geometry");
+                if solution.guillotine {
+                    let tree = bin_packing::two_d::geometry::slicing_tree(&layout.placements, w, h);
+                    assert!(matches!(tree, Ok(Some(_))), "layout must be separable");
                 }
             }
         }

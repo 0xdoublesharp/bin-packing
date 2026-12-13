@@ -84,20 +84,6 @@ const sheets = solve2d(
   { algorithm: 'auto', guillotine_required: true, min_usable_side: 12 },
 );
 
-// 2D cut plan — generate an ordered cut sequence from a finished layout
-const { plan2dCuts } = require('@0xdoublesharp/bin-packing');
-
-const cutPlan = plan2dCuts(
-  sheets,
-  { preset: 'table_saw' },
-);
-
-// cutPlan.total_cost — aggregate cost for all sheets under the chosen preset
-// cutPlan.sheet_plans — array of per-sheet plans; each carries:
-//   .steps        — ordered array of cut steps (cut, line_cut, rotate, fence_reset, …)
-//   .total_cost   — cost for this sheet
-//   .num_cuts, .num_rotations, .num_fence_resets, .num_tool_ups, .travel_distance
-
 // 3D box packing
 const bins = solve3d(
   {
@@ -187,26 +173,15 @@ material.
 
 ## API
 
-### `plan2dCuts(solution, options?)`
+### Indexed layouts and alternatives
 
-Generates an ordered cut plan for every sheet in a finished `TwoDSolution`.
-Presets: `table_saw`, `panel_saw`, `cnc_router`.
+`solve2dIndexed(problem, options?)` preserves stock and demand row indices.
+`solve2dCandidates(problem, options?, limits?)` returns distinct complete
+layouts. By default, a complete baseline caps waste, sheet count and cost.
+For a grid search use `solve2dGridRefined`. The existing `solve2dRefined`
+performs adaptive refinement.
 
-The returned plan carries per-sheet steps and a `total_cost`. Each sheet plan
-includes an ordered `steps` array and counters for cuts, rotations, fence
-resets, tool ups, and travel distance.
-
-Throws when `table_saw` or `panel_saw` is used on a non-guillotine layout
-(`NonGuillotineNotCuttable`) or when a cost override is invalid
-(`InvalidOptions`). Use `cnc_router` as the universal fallback.
-
-### `plan1dCuts(problem, solution, options?)`
-
-Generates an ordered cut plan for every bar in a finished `OneDSolution`.
-Pass the original problem as the first argument so kerf comes from the stock
-definitions.
-The only preset is `chop_saw`. The returned plan carries per-bar steps
-(`cut` and `fence_reset`) and a `total_cost`.
+Machine scheduling has moved to the separate `cut-planning` package.
 
 ### `solve1d(problem, options?)`
 
@@ -247,14 +222,6 @@ Returns the package version string.
 For browsers, Deno, Cloudflare Workers, or environments without native
 binaries, see
 [`@0xdoublesharp/bin-packing-wasm`](https://www.npmjs.com/package/@0xdoublesharp/bin-packing-wasm).
-
-## Workpiece-aware saw jobs
-
-`plan2dSawCuts(job, options?)` is the opt-in physical planner. Supply the original
-problem, layouts, and explicit stock/demand index maps. It returns one ordered job
-with workpiece ancestry, kerf bands, real settings and measured operation counts.
-See [the API and migration guide](https://github.com/0xdoublesharp/bin-packing/blob/v0.7.0/docs/two-d/saw-planner.md) and run
-`node ../../examples/saw-planner.mjs native` after building this package.
 
 ## License
 

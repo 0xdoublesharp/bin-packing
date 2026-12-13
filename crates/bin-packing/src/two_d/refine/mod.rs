@@ -2,6 +2,7 @@
 mod check;
 mod model;
 mod search;
+use super::model::gcd;
 use super::{Placement2D, SolverMetrics2D, TwoDOptions, TwoDProblem, TwoDSolution, solve_2d};
 use crate::{BinPackingError, Result};
 pub use model::{RefinedSolution2D, RefinementReport2D, RefinementSkipReason2D, TwoDRefineOptions};
@@ -126,11 +127,4 @@ pub fn solve_2d_grid_refined(
             refinement.sheet_count_lower_bound == Some(solution.sheet_count);
     }
     Ok(RefinedSolution2D { solution, refinement })
-}
-
-fn gcd(mut left: u32, mut right: u32) -> u32 {
-    while right != 0 {
-        (left, right) = (right, left % right);
-    }
-    left
 }

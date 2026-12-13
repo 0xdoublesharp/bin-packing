@@ -104,59 +104,6 @@ export interface TwoDSolution {
   metrics: SolverMetrics2D;
 }
 
-// ---------------------------------------------------------------------------
-// Cut planning — 2D
-// ---------------------------------------------------------------------------
-
-export type CutPlanPreset2D = 'table_saw' | 'panel_saw' | 'cnc_router';
-
-export interface CutPlanOptions2D {
-  preset?: CutPlanPreset2D;
-  cut_cost?: number;
-  rotate_cost?: number;
-  fence_reset_cost?: number;
-  tool_up_down_cost?: number;
-  travel_cost?: number;
-}
-
-export interface EffectiveCosts2D {
-  cut_cost: number;
-  rotate_cost: number;
-  fence_reset_cost: number;
-  tool_up_down_cost: number;
-  travel_cost: number;
-}
-
-export type CutAxis = 'vertical' | 'horizontal';
-
-export type CutStep2D =
-  | { kind: 'cut'; axis: CutAxis; position: number }
-  | { kind: 'line_cut'; from_x: number; from_y: number; to_x: number; to_y: number }
-  | { kind: 'rotate' }
-  | { kind: 'fence_reset'; new_position: number }
-  | { kind: 'tool_up' }
-  | { kind: 'tool_down' }
-  | { kind: 'travel'; to_x: number; to_y: number };
-
-export interface SheetCutPlan2D {
-  sheet_name: string;
-  sheet_index_in_solution: number;
-  total_cost: number;
-  num_cuts: number;
-  num_rotations: number;
-  num_fence_resets: number;
-  num_tool_ups: number;
-  travel_distance: number;
-  steps: CutStep2D[];
-}
-
-export interface CutPlanSolution2D {
-  preset: CutPlanPreset2D;
-  effective_costs: EffectiveCosts2D;
-  sheet_plans: SheetCutPlan2D[];
-  total_cost: number;
-}
-
 /**
  * Solve a 2D rectangular bin-packing problem. Accepts a plain JS object and
  * returns the solution as a plain JS object. Throws on validation errors,
@@ -167,128 +114,8 @@ export function solve2d(
   options?: TwoDOptions,
 ): TwoDSolution;
 
-/**
- * Generate a cut plan for a finished 2D solution. Accepts a plain JS object
- * matching the `TwoDSolution` shape and an optional options object. Returns
- * the cut plan as a plain JS object.
- */
-export function plan2dCuts(
-  solution: TwoDSolution,
-  options?: CutPlanOptions2D,
-): CutPlanSolution2D;
-
 /** Return the package version string. */
 export function version(): string;
-
-// Workpiece-aware saw planner, schema version 1.
-/** Geometry only; packing-result layouts are structurally compatible. */
-export interface SawLayout2D {
-  width: number;
-  height: number;
-  placements: Placement2D[];
-}
-/** Explicit source indices are required; names are labels, never identity keys. */
-export interface SawJob2D {
-  problem: TwoDProblem;
-  layouts: SawLayout2D[];
-  stock_indices: number[];
-  demand_indices: number[][];
-}
-export type SawAxis2D = 'vertical' | 'horizontal';
-export type ReferenceEdge2D = 'left' | 'top' | 'right' | 'bottom';
-export type SawMachine2D = 'table_saw' | 'panel_saw';
-export type SawSetupKind2D = 'rip_fence' | 'crosscut_stop' | 'panel_stop';
-export type SawObjective2D = 'fewest_setup_changes' | 'fewest_cuts' | 'weighted_effort';
-export interface SawSetup2D { kind: SawSetupKind2D; distance: number }
-/** Effort units, not time or material price. All weights must be finite, 0 through 1e100. */
-export interface SawWeights2D {
-  cut: number;
-  initial_setup: number;
-  setup_change: number;
-  rotation: number;
-  handling: number;
-}
-export interface SawSearchLimits2D {
-  max_states: number;
-  beam_width: number;
-  baseline_max_states: number;
-}
-export interface SawPlanOptions2D {
-  machine?: SawMachine2D;
-  objective?: SawObjective2D;
-  weights?: Partial<SawWeights2D>;
-  batch_across_sheets?: boolean;
-  search?: Partial<SawSearchLimits2D>;
-  min_usable_side?: number;
-}
-export interface SawRect2D { x: number; y: number; width: number; height: number }
-export interface WorkpieceId2D { sheet_index: number; bounds: SawRect2D }
-export interface PartId2D { sheet_index: number; placement_index: number }
-export interface SawWorkpiece2D {
-  id: WorkpieceId2D;
-  parent: WorkpieceId2D | null;
-  created_by: number | null;
-  finished_part: PartId2D | null;
-  usable_offcut: boolean;
-}
-export interface SawSegment2D { from_x: number; from_y: number; to_x: number; to_y: number }
-export type SawAction2D =
-  | { kind: 'handle' }
-  | { kind: 'rotate'; quarter_turns: number }
-  | { kind: 'setup'; setup: SawSetup2D; initial: boolean }
-  | { kind: 'cut'; axis: SawAxis2D; reference_edge: ReferenceEdge2D; setting: number;
-      kerf: number; kerf_region: SawRect2D; segment: SawSegment2D; children: WorkpieceId2D[] };
-export interface SawOperation2D {
-  id: number;
-  workpiece: WorkpieceId2D;
-  depends_on: number | null;
-  action: SawAction2D;
-}
-export interface SawCounts2D {
-  cuts: number;
-  initial_setups: number;
-  setup_changes: number;
-  rotations: number;
-  handling: number;
-}
-export type SawOptimality2D = 'heuristic' | 'optimal_within_candidate_model';
-export interface SawSearchReport2D {
-  limits: SawSearchLimits2D;
-  baseline_states: number;
-  explored_states: number;
-  budget_exhausted: boolean;
-  beam_pruned: boolean;
-  /** Equivalent future states rejected by operation-count dominance. */
-  dominated_states: number;
-  /** Peak dominance storage in scalar units, at most 65,536. */
-  peak_dominance_units: number;
-  /** Some moves bypassed a full cache without being discarded. */
-  dominance_table_saturated: boolean;
-  optimality: SawOptimality2D;
-  baseline_effort_score: number;
-  baseline_counts: SawCounts2D;
-}
-/** Diagram references, not an independently executable per-sheet plan. */
-export interface SawSheetView2D {
-  sheet_index_in_solution: number;
-  stock_index: number;
-  operation_ids: number[];
-}
-export interface SawPlan2D {
-  schema_version: number;
-  machine: SawMachine2D;
-  objective: SawObjective2D;
-  batch_across_sheets: boolean;
-  operations: SawOperation2D[];
-  workpieces: SawWorkpiece2D[];
-  sheet_views: SawSheetView2D[];
-  counts: SawCounts2D;
-  effective_weights: SawWeights2D;
-  effort_score: number;
-  search: SawSearchReport2D;
-}
-/** Plan a physical saw job. Execute operations in order; sheet views are diagram references. */
-export function plan2dSawCuts(job: SawJob2D, options?: SawPlanOptions2D | null): SawPlan2D;
 
 /** Integer constraints in the sheet's original coordinate frame. */
 export interface Defect2D {
@@ -444,3 +271,40 @@ export type OptimizedSolutionStaged2D = OptimizedSolution<StagedSolution2D, Stag
 /** Construct and independently validate a bounded staged guillotine cut tree. */
 export function solve2dStaged(problem: StagedProblem2D, options?: StagedOptions2D | null): StagedSolution2D;
 export function solve2dStagedOptimized(problem: OptimizationProblemStaged2D, options?: OptimizationOptions | null): OptimizedSolutionStaged2D;
+
+export interface IndexedSolution2D {
+  solution: TwoDSolution;
+  stock_indices: number[];
+  demand_indices: number[][];
+  copy_indices: number[][];
+  unplaced_indices: number[];
+}
+export interface CandidateOptions2D {
+  max_solves?: number;
+  max_sheet_count?: number | null;
+  max_material_cost?: number | null;
+  max_waste_area?: number | null;
+}
+export interface TwoDRefineOptions {
+  max_items?: number;
+  max_scaled_side?: number;
+  max_attempts?: number;
+}
+export type RefinementSkipReason2D = 'multiple_sheet_types' | 'capped_inventory'
+  | 'nonzero_kerf' | 'guillotine_required' | 'too_many_items' | 'grid_too_large'
+  | 'zero_budget' | 'incomplete_baseline';
+export interface RefinementReport2D {
+  baseline_sheet_count: number;
+  attempted_placements: number;
+  sheet_count_lower_bound: number | null;
+  minimum_sheet_count_proven: boolean;
+  budget_exhausted: boolean;
+  skip_reason: RefinementSkipReason2D | null;
+}
+export interface RefinedSolution2D {
+  solution: TwoDSolution;
+  refinement: RefinementReport2D;
+}
+export function solve2dIndexed(problem: TwoDProblem, options?: TwoDOptions | null): IndexedSolution2D;
+export function solve2dCandidates(problem: TwoDProblem, options?: TwoDOptions | null, limits?: CandidateOptions2D | null): IndexedSolution2D[];
+export function solve2dGridRefined(problem: TwoDProblem, options?: TwoDOptions | null, limits?: TwoDRefineOptions | null): RefinedSolution2D;

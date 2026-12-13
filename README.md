@@ -188,87 +188,24 @@ limits. Independent validators check source identity and physical results.
 
 ### Cut plans
 
-After solving, you can generate an ordered cut plan for any `OneDSolution` or
-`TwoDSolution`. The cut planner is a pure post-processor — it reads a finished
-layout and emits a per-bar or per-sheet sequence of `CutStep`s optimized for a
-chosen shop cost model. The solver is not re-run.
+Packing produces layouts, geometric slicing trees, kerf and drop metrics.
+The separate `cut-planning` library consumes these layouts for chop saws,
+table and panel saws, CNC routing and forecast-based offcut reuse.
+This is a breaking change on this development branch. Existing releases
+keep their original APIs.
 
-**Entry points:**
+For a layout with stable stock, demand and copy indices, use
+`two_d::solve_2d_indexed`. To compare different placements, use
+[`two_d::solve_2d_candidates`](docs/two-d/bounded-searches.md#layout-candidates).
+By default, a complete baseline sets ceilings for sheet count, waste area and
+material cost. A caller can rank the remaining layouts by its own criteria.
 
-- `bin_packing::one_d::cut_plan::plan_cuts(&problem, &solution, &options) -> Result<CutPlanSolution1D, CutPlanError>`
-- `bin_packing::two_d::cut_plan::plan_cuts(&solution, &options) -> Result<CutPlanSolution2D, CutPlanError>`
-
-**Presets:** `ChopSaw` in 1D; `TableSaw`, `PanelSaw` and `CncRouter` in 2D.
-The [generated preset costs](docs/reference.md#cutplanpresetcosts) are resolved
-by the actual planning APIs and checked before publication.
-
-Any cost field on the options struct overrides the preset default. Pass
-`..CutPlanOptions2D::default()` to accept all preset defaults.
-
-**Output:**
-
-- `CutPlanSolution1D` — contains `bar_plans: Vec<BarCutPlan1D>` and a
-  solution-level `total_cost`. Each `BarCutPlan1D` carries:
-  - `steps: Vec<CutStep1D>` — ordered `Cut` and `FenceReset` steps.
-  - `total_cost`, `num_cuts`, `num_fence_resets`.
-- `CutPlanSolution2D` — contains `sheet_plans: Vec<SheetCutPlan2D>` and a
-  solution-level `total_cost`. Each `SheetCutPlan2D` carries:
-  - `steps: Vec<CutStep2D>` — ordered `Cut`, `LineCut`, `Rotate`,
-    `FenceReset`, `ToolUp`, `ToolDown`, and `Travel` steps.
-  - `total_cost`, `num_cuts`, `num_rotations`, `num_fence_resets`,
-    `num_tool_ups`, `travel_distance`.
-
-Total cost is the linear sum:
-`num_cuts * cut_cost + num_rotations * rotate_cost + num_fence_resets * fence_reset_cost + num_tool_ups * tool_up_down_cost + travel_distance * travel_cost`.
-
-**Errors (`CutPlanError`, `#[non_exhaustive]`):**
-
-- `NonGuillotineNotCuttable { sheet_name }` — the layout cannot be expressed
-  as a sequence of full guillotine cuts, and the `TableSaw` or `PanelSaw`
-  preset was requested. Switch to `CncRouter` or re-solve with
-  `guillotine_required = true`.
-- `InvalidOptions(String)` — a cost field is negative, `NaN`, or infinite.
-
-**Quick example (Rust):**
-
-```rust
-use bin_packing::two_d::{
-    RectDemand2D, Sheet2D, TwoDAlgorithm, TwoDOptions, TwoDProblem, solve_2d,
-    cut_plan::{CutPlanOptions2D, CutPlanPreset2D, plan_cuts},
-};
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let problem = TwoDProblem {
-        sheets: vec![Sheet2D {
-            name: "plywood".into(),
-            width: 96,
-            height: 48,
-            cost: 1.0,
-            quantity: None,
-            kerf: 2,
-            edge_kerf_relief: false,
-        }],
-        demands: vec![
-            RectDemand2D { name: "panel-a".into(), width: 24, height: 18, quantity: 4, can_rotate: true },
-            RectDemand2D { name: "panel-b".into(), width: 12, height: 12, quantity: 6, can_rotate: true },
-        ],
-    };
-
-    let solution = solve_2d(problem, TwoDOptions { algorithm: TwoDAlgorithm::Auto, guillotine_required: true, ..Default::default() })?;
-
-    let cut_plan = plan_cuts(
-        &solution,
-        &CutPlanOptions2D { preset: CutPlanPreset2D::TableSaw, ..Default::default() },
-    )?;
-
-    println!("total cut plan cost: {}", cut_plan.total_cost);
-    for sheet_plan in &cut_plan.sheet_plans {
-        println!("  {}: {} steps, cost {:.2}", sheet_plan.sheet_name, sheet_plan.steps.len(), sheet_plan.total_cost);
-    }
-
-    Ok(())
-}
-```
+For Rust applications using both libraries, change the dependency to
+`bin-packing = { package = "cut-planning", path = "../cut-planning" }`
+and enable any extra solver features you use. This preserves the previous
+Rust import paths through re-exports. JavaScript applications can keep solver
+imports here and import `plan1dCuts`, `plan2dCuts` and `plan2dSawCuts` from
+the local `@0xdoublesharp/cut-planning` build.
 
 ### Cross-cutting
 

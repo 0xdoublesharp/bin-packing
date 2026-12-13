@@ -35,7 +35,7 @@ The wrapper remains available for ad hoc commands and package installation or as
 
 ```sh
 python3 scripts/scratch.py run --cwd bindings/node pnpm install --frozen-lockfile
-python3 scripts/scratch.py run cargo run -p bin-packing --example saw_planner
+python3 scripts/scratch.py run cargo run -p bin-packing --example doc_reference --all-features
 python3 scripts/scratch.py run --cwd bindings/node npm pack --ignore-scripts
 python3 scripts/scratch.py run sh -c 'cargo test > "$TMPDIR/tests.log" 2>&1'
 ```

@@ -10,10 +10,6 @@
 //! `bin-packing` errors are translated into JavaScript exceptions with the original
 //! error message preserved.
 
-#[cfg(feature = "two-d")]
-#[path = "../../two_d_input.rs"]
-mod two_d_input;
-
 #[cfg(feature = "three-d")]
 #[path = "../../number_input.rs"]
 mod number_input;
@@ -25,7 +21,7 @@ use serde::de::DeserializeOwned;
 use wasm_bindgen::prelude::*;
 
 #[cfg(feature = "one-d")]
-use bin_packing::one_d::{OneDOptions, OneDProblem, OneDSolution, solve_1d};
+use bin_packing::one_d::{OneDOptions, OneDProblem, solve_1d};
 #[cfg(feature = "three-d")]
 use bin_packing::three_d::{ThreeDOptions, ThreeDProblem, solve_3d};
 #[cfg(feature = "two-d")]
@@ -164,50 +160,6 @@ pub fn solve_3d_json(problem_json: &str, options_json: Option<String>) -> Result
     let options = options_from_json::<ThreeDOptions>(options_json.as_deref())?;
     let solution = solve_3d(problem, options).map_err(to_js_error)?;
     serde_json::to_string(&solution).map_err(to_js_error)
-}
-
-/// Generate a cut plan for a finished 1D solution. Accepts a plain JS object
-/// matching the `OneDProblem` shape, a plain JS object matching the
-/// `OneDSolution` shape, and an optional options object. Returns the cut plan
-/// as a plain JS object.
-#[cfg(feature = "one-d")]
-#[wasm_bindgen(js_name = plan1dCuts)]
-pub fn plan_1d_cuts_js(
-    problem: JsValue,
-    solution: JsValue,
-    options: JsValue,
-) -> Result<JsValue, JsError> {
-    use bin_packing::one_d::cut_plan::{CutPlanOptions1D, plan_cuts};
-    let problem = from_js_value::<OneDProblem>(problem, "problem")?;
-    let solution = from_js_value::<OneDSolution>(solution, "solution")?;
-    let options = options_from_js::<CutPlanOptions1D>(options)?;
-    let cut_plan = plan_cuts(&problem, &solution, &options).map_err(to_js_error)?;
-    to_js_value(&cut_plan)
-}
-
-/// Generate a cut plan for a finished 2D solution. Accepts a plain JS object
-/// matching the `TwoDSolution` shape and an optional options object. Returns
-/// the cut plan as a plain JS object.
-#[cfg(feature = "two-d")]
-#[wasm_bindgen(js_name = plan2dCuts)]
-pub fn plan_2d_cuts_js(solution: JsValue, options: JsValue) -> Result<JsValue, JsError> {
-    use bin_packing::two_d::cut_plan::{CutPlanOptions2D, plan_cuts};
-    let solution =
-        from_js_value::<two_d_input::CutSolutionInput>(solution, "solution")?.into_solution();
-    let options = options_from_js::<CutPlanOptions2D>(options)?;
-    let cut_plan = plan_cuts(&solution, &options).map_err(to_js_error)?;
-    to_js_value(&cut_plan)
-}
-
-/// Plan an authoritative workpiece-aware saw job with explicit source indices.
-#[cfg(feature = "two-d")]
-#[wasm_bindgen(js_name = plan2dSawCuts)]
-pub fn plan_2d_saw_cuts_js(job: JsValue, options: JsValue) -> Result<JsValue, JsError> {
-    use bin_packing::two_d::saw_plan::{SawJob2D, SawPlanOptions2D, plan_saw_cuts};
-    let job = from_js_value::<SawJob2D>(job, "job")?;
-    let options = options_from_js::<SawPlanOptions2D>(options)?;
-    let plan = plan_saw_cuts(&job, &options).map_err(to_js_error)?;
-    to_js_value(&plan)
 }
 
 /// Optimize indexed linear profit, material or open dimensions.
@@ -512,4 +464,32 @@ fn options_from_json<T: DeserializeOwned + Default>(input: Option<&str>) -> Resu
 #[cfg(any(feature = "one-d", feature = "two-d", feature = "three-d", feature = "irregular"))]
 fn to_js_error(error: impl std::fmt::Display) -> JsError {
     JsError::new(&error.to_string())
+}
+
+#[cfg(feature = "two-d")]
+#[wasm_bindgen(js_name = solve2dIndexed)]
+pub fn solve_2d_indexed_js(problem: JsValue, options: JsValue) -> Result<JsValue, JsError> {
+    run_solver(problem, options, |p, o| bin_packing::two_d::solve_2d_indexed(&p, o))
+}
+
+#[cfg(feature = "two-d")]
+#[wasm_bindgen(js_name = solve2dCandidates)]
+pub fn solve_2d_candidates_js(
+    problem: JsValue,
+    options: JsValue,
+    limits: JsValue,
+) -> Result<JsValue, JsError> {
+    let limits = options_from_js::<bin_packing::two_d::CandidateOptions2D>(limits)?;
+    run_solver(problem, options, |p, o| bin_packing::two_d::solve_2d_candidates(&p, o, &limits))
+}
+
+#[cfg(feature = "two-d")]
+#[wasm_bindgen(js_name = solve2dGridRefined)]
+pub fn solve_2d_grid_refined_js(
+    problem: JsValue,
+    options: JsValue,
+    limits: JsValue,
+) -> Result<JsValue, JsError> {
+    let limits = options_from_js::<bin_packing::two_d::TwoDRefineOptions>(limits)?;
+    run_solver(problem, options, |p, o| bin_packing::two_d::solve_2d_grid_refined(p, o, limits))
 }

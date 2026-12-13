@@ -81,8 +81,7 @@ pub(super) fn challenger(
 mod tests {
     use super::*;
     use crate::two_d::{
-        RectDemand2D, Sheet2D, bounded_search::validate_solution, cut_plan::plan_cuts, solve_2d,
-        solve_auto_guillotine,
+        RectDemand2D, Sheet2D, bounded_search::validate_solution, solve_2d, solve_auto_guillotine,
     };
 
     #[test]
@@ -155,7 +154,7 @@ mod tests {
             assert_eq!(pattern.algorithm, "slicing_patterns");
             assert_eq!(pattern.sheet_count, 9);
             validate_solution(&p, &pattern).expect("pattern geometry");
-            plan_cuts(&pattern, &Default::default()).expect("pattern cut plan");
+            crate::two_d::geometry::assert_slicing(&pattern);
             for required in [true, false] {
                 let new =
                     solve_2d(p.clone(), TwoDOptions { guillotine_required: required, ..o.clone() })
@@ -175,7 +174,7 @@ mod tests {
                 assert!(new.guillotine && new.unplaced.is_empty());
                 assert_eq!(new.sheet_count, 9);
                 validate_solution(&p, &new).expect("orientation, inventory, kerf and geometry");
-                plan_cuts(&new, &Default::default()).expect("cuttable");
+                crate::two_d::geometry::assert_slicing(&new);
                 assert!(challenger(&p, &o, Some(&new)).is_none());
             }
             p.sheets[0].quantity = Some(9);

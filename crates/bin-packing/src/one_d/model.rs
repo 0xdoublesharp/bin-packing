@@ -227,7 +227,8 @@ pub(crate) struct PackedBin {
 }
 
 impl Stock1D {
-    pub(crate) fn usable_length(&self) -> u32 {
+    /// Length available after removing stock trim.
+    pub fn usable_length(&self) -> u32 {
         self.length.saturating_sub(self.trim)
     }
 
@@ -254,7 +255,11 @@ impl Stock1D {
 }
 
 impl OneDProblem {
-    pub(crate) fn validate(&self) -> Result<()> {
+    /// Check the original stock and demand rows without expanding copies.
+    ///
+    /// # Errors
+    /// Returns a packing error for malformed dimensions, quantities or inventory.
+    pub fn validate(&self) -> Result<()> {
         if self.stock.is_empty() {
             return Err(BinPackingError::InvalidInput(
                 "at least one stock entry is required".to_string(),

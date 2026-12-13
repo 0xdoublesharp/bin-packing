@@ -234,9 +234,7 @@ pub(super) fn challenger(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::two_d::{
-        RectDemand2D, Sheet2D, bounded_search::validate_solution, cut_plan::plan_cuts,
-    };
+    use crate::two_d::{RectDemand2D, Sheet2D, bounded_search::validate_solution};
 
     #[test]
     fn scaled_exact_fills_do_not_lose_the_last_piece_to_rounding() {
@@ -330,7 +328,7 @@ mod tests {
             )
             .expect("solution");
             validate_solution(&p, &s).expect("geometry and inventory");
-            plan_cuts(&s, &Default::default()).expect("slicing");
+            crate::two_d::geometry::assert_slicing(&s);
         }
         let winner = challenger(&p, &Default::default(), None).expect("complete");
         assert!(challenger(&p, &Default::default(), Some(&winner)).is_none());

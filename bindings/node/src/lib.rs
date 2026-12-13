@@ -1,7 +1,3 @@
-#[cfg(feature = "two-d")]
-#[path = "../../two_d_input.rs"]
-mod two_d_input;
-
 #[cfg(feature = "three-d")]
 #[path = "../../number_input.rs"]
 mod number_input;
@@ -152,55 +148,6 @@ pub fn solve3d_constrained(
     serde_json::to_string(&solution).map_err(to_napi_error)
 }
 
-#[napi]
-#[cfg(feature = "one-d")]
-pub fn plan1d_cuts(
-    problem_json: String,
-    solution_json: String,
-    options_json: Option<String>,
-) -> napi::Result<String> {
-    use bin_packing::one_d::cut_plan::{CutPlanOptions1D, plan_cuts};
-    use bin_packing::one_d::{OneDProblem, OneDSolution};
-    let problem = parse_json::<OneDProblem>(&problem_json)?;
-    let solution = parse_json::<OneDSolution>(&solution_json)?;
-    let options = options_json
-        .as_deref()
-        .map(parse_json::<CutPlanOptions1D>)
-        .transpose()?
-        .unwrap_or_default();
-    let cut_plan = plan_cuts(&problem, &solution, &options).map_err(to_napi_error)?;
-    serde_json::to_string(&cut_plan).map_err(to_napi_error)
-}
-
-#[napi]
-#[cfg(feature = "two-d")]
-pub fn plan2d_cuts(solution_json: String, options_json: Option<String>) -> napi::Result<String> {
-    use bin_packing::two_d::cut_plan::{CutPlanOptions2D, plan_cuts};
-    let solution = parse_json::<two_d_input::CutSolutionInput>(&solution_json)?.into_solution();
-    let options = options_json
-        .as_deref()
-        .map(parse_json::<CutPlanOptions2D>)
-        .transpose()?
-        .unwrap_or_default();
-    let cut_plan = plan_cuts(&solution, &options).map_err(to_napi_error)?;
-    serde_json::to_string(&cut_plan).map_err(to_napi_error)
-}
-
-/// Plan a workpiece-aware physical saw schedule from JSON with explicit provenance.
-#[napi]
-#[cfg(feature = "two-d")]
-pub fn plan2d_saw_cuts(job_json: String, options_json: Option<String>) -> napi::Result<String> {
-    use bin_packing::two_d::saw_plan::{SawJob2D, SawPlanOptions2D, plan_saw_cuts};
-    let job = parse_json::<SawJob2D>(&job_json)?;
-    let options = options_json
-        .as_deref()
-        .map(parse_json::<SawPlanOptions2D>)
-        .transpose()?
-        .unwrap_or_default();
-    let plan = plan_saw_cuts(&job, &options).map_err(to_napi_error)?;
-    serde_json::to_string(&plan).map_err(to_napi_error)
-}
-
 /// Optimize source-indexed profit, material or open linear dimensions.
 #[napi]
 #[cfg(feature = "one-d")]
@@ -348,4 +295,44 @@ where
 #[cfg(any(feature = "one-d", feature = "two-d", feature = "three-d", feature = "irregular"))]
 fn to_napi_error(error: impl std::fmt::Display) -> Error {
     Error::from_reason(error.to_string())
+}
+
+#[napi]
+#[cfg(feature = "two-d")]
+pub fn solve2d_indexed(problem: String, options: Option<String>) -> napi::Result<String> {
+    run_solver(&problem, options.as_deref(), |p, o| bin_packing::two_d::solve_2d_indexed(&p, o))
+}
+
+#[napi]
+#[cfg(feature = "two-d")]
+pub fn solve2d_candidates(
+    problem: String,
+    options: Option<String>,
+    limits: Option<String>,
+) -> napi::Result<String> {
+    let limits = limits
+        .as_deref()
+        .map(parse_json::<bin_packing::two_d::CandidateOptions2D>)
+        .transpose()?
+        .unwrap_or_default();
+    run_solver(&problem, options.as_deref(), |p, o| {
+        bin_packing::two_d::solve_2d_candidates(&p, o, &limits)
+    })
+}
+
+#[napi]
+#[cfg(feature = "two-d")]
+pub fn solve2d_grid_refined(
+    problem: String,
+    options: Option<String>,
+    limits: Option<String>,
+) -> napi::Result<String> {
+    let limits = limits
+        .as_deref()
+        .map(parse_json::<bin_packing::two_d::TwoDRefineOptions>)
+        .transpose()?
+        .unwrap_or_default();
+    run_solver(&problem, options.as_deref(), |p, o| {
+        bin_packing::two_d::solve_2d_grid_refined(p, o, limits)
+    })
 }

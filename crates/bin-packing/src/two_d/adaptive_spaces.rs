@@ -1858,10 +1858,7 @@ fn challenge(
 mod tests {
     use super::*;
     use crate::two_d::{
-        RectDemand2D, Sheet2D,
-        bounded_search::validate_solution,
-        cut_plan::{CutPlanOptions2D, plan_cuts},
-        guillotine::solve_guillotine,
+        RectDemand2D, Sheet2D, bounded_search::validate_solution, guillotine::solve_guillotine,
     };
 
     #[test]
@@ -1942,15 +1939,14 @@ mod tests {
         assert_eq!(sol.sheet_count, 2);
         assert!(sol.layouts.iter().all(|l| !l.placements.is_empty()));
         assert!(validate_solution(&problem, &sol).is_ok());
-        let plan = plan_cuts(&sol, &CutPlanOptions2D::default());
-        assert!(plan.is_ok(), "slicing tree layout must produce a valid saw cut plan");
+        crate::two_d::geometry::assert_slicing(&sol);
 
         let mut work = SolverMetrics2D { iterations: 0, explored_states: 0, notes: Vec::new() };
         let guide = best_dff_guide(&problem).expect("single stock");
         let repaired = refine(&problem, &opts, &inc, &guide, &mut work).expect("group repair");
         assert_eq!(repaired.sheet_count, 2);
         validate_solution(&problem, &repaired).expect("all pieces retained");
-        plan_cuts(&repaired, &CutPlanOptions2D::default()).expect("through-cuts");
+        crate::two_d::geometry::assert_slicing(&repaired);
 
         // Give the same job a deliberately weak bound. One sheet is
         // impossible, so both the strict and relaxed attempts must fail.
@@ -2017,7 +2013,7 @@ mod tests {
         assert!(result.unplaced.is_empty() && result.guillotine);
         assert!(work.iterations > 0 && work.explored_states > 0);
         validate_solution(&problem, &result).expect("valid");
-        plan_cuts(&result, &CutPlanOptions2D::default()).expect("through-cuts");
+        crate::two_d::geometry::assert_slicing(&result);
     }
 
     #[test]

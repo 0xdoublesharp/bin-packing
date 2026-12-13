@@ -574,13 +574,7 @@ mod tests {
         .expect("valid solve");
         assert!(result.guillotine);
         assert_eq!(result.sheet_count, 2);
-        assert!(
-            super::super::cut_plan::plan_cuts(
-                &result,
-                &super::super::cut_plan::CutPlanOptions2D::default()
-            )
-            .is_ok()
-        );
+        crate::two_d::geometry::assert_slicing(&result);
     }
 
     #[test]

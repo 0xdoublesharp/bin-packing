@@ -47,10 +47,6 @@ required-features = ["one-d", "two-d", "three-d"]
 [lints]
 workspace = true
 
-[[example]]
-name = "saw_planner"
-required-features = ["two-d"]
-
 [[test]]
 name = "solver_regressions"
 required-features = ["one-d", "two-d", "three-d"]
@@ -58,10 +54,6 @@ required-features = ["one-d", "two-d", "three-d"]
 [[test]]
 name = "lean_certificates"
 required-features = ["one-d", "two-d", "three-d", "irregular"]
-
-[[test]]
-name = "cut_plan_integration"
-required-features = ["one-d", "two-d"]
 
 [[test]]
 name = "consolidation_2d"
@@ -73,10 +65,6 @@ required-features = ["two-d"]
 
 [[test]]
 name = "kerf_2d_regressions"
-required-features = ["two-d"]
-
-[[example]]
-name = "saw_stress"
 required-features = ["two-d"]
 
 [[example]]

@@ -1352,16 +1352,9 @@ proptest! {
 
         assert_valid_2d_solution(&problem, &solution);
 
-        // Cut-plan post-condition: the router preset must succeed on any
-        // valid 2D solution, and total_cost must be finite.
-        let cut_plan = bin_packing::two_d::cut_plan::plan_cuts(
-            &solution,
-            &bin_packing::two_d::cut_plan::CutPlanOptions2D {
-                preset: bin_packing::two_d::cut_plan::CutPlanPreset2D::CncRouter,
-                ..Default::default()
-            },
-        ).expect("CNC router should plan any valid 2D solution");
-        assert!(cut_plan.total_cost.is_finite(), "cut plan total_cost must be finite");
+        for layout in &solution.layouts {
+            assert!(layout.checked_extent().is_ok());
+        }
     }
 }
 

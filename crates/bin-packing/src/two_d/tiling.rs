@@ -380,12 +380,7 @@ pub(super) fn candidate(problem: &TwoDProblem, options: &TwoDOptions) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::two_d::{
-        RectDemand2D, Sheet2D,
-        bounded_search::validate_solution,
-        cut_plan::{CutPlanOptions2D, plan_cuts},
-        solve_2d,
-    };
+    use crate::two_d::{RectDemand2D, Sheet2D, bounded_search::validate_solution, solve_2d};
 
     fn order(w: u32, h: u32, kerf: u32, items: &[(u32, u32, usize)]) -> TwoDProblem {
         TwoDProblem {
@@ -418,7 +413,7 @@ mod tests {
         assert_eq!(sol.sheet_count, count);
         assert!(sol.guillotine && sol.unplaced.is_empty());
         validate_solution(p, &sol).expect("valid geometry and inventory");
-        plan_cuts(&sol, &CutPlanOptions2D::default()).expect("valid cut plan");
+        crate::two_d::geometry::assert_slicing(&sol);
         let auto = solve_2d(p.clone(), opts).expect("Auto");
         assert_eq!(auto.sheet_count, count);
         assert!(auto.unplaced.is_empty());

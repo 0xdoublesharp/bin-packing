@@ -5,7 +5,6 @@
 
 mod arc_flow;
 mod completion;
-pub mod cut_plan;
 mod exact;
 mod exchange;
 mod heuristics;

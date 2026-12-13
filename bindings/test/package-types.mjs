@@ -11,6 +11,9 @@ const base=fileURLToPath(new URL('..',import.meta.url));
 const metadata=JSON.parse(await readFile(join(base,'wasm/package.json'),'utf8'));
 function signatureSource(alias, values) {
   const declarations=[
+    ['indexed2d','solve2dIndexed','TwoDProblem','TwoDOptions','IndexedSolution2D'],
+    ['candidates2d','solve2dCandidates','TwoDProblem','TwoDOptions','IndexedSolution2D[]'],
+    ['grid2d','solve2dGridRefined','TwoDProblem','TwoDOptions','RefinedSolution2D'],
     ['adaptive2d','solve2dAdaptive','TwoDProblem','AdaptiveOptions2D','AdaptiveSolution2D'],
     ['restarted2d','solve2dRestarted','TwoDProblem','AdaptiveOptions2D','AdaptiveSolution2D'],
     ['refined2d','solve2dRefined','TwoDProblem','AdaptiveOptions2D','AdaptiveSolution2D'],
@@ -42,7 +45,6 @@ try {
     source+=`import * as ${alias} from ${JSON.stringify(resolve(base,'wasm',entry.default))};\n`;
     for(const dimension of dimensions.filter(d=>typeof d==='number'))source+=`const ${alias}D${dimension}: ${alias}.${['','OneD','TwoD','ThreeD'][dimension]}Solution = ${JSON.stringify(values[dimension])};\n`;
     if(dimensions.includes(1))source+=`const ${alias}MinCost1D: ${alias}.OneDSolution = ${JSON.stringify(values.minCost1d)};\n`;
-    if(dimensions.includes(2))source+=`function ${alias}SawCounters(report: ${alias}.SawSearchReport2D): [number,number,boolean] { return [report.dominated_states,report.peak_dominance_units,report.dominance_table_saturated]; }\n`;
     if(dimensions.includes(2))source+=`const ${alias}Constrained2D: ${alias}.ConstrainedSolution2D = ${JSON.stringify(values.constrained2d)};\n`;
     if(dimensions.includes(3))source+=`const ${alias}Constrained3D: ${alias}.ConstrainedSolution3D = ${JSON.stringify(values.constrained3d)};\n`;
     if(dimensions.includes('irregular'))source+=`const ${alias}XY: ${alias}.IrregularObjective = 'open_dimension_xy';\n`;
@@ -57,12 +59,11 @@ try {
   const values=packageContract(require('../node'));
   for(const d of [1,2,3])source+=`const Native${d}: Native.${['','OneD','TwoD','ThreeD'][d]}Solution = ${JSON.stringify(values[d])};\n`;
   source+=`const NativeMinCost1D: Native.OneDSolution = ${JSON.stringify(values.minCost1d)};\n`;
-  source+=`function NativeSawCounters(report: Native.SawSearchReport2D): [number,number,boolean] { return [report.dominated_states,report.peak_dominance_units,report.dominance_table_saturated]; }\n`;
   source+=`const NativeConstrained2D: Native.ConstrainedSolution2D = ${JSON.stringify(values.constrained2d)};\nconst NativeConstrained3D: Native.ConstrainedSolution3D = ${JSON.stringify(values.constrained3d)};\n`;
   source+=signatureSource('Native',values);
   const file=join(work,'contract.mts');await writeFile(file,source);
   const args=['--strict','--noEmit','--lib','es2022,dom','--moduleResolution','bundler','--module','esnext',file];
   if(process.argv[2])execFileSync(process.execPath,[resolve(process.argv[2]),...args],{stdio:'inherit'});
   else execFileSync('tsc',args,{stdio:'inherit'});
-  console.log(`Type-checked ${index+1} package declarations against runtime values, saw counters and raw web ABI.`);
+  console.log(`Type-checked ${index+1} package declarations against runtime values and raw web ABI.`);
 } finally {await rm(work,{recursive:true,force:true});}

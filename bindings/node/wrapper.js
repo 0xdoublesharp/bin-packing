@@ -95,22 +95,20 @@ function lowerBound2d(problem) {
   return JSON.parse(native.lowerBound2D(stringify(problem)));
 }
 
-function plan1dCuts(problem, solution, options) {
-  if (!native.plan1DCuts) throw new Error('plan1dCuts is not available in this build (missing one-d feature)');
-  return JSON.parse(native.plan1DCuts(stringify(problem), stringify(solution), options != null ? stringify(options) : undefined));
+function solve2dIndexed(problem, options) {
+  return solveExtended('solve2DIndexed', problem, options);
 }
 
-function plan2dCuts(solution, options) {
-  if (!native.plan2DCuts) throw new Error('plan2dCuts is not available in this build (missing two-d feature)');
-  return JSON.parse(native.plan2DCuts(stringify(solution), options != null ? stringify(options) : undefined));
+function solve2dCandidates(problem, options, limits) {
+  return JSON.parse(native.solve2DCandidates(stringify(problem), stringify(options ?? {}), stringify(limits ?? {})));
 }
 
-function plan2dSawCuts(job, options) {
-  if (!native.plan2DSawCuts) throw new Error('plan2dSawCuts is not available in this build (missing two-d feature)');
-  return JSON.parse(native.plan2DSawCuts(stringify(job), options != null ? stringify(options) : undefined));
+function solve2dGridRefined(problem, options, limits) {
+  return JSON.parse(native.solve2DGridRefined(stringify(problem), stringify(options ?? {}), stringify(limits ?? {})));
 }
 
 module.exports = {
+  solve2dIndexed, solve2dCandidates, solve2dGridRefined,
   solve1dOptimized, solve2dOptimized, solve3dOptimized, solve2dStaged, solve2dStagedOptimized,
   solve3dLoading, solve3dLoadingOptimized, solveIrregular,
   solve1dMinCost,
@@ -120,16 +118,11 @@ module.exports = {
   solve2dRestarted,
   solve2dRefined,
   lowerBound2d,
-  plan2dSawCuts,
   solve1d,
   solve2d,
   solve3d,
   solve1D: solve1d,
   solve2D: solve2d,
   solve3D: solve3d,
-  plan1dCuts,
-  plan2dCuts,
-  plan1d_cuts: plan1dCuts,
-  plan2d_cuts: plan2dCuts,
   version: native.version
 };

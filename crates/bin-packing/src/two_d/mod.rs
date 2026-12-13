@@ -7,10 +7,11 @@ pub mod adaptive;
 mod adaptive_spaces;
 mod bounded_search;
 mod bounds;
+pub mod candidates;
 pub mod constrained;
 mod contour;
-pub mod cut_plan;
 mod drops;
+pub mod geometry;
 mod guillotine;
 mod kerf;
 mod maxrects;
@@ -20,9 +21,7 @@ mod pattern_pool;
 mod patterns;
 mod refine;
 pub(crate) mod regular;
-pub mod reuse;
 mod rotation_search;
-pub mod saw_plan;
 mod shelf;
 mod skyline;
 pub mod staged;
@@ -35,6 +34,9 @@ pub use model::{
 };
 
 pub use bounds::lower_bound_2d;
+pub use candidates::{
+    CandidateOptions2D, IndexedSolution2D, solve_2d_candidates, solve_2d_indexed,
+};
 pub use pattern_pool::solve_2d_recombined;
 pub use refine::{
     RefinedSolution2D, RefinementReport2D, RefinementSkipReason2D, TwoDRefineOptions,

@@ -268,7 +268,7 @@ pub(super) fn candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::two_d::{bounded_search::validate_solution, cut_plan::plan_cuts};
+    use crate::two_d::bounded_search::validate_solution;
 
     fn repeated(width: u32, height: u32, w: u32, h: u32, quantity: usize) -> TwoDProblem {
         TwoDProblem {
@@ -322,7 +322,7 @@ mod tests {
             assert_eq!((solution.sheet_count, solution.total_waste_area), (2, 0));
             assert_eq!(solution.metrics.explored_states, 0);
             validate_solution(&problem, &solution).expect("valid mixed rotations");
-            plan_cuts(&solution, &Default::default()).expect("table saw");
+            crate::two_d::geometry::assert_slicing(&solution);
         }
     }
 

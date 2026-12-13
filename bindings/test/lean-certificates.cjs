@@ -420,38 +420,10 @@ for (const [backend, api] of backends) {
   };
   check(['optimal_3d'], 'solve3d attains the volume bound', fullBin, api.solve3d(fullBin, {}));
 
-  const barPlanOptions = { preset: 'chop_saw', fence_reset_cost: 0.5 };
-  const barPlan = api.plan1dCuts(stock, barResult, barPlanOptions);
-  check(['cut_plan_1d'], 'chop saw with kerf and a remnant',
-    { problem: stock, solution: barResult, options: barPlanOptions }, barPlan);
-
   const sawProblem = staged.packing.problem;
   const sawPacking = api.solve2d(sawProblem, { algorithm: 'guillotine' });
   assert.equal(sawPacking.layouts[0].placements.length, 2);
   check(['optimal_2d'], 'solve2d attains the area bound', sawProblem, sawPacking);
-  for (const options of [
-    { preset: 'table_saw', fence_reset_cost: 0.5 },
-    { preset: 'cnc_router', tool_up_down_cost: 0.25, travel_cost: 0.125 },
-  ]) {
-    const { preset } = options;
-    const plan = api.plan2dCuts(sawPacking, options);
-    const input = { solution: sawPacking, options };
-    assert.ok(plan.sheet_plans[0].num_cuts > 0);
-    check(['cut_plan_2d'], `plan2dCuts ${preset}`, input, plan);
-    if (preset === 'cnc_router') {
-      const forgedPlan = structuredClone(plan);
-      forgedPlan.sheet_plans[0].steps.pop();
-      check(['cut_plan_2d'], 'forged CNC tool path', input, forgedPlan, false);
-    }
-  }
-  const job = {
-    problem: sawProblem, layouts: stagedResult.solution.layouts,
-    stock_indices: stagedResult.stock_indices, demand_indices: stagedResult.demand_indices,
-  };
-  const sawOptions = { machine: 'table_saw' };
-  const sawPlan = api.plan2dSawCuts(job, sawOptions);
-  assert.equal(sawPlan.counts.cuts, 1);
-  check(['saw_plan'], 'workpiece-aware saw schedule from staged packing', { job, options: sawOptions }, sawPlan);
 
   checkOptimizationCases(api, check);
   const irregular = checkIrregularCases(api, check);
@@ -478,9 +450,6 @@ for (const [backend, api] of backends) {
     check(['1d'], 'solve1D alias', stock, api.solve1D(stock, options));
     check(['2d'], 'solve2D alias', sheet, api.solve2D(sheet, { algorithm: 'max_rects' }));
     check(['3d'], 'solve3D alias', gridBin, api.solve3D(gridBin, boxOptions));
-    check(['cut_plan_1d'], 'plan1d_cuts alias', { problem: stock, solution: barResult, options: barPlanOptions },
-      api.plan1d_cuts(stock, barResult, barPlanOptions));
-    check(['cut_plan_2d'], 'plan2d_cuts alias', { solution: sawPacking, options: {} }, api.plan2d_cuts(sawPacking));
     assert.equal(api.version(), require('../node/package.json').version);
   } else {
     for (const [dimension, method, problem, options, expected] of [
