@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use super::super::Contour2D;
 use super::super::geometry::is_rectangle;
+use super::insertion::{self, Piece, Position};
 use super::profile::{self, MAX_BANDS, Profile};
 use super::{
     IrregularObjective, IrregularOptions, IrregularPlacement, IrregularProblem, IrregularSolution,
@@ -102,7 +103,15 @@ pub(super) fn solve(
     if !(unit > 0. && unit.is_finite()) {
         return None;
     }
+    // Skip the contact cache entirely for detailed contours and large jobs.
+    let compact = insertion::eligible(
+        prepared.total_quantity,
+        variants.iter().map(|&(row, angle)| {
+            prepared.orientations[row][angle].geometry.geometry.0[0].exterior().0.len() - 1
+        }),
+    );
     let mut shapes = Vec::new();
+    let mut pieces = Vec::new();
     for (row, angle) in variants {
         let geometry = &prepared.orientations[row][angle].geometry;
         let origin = geometry.bounds.min();
@@ -116,6 +125,9 @@ pub(super) fn solve(
             .collect::<Vec<_>>();
         let shape = Profile::new(row, angle, &points, pitch, unit, gap)?;
         shapes.push(shape);
+        if compact {
+            pieces.push(Piece::new(row, &points, gap));
+        }
     }
     let counts = problem.demands.iter().map(|p| p.quantity).collect::<Vec<_>>();
     let (spent, path) =
@@ -123,18 +135,25 @@ pub(super) fn solve(
     // Keep exact fits first. A decimal contact can round just inside the
     // clearance threshold. On failure only, spread the same origins by a
     // small relative amount. No new fronts are searched, no parts are
-    // scaled and both attempts must pass the original strict validator.
-    let reconstruct = |factor: f64| {
+    // scaled and every attempt must pass the original strict validator.
+    let reconstruct = |steps: &[Position], factor: f64, inset: f64| {
         let mut state = State::new(problem);
         state.usage[0] = 1;
         let mut placements = Vec::with_capacity(path.len());
-        for step in &path {
+        for step in steps {
             let p = &shapes[step.variant];
             let oriented = &prepared.orientations[p.row][p.angle];
             let local = oriented.geometry.bounds.min();
+            let (w, h) = axes(oriented.geometry.bounds.width(), oriented.geometry.bounds.height());
+            let offset = |at: f64, room: f64| {
+                // Move each origin away from its nearest wall. Never
+                // perturb a part that exactly spans the usable dimension.
+                let nudge = inset.min(room.max(0.) * 0.5);
+                if at <= room * 0.5 { at * factor + nudge } else { at * factor - nudge }
+            };
             let (u, v) = axes(
-                start + margin + (unit * step.x as f64) * factor,
-                base + margin + (pitch * step.band as f64) * factor,
+                start + margin + offset(step.x, length - 2. * margin - w),
+                base + margin + offset(step.y, usable - h),
             );
             let (x, y) = (u - local.x, v - local.y);
             let placement = IrregularPlacement {
@@ -157,5 +176,38 @@ pub(super) fn solve(
         validate_prepared(problem, prepared, &result).ok()?;
         Some(result)
     };
-    reconstruct(1.).or_else(|| if gap > 0. { reconstruct(1. + 2f64.powi(-36)) } else { None })
+    let checked = |steps: &[Position]| {
+        // Subtracting an off-origin or rotated corner can move a boundary
+        // contact one ulp outside the permitted stock. Try moving origins
+        // inward, with original geometry and margins.
+        let inset = 64. * f64::EPSILON * (start.abs() + base.abs() + length + height);
+        reconstruct(steps, 1., 0.)
+            .or_else(|| if gap > 0. { reconstruct(steps, 1. + 2f64.powi(-36), 0.) } else { None })
+            .or_else(|| if margin > 0. { reconstruct(steps, 1., inset) } else { None })
+    };
+    let seed = path
+        .iter()
+        .map(|s| Position { variant: s.variant, x: s.x as f64 * unit, y: s.band as f64 * pitch })
+        .collect::<Vec<_>>();
+    let incumbent = checked(&seed);
+    if !compact {
+        return incumbent;
+    }
+    let Some(candidate) = insertion::improve(
+        &pieces,
+        &path,
+        pitch,
+        usable,
+        gap,
+        options.max_states,
+        options.max_candidates_per_item,
+    )
+    .and_then(|s| checked(&s)) else {
+        return incumbent;
+    };
+    let score = |s: &IrregularSolution| axes(s.layouts[0].used_width, s.layouts[0].used_height);
+    match incumbent {
+        Some(old) if score(&old) <= score(&candidate) => Some(old),
+        _ => Some(candidate),
+    }
 }

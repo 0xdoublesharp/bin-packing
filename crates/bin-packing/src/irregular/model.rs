@@ -176,12 +176,13 @@ pub struct IrregularOptions {
     /// Requested material or profit objective.
     pub objective: IrregularObjective,
     /// Maximum improvement probes after ordinary construction. The optional
-    /// strip search uses this as a separate limit on retained fronts.
+    /// strip search applies this limit separately to retained fronts and
+    /// single-part relocation attempts.
     pub max_states: usize,
     /// Maximum retained construction candidates or strip fronts per inventory.
     pub beam_width: usize,
     /// Maximum anchor translations considered per demand/orientation/bin.
-    /// The strip search also caps the number of transverse bands at this value.
+    /// This also caps transverse bands and positions per strip orientation.
     pub max_candidates_per_item: usize,
     /// Largest angular sample gap for non-discrete permitted intervals.
     pub rotation_step_degrees: f64,
@@ -262,7 +263,8 @@ pub struct IrregularSolution {
     /// Whether all demands were placed.
     pub feasible: bool,
     /// Improvement probes after ordinary construction, or the total retained
-    /// nonempty fronts for a strip result. Counts refer to the winning search.
+    /// nonempty fronts for a strip result. This excludes strip joins and
+    /// relocations. Counts refer to the winning search.
     pub explored_states: usize,
     /// Number of geometric probes in greedy baseline construction.
     pub construction_probes: usize,

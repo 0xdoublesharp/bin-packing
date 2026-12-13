@@ -1,5 +1,6 @@
 //! Indexed contact-anchor construction and bounded polygon-aware beam search.
 
+mod insertion;
 mod profile;
 mod strip;
 

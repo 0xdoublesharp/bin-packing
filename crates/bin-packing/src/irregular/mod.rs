@@ -23,13 +23,17 @@ pub fn solve_irregular(
 ///
 /// This opt-in heuristic minimizes one open dimension on rectangular stock.
 /// It builds groups with complementary copy counts and slides their exposed
-/// edges together. A successful candidate is checked against the original
-/// geometry and returned directly. It can use more or less strip than the
+/// edges together. For small orders it also tries moving one part at a time,
+/// allowing the others to slide along the open dimension. It checks both
+/// candidates against the original geometry and keeps the better valid one.
+/// The result can use more or less strip than the
 /// ordinary solver. For a quality comparison, run both and compare complete
 /// layouts using the selected objective.
 ///
 /// The strip path retains up to `beam_width` fronts per copy-count vector
-/// and `max_states` fronts in total. It only returns complete layouts. A miss,
+/// and `max_states` fronts in total. It separately tries at most
+/// `min(max_states, 24 * copies)` relocations for up to 20 copies.
+/// It only returns complete layouts. A miss,
 /// unsupported geometry, or insufficient budget runs the ordinary solver
 /// with its own full limits. [`IrregularSolution::algorithm`] identifies
 /// which method produced the layout.
@@ -210,6 +214,48 @@ mod tests {
             let layout = &result.layouts[0];
             assert_eq!(if vertical { layout.used_height } else { layout.used_width }, 14.);
             assert!(layout.placements.iter().all(|p| p.rotation_degrees == 90. && !p.mirrored));
+        }
+    }
+
+    #[test]
+    fn strip_relocates_tapered_ribs_without_losing_decimal_clearances() {
+        // A half-turn moves the original corner to the far side of the
+        // piece. Subtracting that offset must preserve the 9.525 mm margin.
+        for objective in [IrregularObjective::OpenDimensionX, IrregularObjective::OpenDimensionY] {
+            let vertical = objective == IrregularObjective::OpenDimensionY;
+            let shape = |points: &[(f64, f64)]| {
+                if vertical {
+                    polygon(&points.iter().map(|&(x, y)| (y, x)).collect::<Vec<_>>())
+                } else {
+                    polygon(points)
+                }
+            };
+            let mut stock = bin(shape(&[(0., 0.), (2440., 0.), (2440., 311.), (0., 311.)]));
+            stock.spacing = 9.525;
+            let mut brace = fixed_demand(shape(&[(0., 0.), (120., 0.), (120., 32.), (0., 32.)]), 2);
+            brace.allowed_rotations.push(RotationRange2D { start: 180., end: 180. });
+            let problem = IrregularProblem {
+                bins: vec![stock],
+                demands: vec![
+                    fixed_demand(
+                        shape(&[(0., 0.), (226., 0.), (226., 47.), (32., 166.), (0., 166.)]),
+                        3,
+                    ),
+                    fixed_demand(shape(&[(0., 0.), (173., 0.), (141., 119.), (47., 119.)]), 3),
+                    fixed_demand(shape(&[(0., 0.), (53., 0.), (53., 166.), (0., 47.)]), 3),
+                    brace,
+                ],
+            };
+            let options = IrregularOptions { objective, item_spacing: 6.35, ..Default::default() };
+            let solution = solve_irregular_strip(problem.clone(), options).expect("tapered ribs");
+            assert_eq!(solution.algorithm, "native_irregular_strip");
+            let layout = &solution.layouts[0];
+            assert_eq!(layout.placements.len(), 11);
+            assert!((if vertical { layout.used_height } else { layout.used_width }) < 760.);
+            validate_irregular(&problem, &solution).expect("source clearance");
+            let wire = serde_json::to_vec(&solution).expect("encode ribs");
+            let decoded = serde_json::from_slice(&wire).expect("decode ribs");
+            validate_irregular(&problem, &decoded).expect("clearance after readback");
         }
     }
 
