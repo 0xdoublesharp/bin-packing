@@ -1,5 +1,8 @@
 # Two-sided polygon nesting on a strip
 
+This study describes 𝄪 Kite at `3b676d5`. For the current Rust strip method,
+see the [𝄪 Osprey comparison](2026-12-12-irregular-insertion.md).
+
 𝄪 Kite is a Rust experiment for a rectangular strip with one open dimension.
 It improves the mixed polygon puzzle and often improves on 𝄪 Ibis, the v0.7.0
 contact search. PackingSolver's tree search still uses less total length on

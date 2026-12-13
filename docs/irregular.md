@@ -36,6 +36,11 @@ JSON input models and options reject unknown fields, including nested contours,
 points, and rotation ranges. An unrecognized requested physical rule therefore
 fails deserialization instead of silently taking a default.
 
+If you save layouts as JSON in Rust, enable the `float_roundtrip` feature
+on your own `serde_json` dependency. The validator recomputes extents from
+the original parts and placement coordinates. Rounding just one value on
+readback can change a tight contact or make a reported extent disagree.
+
 Rotations are inclusive intervals in degrees, within `0..=360`. Equal endpoints
 specify discrete rotations. Continuous intervals are sampled at their endpoints,
 midpoint, and equally spaced intermediate angles with a gap no greater than
@@ -151,7 +156,7 @@ heuristic. No result claims global optimality or proves general infeasibility.
 ## Two-sided strip search
 
 The experimental Rust entry point `solve_irregular_strip(problem, options)`
-(𝄪 Kite) targets jobs where a roll or panel has a fixed width and the goal is to
+(𝄪 Osprey) targets jobs where a roll or panel has a fixed width and the goal is to
 use the shortest possible length. Set `IrregularObjective::OpenDimensionX` to
 minimize the X extent or `OpenDimensionY` to minimize the Y extent. Both use
 the original stock limits, spacing, rotations, and reflection permissions.
@@ -161,13 +166,19 @@ the exposed edge in at most 32 bands across the stock, also capped by
 `max_candidates_per_item`. A sloping edge can have different values at the two
 ends of a band. A step can jump between bands. When two groups contain exactly
 the requested copies between them, the largest sum of their opposing edges
-gives the length required by those profiles. The solver rechecks the resulting
-placements against the source geometry. If a positive-clearance layout fails
-that check, the solver retries the same part order and orientations once. It
-increases the distances of placement origins from the usable corner by a
-factor of `1 + 2⁻³⁶`. Dimensions and requested clearances stay fixed. This
-second readback can rescue a rounded contact without exploring extra fronts.
-The original layout is always tried first to preserve exact fits.
+gives the length required by those profiles.
+
+On small orders, the solver then takes out one part at a time and tries
+reinserting it at every position in the order. It samples different rotations
+and positions across the stock. For each choice, the other parts can slide
+along the open dimension. The solver checks the original layout and the best
+alternative against the source geometry and keeps the better valid layout.
+
+To preserve exact fits, each layout is tried first at the computed origins.
+If validation fails with positive item spacing, the solver can spread origins
+by a factor of `1 + 2⁻³⁶` from the usable corner. With positive edge spacing,
+it can also try nudging origins away from their nearest stock edges. Every
+attempt keeps the original shapes and must pass the same clearance checks.
 
 Use this method for at least two pieces with single-component polygon exteriors
 on a rectangle without stock holes or defects. The search treats part holes as
@@ -176,22 +187,31 @@ useful interlocks. It considers at most 32 prepared orientations across all
 demand rows. The product of `quantity + 1` across rows must fit within both
 4,096 and `max_states`. Each copy-count vector can retain up to `beam_width`
 distinct edges, subject to a total limit of `min(max_states, 8192)` nonempty
-edges across both searches.
+edges across the two directions.
+
+Reinsertion runs for up to 20 copies and 256 exterior edges summed over
+the orientations that fit. It tries at most `min(max_states, 24 × copies)`
+moves, separately from the retained edges. Each orientation gets at most
+`min(max_candidates_per_item, 16)` transverse positions. The cache covers
+at most 256 combinations of orientation and position, with at most 1,200
+edges across them. The original profile layout stays eligible even if a
+better arrangement falls outside those limits.
 
 Check `solution.algorithm` to see which path returned the layout.
 
 - `native_irregular_strip` means the search found a complete, validated layout.
   `explored_states` counts retained edges, `construction_probes` is zero, and
-  `search_truncated` is true. Candidate scores and joins do not consume geometry
-  probes. No optimality guarantee follows from the join calculation.
+  `search_truncated` is true. The counters exclude scoring, joins, and
+  relocations. The result has no global optimality guarantee.
 - `native_irregular_contact` means unsupported input, insufficient budget, or a
   missed layout led to the ordinary solver with its full budget. The counters
   cover only the returned search. Elapsed time includes both attempts.
 
 A successful strip layout returns directly. When material matters more than
 latency, run both methods and choose the best complete layout under the same
-objective. The [strip study](experiments/2026-12-12-irregular-strip.md)
-includes two orders where contact search uses less material.
+objective. The [first study](experiments/2026-12-12-irregular-strip.md)
+compares 𝄪 Kite with contact search. The [reinsertion study](experiments/2026-12-12-irregular-insertion.md)
+compares 𝄪 Osprey, 𝄪 Kite, and PackingSolver.
 
 ## Input and work limits
 
