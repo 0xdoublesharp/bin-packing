@@ -71,14 +71,20 @@ fn main() -> HarnessResult<()> {
         return Err("warmups must be 0..=10 and repeats 1..=51".into());
     }
     let variants = match request.dimension.as_str() {
-        "one_d" => {
+        "one_d" | "one_d_count" => {
             let problem =
                 serde_json::from_value::<bin_packing::one_d::OneDProblem>(request.problem)?;
             let options =
                 serde_json::from_value::<bin_packing::one_d::OneDOptions>(request.options)?;
-            vec![measure("min_cost", request.warmups, request.repeats, || {
-                bin_packing::one_d::solve_1d_min_cost(problem.clone(), options.clone())
-            })?]
+            if request.dimension == "one_d_count" {
+                vec![measure("ordinary", request.warmups, request.repeats, || {
+                    bin_packing::one_d::solve_1d(problem.clone(), options.clone())
+                })?]
+            } else {
+                vec![measure("min_cost", request.warmups, request.repeats, || {
+                    bin_packing::one_d::solve_1d_min_cost(problem.clone(), options.clone())
+                })?]
+            }
         }
         "one_d_optimized" => {
             use bin_packing::one_d::optimization::{
@@ -161,6 +167,22 @@ fn main() -> HarnessResult<()> {
             let options = serde_json::from_value::<IrregularOptions>(request.options)?;
             vec![measure("irregular", request.warmups, request.repeats, || {
                 solve(problem.clone(), options.clone())
+            })?]
+        }
+        // The release comparison times one method per process. Running
+        // unrelated searches between samples would change the next sample.
+        "two_d_count" => {
+            let problem: TwoDProblem = serde_json::from_value(request.problem)?;
+            let options: TwoDOptions = serde_json::from_value(request.options)?;
+            vec![measure("ordinary", request.warmups, request.repeats, || {
+                solve_2d(problem.clone(), options.clone())
+            })?]
+        }
+        "three_d_count" => {
+            let problem: ThreeDProblem = serde_json::from_value(request.problem)?;
+            let options: ThreeDOptions = serde_json::from_value(request.options)?;
+            vec![measure("ordinary", request.warmups, request.repeats, || {
+                solve_3d(problem.clone(), options.clone())
             })?]
         }
         "two_d" => {
