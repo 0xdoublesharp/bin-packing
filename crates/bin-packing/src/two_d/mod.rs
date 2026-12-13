@@ -18,6 +18,7 @@ mod model;
 pub mod optimization;
 mod pattern_pool;
 mod patterns;
+mod refine;
 pub(crate) mod regular;
 pub mod reuse;
 mod rotation_search;
@@ -35,6 +36,10 @@ pub use model::{
 
 pub use bounds::lower_bound_2d;
 pub use pattern_pool::solve_2d_recombined;
+pub use refine::{
+    RefinedSolution2D, RefinementReport2D, RefinementSkipReason2D, TwoDRefineOptions,
+    solve_2d_grid_refined,
+};
 
 use crate::Result;
 

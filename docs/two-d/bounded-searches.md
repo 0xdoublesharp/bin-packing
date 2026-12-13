@@ -3,7 +3,22 @@
 These opt-in Rust functions preserve ordinary entry points and are not variants
 of `TwoDAlgorithm` or JavaScript exports. Bounds, candidate restrictions and
 incumbent retention are part of their contracts. Metrics describe work done;
-none of these searches proves unrestricted packing optimality.
+Only bounded grid refinement can prove an unrestricted minimum sheet count on eligible jobs.
+
+## Bounded grid refinement
+
+`two_d::solve_2d_grid_refined(problem, options, limits)` starts with the
+requested solver. For one uncapped stock type, zero kerf and unrestricted
+cuts, it can prove or improve the sheet count on small integer grids.
+Lengths are divided by their common divisor. Search tries all legal
+orientations and grid positions, skipping interchangeable sheets and
+checking each completed placement in the original units. The default
+limits are 12 pieces, 24 cells per axis and 50,000 placement attempts.
+Hard limits are 16 pieces, 32 cells and 200,000 attempts.
+
+The report distinguishes an ineligible job from an exhausted search.
+Exhaustion retains the baseline and any proven lower bound. This search
+is separate from [adaptive through-cut refinement](adaptive.md).
 
 ## Whole-sheet pattern recombination
 

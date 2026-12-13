@@ -24,6 +24,16 @@ pub enum BinPackingError {
     /// The requested solver configuration is not currently supported.
     #[error("unsupported configuration: {0}")]
     Unsupported(String),
+    /// A bounded 2D refinement limit exceeds its hard maximum.
+    #[error("invalid 2D refinement limit {parameter}: {value} exceeds {maximum}")]
+    InvalidRefinementLimit2D {
+        /// Name of the option that exceeds its hard maximum.
+        parameter: &'static str,
+        /// Requested limit.
+        value: usize,
+        /// Largest permitted limit.
+        maximum: usize,
+    },
     /// A 1D demand cannot fit any declared stock entry.
     #[error("no feasible stock can fit demand `{item}` with length {length}")]
     Infeasible1D {
