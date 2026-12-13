@@ -15,7 +15,7 @@ BINARIES = {'baseline': 'old', 'strip': 'new'}
 def sample(width, strip=False, missing=0):
     label = 'native_irregular_strip' if strip else 'native_irregular_contact'
     solution = {'algorithm': label, 'layouts': [{'used_width': width}]}
-    return {'request_sha256': 'same', 'median_internal_seconds': 0.001,
+    return {'request_sha256': 'same', 'median_internal_seconds': 0.001, 'process_seconds_all_samples': 0.005,
             'validated': {'used_width': width, 'feasible': not missing, 'unplaced_quantities': [missing]},
             'full_result': {'variants': [{'result': solution}]}}
 
@@ -50,18 +50,20 @@ class StripBenchmarkTests(unittest.TestCase):
         rows = []
         for ours, missing, theirs in [(4, 0, (1, 1)), (2, 1, (0, 6)), (3, 0, (0, 3))]:
             row, _ = paired(sample(9), sample(ours, True, missing))
-            row['reference'] = {'median_score': theirs, 'median_ms': 20}
+            row['reference'] = {'median_score': theirs, 'median_ms': 20, 'scores': [theirs],
+                                'all_samples_same_quality': True}
             rows.append(row)
         result = BENCH['compare_reference'](rows)
         self.assertEqual([result[k] for k in ('win', 'tie', 'loss', 'paired_jobs')], [1, 1, 1, 1])
         self.assertEqual(result['paired_reference_width'], 3)
 
-    def test_rejected_certificate_excludes_both_sides_of_pair(self):
-        bad, _ = paired(sample(8), sample(5, True))
-        bad['reference'] = {'rejected': 'warmup-0: item clearance violated'}
-        result = BENCH['compare_reference']([bad])
-        self.assertEqual(result['rejected_certificates'], [bad['reference']['rejected']])
-        self.assertEqual(result['win'] + result['tie'] + result['loss'], 0)
+    def test_reference_shortfall_in_one_sample_excludes_the_pair_from_totals(self):
+        row, _ = paired(sample(8), sample(5, True))
+        row['reference'] = {'median_score': (0, 6), 'scores': [(0, 6), (0, 6), (1, 1)],
+                            'median_ms': 20, 'all_samples_same_quality': False}
+        result = BENCH['compare_reference']([row])
+        self.assertEqual(result['variable_quality_jobs'], ['small'])
+        self.assertEqual(result['paired_jobs'], 0)
         self.assertEqual(result['paired_strip_width'], 0)
         self.assertIsNone(result['paired_reference_median_ms'])
 
