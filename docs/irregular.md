@@ -121,7 +121,9 @@ material; `used_height` runs from its bottom bound to the topmost material.
 These values describe cropping from the declared bin origin, not a translation
 of the bin or a separate cut certificate.
 
-Construction orders ordinary demands by decreasing original material area and
+## Contact search
+
+The default `solve_irregular` (𝄪 Ibis) orders ordinary demands by decreasing original material area and
 knapsack demands by decreasing profit density. Count-oriented construction
 prefers stock capacity; cost-oriented construction ranks new stock by cost per
 estimated material capacity. Accepted placements always pass full geometry
@@ -146,6 +148,46 @@ vertices/angles, retained-state limits, or exhausted effort. Its absence is not
 an optimality certificate: contact-based translation enumeration itself is a
 heuristic. No result claims global optimality or proves general infeasibility.
 
+## Two-sided strip search
+
+The experimental Rust entry point `solve_irregular_strip(problem, options)`
+(𝄪 Kite) targets jobs where a roll or panel has a fixed width and the goal is to
+use the shortest possible length. Set `IrregularObjective::OpenDimensionX` to
+minimize the X extent or `OpenDimensionY` to minimize the Y extent. Both use
+the original stock limits, spacing, rotations, and reflection permissions.
+
+The search grows groups of parts inward from opposite ends. Each group stores
+the exposed edge in at most 32 bands across the stock, also capped by
+`max_candidates_per_item`. A sloping edge can have different values at the two
+ends of a band. A step can jump between bands. When two groups contain exactly
+the requested copies between them, the largest sum of their opposing edges
+gives the length required by those profiles. The solver rechecks the resulting
+placements against the source geometry.
+
+Use this method for at least two pieces with single-component polygon exteriors
+on a rectangle without stock holes or defects. The search treats part holes as
+filled and expands the profiles by a square for item clearance. It can miss
+useful interlocks. It considers at most 32 prepared orientations across all
+demand rows. The product of `quantity + 1` across rows must fit within both
+4,096 and `max_states`. Each copy-count vector can retain up to `beam_width`
+distinct edges, subject to a total limit of `min(max_states, 8192)` nonempty
+edges across both searches.
+
+Check `solution.algorithm` to see which path returned the layout.
+
+- `native_irregular_strip` means the search found a complete, validated layout.
+  `explored_states` counts retained edges, `construction_probes` is zero, and
+  `search_truncated` is true. Candidate scores and joins do not consume geometry
+  probes. No optimality guarantee follows from the join calculation.
+- `native_irregular_contact` means unsupported input, insufficient budget, or a
+  missed layout led to the ordinary solver with its full budget. The counters
+  cover only the returned search. Elapsed time includes both attempts.
+
+A successful strip layout returns directly. When material matters more than
+latency, run both methods and choose the best complete layout under the same
+objective. The [strip study](experiments/2026-12-12-irregular-strip.md)
+includes two orders where contact search uses less material.
+
 ## Input and work limits
 
 These limits fail with `InvalidConstraint`; they are not silently clipped.
@@ -165,7 +207,7 @@ These limits fail with `InvalidConstraint`; they are not silently clipped.
 | Angular step | Finite, 0.1–180 degrees |
 | Curve tolerance | Finite, `1e-8..=10000`, also subject to scale/topology rules above |
 | Spacing | Finite, 0–1,000,000 |
-| Improvement probes | `max_states` 0–200,000 |
+| Improvement probes or strip search budget | `max_states` 0–200,000 |
 | Beam width | 1–32 |
 | Translations evaluated per orientation/bin | 1–512 |
 
