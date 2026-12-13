@@ -8,8 +8,9 @@ use std::process::{Command, Stdio};
 use bin_packing::BinPackingError;
 use bin_packing::cut_plan::CutPlanError;
 use bin_packing::irregular::{
-    Contour2D, CurveSegment2D, IrregularBin, IrregularDemand, IrregularOptions, IrregularProblem,
-    Point2D, Polygon2D, RotationRange2D, Shape2D, solve_irregular, validate_irregular,
+    Contour2D, CurveSegment2D, IrregularBin, IrregularDemand, IrregularObjective, IrregularOptions,
+    IrregularProblem, Point2D, Polygon2D, RotationRange2D, Shape2D, solve_irregular,
+    solve_irregular_strip, validate_irregular,
 };
 use bin_packing::one_d::cut_plan::{self as bar_plan, CutPlanOptions1D, CutStep1D};
 use bin_packing::one_d::optimization::{OptimizationOptions, PackingObjective, solve_1d_optimized};
@@ -1644,6 +1645,18 @@ fn polygon_material_cases(cases: &mut Vec<Value>) {
     );
     reject(cases, &valid, "sloped polygons have positive material overlap", |case| {
         case["solution"]["layouts"][0]["placements"][right]["x"] = json!(-0.25);
+    });
+    cases.push(valid);
+
+    // A sloped seam must survive the same JSON handoff used by callers.
+    let options = IrregularOptions { objective: IrregularObjective::OpenDimensionX, ..options };
+    let joined = solve_irregular_strip(problem.clone(), options.clone()).expect("strip fronts");
+    assert_eq!(joined.algorithm, "native_irregular_strip");
+    let input = json!({"source":problem,"options":options});
+    let valid = certificate("irregular_sloped", "two strip fronts interlock", &input, &joined);
+    reject(cases, &valid, "sloped strip crosses seam", |case| {
+        let x = joined.layouts[0].placements[0].x;
+        case["solution"]["layouts"][0]["placements"][0]["x"] = json!(x + 0.25);
     });
     cases.push(valid);
 }

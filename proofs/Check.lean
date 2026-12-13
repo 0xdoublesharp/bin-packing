@@ -8,6 +8,7 @@ import Saw
 import Polygons
 import Orthogonal
 import Sloped
+import Strip
 import Bounds
 import Contour
 import Slicing
@@ -37,6 +38,7 @@ run_cmd do
     `Packing.Orthogonal.cleared_material_disjoint, `Packing.Sloped.separation_between,
     `Packing.Sloped.strip_material_matches_crossings, `Packing.Sloped.fitting_tile_inside_stock,
     `Packing.Sloped.cleared_shapes_disjoint,
+    `Packing.Strip.join_iff, `Packing.Strip.advance_iff,
     `Packing.Optimality.lattice_capacity, `Packing.Optimality.checkOptimalLinear_sound,
     `Packing.Optimality.two_bar_interval, `Packing.Optimality.sheet_lift_valid,
     `Packing.Optimality.Shortfall.bar, `Packing.Optimality.Shortfall.packing,

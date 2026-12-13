@@ -15,6 +15,7 @@ roots = [
   "Polygons",
   "Orthogonal",
   "Sloped",
+  "Strip",
   "Conditional",
   "Contour",
   "Slicing",
