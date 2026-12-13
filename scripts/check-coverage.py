@@ -124,9 +124,9 @@ def test_scope(core):
     return ranges, external
 
 
-def summarize_lcov(text, workspace):
+def summarize_lcov(text, workspace, source_dir='crates/bin-packing/src'):
     """Count unique LCOV source lines and branch outcomes in production library code."""
-    core = (workspace / 'crates/bin-packing/src').resolve()
+    core = (workspace / source_dir).resolve()
     ranges, external = test_scope(core)
     files, seen = [], set()
     for record in text.split('end_of_record'):
@@ -196,17 +196,17 @@ def executable_artifacts(log):
     return sorted(artifacts)
 
 
-def run(command, log, env):
+def run(command, log, env, cwd=None):
     with log.open('w') as output:
-        result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, env=env, check=False)
+        result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, env=env, cwd=cwd, check=False)
     if result.returncode:
         raise RuntimeError(f'command exited {result.returncode}; see {log}')
 
 
-def measure(args):
+def measure(args, workspace=ROOT, source_dir='crates/bin-packing/src', package=None):
     output, target = args.output_dir.resolve(), args.target_dir.resolve()
-    original = Path(os.environ.get('BIN_PACKING_SOURCE', str(ROOT))).resolve()
-    if any(path.is_relative_to(root) for path in [output, target] for root in [ROOT, original]):
+    original = Path(os.environ.get('BIN_PACKING_SOURCE', str(workspace))).resolve()
+    if any(path.is_relative_to(root) for path in [output, target] for root in [workspace, original]):
         raise ValueError('coverage output and target directories must be outside the source checkout')
     if sys.platform == 'darwin':
         scratch = Path('/Volumes/Scratch')
@@ -235,11 +235,11 @@ def measure(args):
     for name in ['llvm-cov', 'llvm-profdata']:
         if not (llvm / name).is_file():
             raise ValueError(f'{name} missing; install llvm-tools for {args.toolchain}')
-    sources = sorted(ROOT.joinpath('crates/bin-packing/src').rglob('*.rs'))
-    before = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
-    command = ['cargo', '+' + args.toolchain, 'test', '--workspace', '--all-targets',
+    sources = sorted(workspace.joinpath(source_dir).rglob('*.rs'))
+    before = {str(path.relative_to(workspace)): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
+    command = ['cargo', '+' + args.toolchain, 'test', *(['-p', package] if package else ['--workspace']), '--all-targets',
                '--all-features', '--locked', '--jobs', str(args.jobs), '--message-format=json']
-    run(command, output / 'tests.log', env)
+    run(command, output / 'tests.log', env, cwd=workspace)
     artifacts = executable_artifacts((output / 'tests.log').read_text())
     raw = sorted(profiles.glob('*.profraw'))
     if not raw:
@@ -247,7 +247,7 @@ def measure(args):
     profile = output / 'coverage.profdata'
     run([str(llvm / 'llvm-profdata'), 'merge', '-sparse', *map(str, raw), '-o', str(profile)], output / 'merge.log', env)
     export = [str(llvm / 'llvm-cov'), 'export', artifacts[0], '--instr-profile=' + str(profile),
-              '--include-filename-regex=' + re.escape(str(ROOT / 'crates/bin-packing/src')) + '/',
+              '--include-filename-regex=' + re.escape(str(workspace / source_dir)) + '/',
               *['--object=' + artifact for artifact in artifacts[1:]]]
     for kind, name in [('lcov', 'coverage.lcov'), ('text', 'coverage.json')]:
         with (output / name).open('w') as data, (output / (name + '.stderr')).open('w') as errors:
@@ -255,8 +255,8 @@ def measure(args):
                                     env=env, check=False)
         if result.returncode:
             raise RuntimeError(f'coverage export exited {result.returncode}; see {output / (name + ".stderr")}')
-    summary = summarize_lcov((output / 'coverage.lcov').read_text(), ROOT)
-    after = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
+    summary = summarize_lcov((output / 'coverage.lcov').read_text(), workspace, source_dir)
+    after = {str(path.relative_to(workspace)): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
     if before != after:
         raise ValueError('Rust library source changed during measurement')
     summary.update({'toolchain': version.strip(), 'command': command, 'objects': artifacts,
