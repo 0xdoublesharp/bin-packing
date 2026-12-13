@@ -120,33 +120,42 @@ pub(super) fn solve(
     let counts = problem.demands.iter().map(|p| p.quantity).collect::<Vec<_>>();
     let (spent, path) =
         profile::build(&shapes, &counts, bands, options.beam_width, options.max_states)?;
-    let mut state = State::new(problem);
-    state.usage[0] = 1;
-    let mut placements = Vec::with_capacity(path.len());
-    for step in path {
-        let p = &shapes[step.variant];
-        let oriented = &prepared.orientations[p.row][p.angle];
-        let local = oriented.geometry.bounds.min();
-        let (u, v) =
-            axes(start + margin + unit * step.x as f64, base + margin + pitch * step.band as f64);
-        let (x, y) = (u - local.x, v - local.y);
-        let placement = IrregularPlacement {
-            demand_index: p.row,
-            x,
-            y,
-            rotation_degrees: oriented.angle,
-            mirrored: oriented.mirrored,
-        };
-        let geometry = Rc::new(transform(&oriented.geometry, 0., false, x, y));
-        placements.push(Placed { placement, geometry });
-        state.counts[p.row] += 1;
-    }
-    state.layouts.push(OpenBin { source: 0, placements });
-    let work = Work { spent, limit: options.max_states, omitted: true };
-    let mut result = finish(problem, prepared, options.clone(), state, work, 0);
-    result.algorithm = STRIP_ALGORITHM.into();
-    // Rounding and envelope approximations are never grounds for accepting a
-    // candidate. A miss here leaves the ordinary solver's budget intact.
-    validate_prepared(problem, prepared, &result).ok()?;
-    Some(result)
+    // Keep exact fits first. A decimal contact can round just inside the
+    // clearance threshold. On failure only, spread the same origins by a
+    // small relative amount. No new fronts are searched, no parts are
+    // scaled and both attempts must pass the original strict validator.
+    let reconstruct = |factor: f64| {
+        let mut state = State::new(problem);
+        state.usage[0] = 1;
+        let mut placements = Vec::with_capacity(path.len());
+        for step in &path {
+            let p = &shapes[step.variant];
+            let oriented = &prepared.orientations[p.row][p.angle];
+            let local = oriented.geometry.bounds.min();
+            let (u, v) = axes(
+                start + margin + (unit * step.x as f64) * factor,
+                base + margin + (pitch * step.band as f64) * factor,
+            );
+            let (x, y) = (u - local.x, v - local.y);
+            let placement = IrregularPlacement {
+                demand_index: p.row,
+                x,
+                y,
+                rotation_degrees: oriented.angle,
+                mirrored: oriented.mirrored,
+            };
+            let geometry = Rc::new(transform(&oriented.geometry, 0., false, x, y));
+            placements.push(Placed { placement, geometry });
+            state.counts[p.row] += 1;
+        }
+        state.layouts.push(OpenBin { source: 0, placements });
+        let work = Work { spent, limit: options.max_states, omitted: true };
+        let mut result = finish(problem, prepared, options.clone(), state, work, 0);
+        result.algorithm = STRIP_ALGORITHM.into();
+        // Rounding and envelope approximations are never grounds for accepting a
+        // candidate. A miss here leaves the ordinary solver's budget intact.
+        validate_prepared(problem, prepared, &result).ok()?;
+        Some(result)
+    };
+    reconstruct(1.).or_else(|| if gap > 0. { reconstruct(1. + 2f64.powi(-36)) } else { None })
 }

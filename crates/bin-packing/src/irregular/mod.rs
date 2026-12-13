@@ -214,6 +214,52 @@ mod tests {
     }
 
     #[test]
+    fn strip_keeps_clearance_on_stepped_brackets() {
+        let mut stock = bin(rectangle(2440., 265.));
+        stock.spacing = 2.;
+        let problem = IrregularProblem {
+            bins: vec![stock],
+            demands: vec![
+                fixed_demand(
+                    polygon(&[
+                        (0., 0.),
+                        (149., 0.),
+                        (149., 44.),
+                        (26., 44.),
+                        (26., 147.),
+                        (0., 147.),
+                    ]),
+                    4,
+                ),
+                fixed_demand(
+                    polygon(&[
+                        (0., 0.),
+                        (105., 0.),
+                        (105., 26.),
+                        (48., 26.),
+                        (48., 70.),
+                        (22., 70.),
+                        (22., 147.),
+                        (0., 147.),
+                    ]),
+                    3,
+                ),
+                fixed_demand(rectangle(74., 44.), 3),
+            ],
+        };
+        let options = IrregularOptions {
+            objective: IrregularObjective::OpenDimensionX,
+            item_spacing: 1.,
+            ..Default::default()
+        };
+        let result = solve_irregular_strip(problem.clone(), options.clone()).expect("brackets");
+        assert_eq!(result.algorithm, "native_irregular_strip");
+        assert_eq!(result.options, options);
+        assert!(result.layouts[0].used_width < 436.001);
+        validate_irregular(&problem, &result).expect("strict clearance");
+    }
+
+    #[test]
     fn strip_fallback_preserves_the_ordinary_budget_and_solution() {
         let base = IrregularProblem {
             bins: vec![bin(rectangle(4., 4.))],
