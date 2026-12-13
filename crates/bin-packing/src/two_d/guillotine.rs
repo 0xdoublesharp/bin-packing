@@ -129,10 +129,7 @@ enum SplitHeuristic {
     MaxAreaSplit,
 }
 
-// Variant names match the canonical MaxRects-style scoring names from the literature
-// (see "A Thousand Ways to Pack the Bin" by Jukka Jylänki). Renaming them to `Area`,
-// `ShortSide`, `LongSide` would lose that terminology, so we silence the nitpick lint.
-#[allow(clippy::enum_variant_names)]
+#[expect(clippy::enum_variant_names, reason = "Match the published scoring strategy names")]
 #[derive(Debug, Clone, Copy)]
 enum GuillotineStrategy {
     BestAreaFit,

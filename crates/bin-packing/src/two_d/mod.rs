@@ -475,6 +475,7 @@ fn solve_auto_guillotine(problem: &TwoDProblem, options: &TwoDOptions) -> Result
     }
 }
 
+#[cfg(any(test, feature = "three-d"))]
 pub(crate) use model::ItemInstance2D;
 
 /// Place a list of pre-instanced items onto a single sheet of the given
@@ -487,9 +488,7 @@ pub(crate) use model::ItemInstance2D;
 /// allowed rotation are silently moved to the returned `unplaced` list
 /// rather than producing an error. The caller is responsible for the
 /// outer-level validation.
-// Consumed by the Task 8/9/10 layer/wall/column 3D solvers; kept live
-// here via the regression tests in this module.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "three-d"))]
 pub(crate) fn place_into_sheet(
     items: &[ItemInstance2D],
     sheet_width: u32,

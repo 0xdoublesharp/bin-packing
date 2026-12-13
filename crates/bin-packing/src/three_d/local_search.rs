@@ -685,7 +685,6 @@ fn try_swap_once(
     None
 }
 
-#[allow(clippy::too_many_arguments)] // Internal helper: explicit indices keep the caller readable.
 fn try_apply_swap(
     working: &mut WorkingState,
     problem: &ThreeDProblem,

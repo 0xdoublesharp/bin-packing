@@ -117,7 +117,9 @@
 //! ```
 
 #![forbid(unsafe_code)]
-#![warn(missing_docs)]
+#![deny(missing_docs, missing_debug_implementations, unused_must_use)]
+#![deny(clippy::allow_attributes, clippy::let_underscore_untyped)]
+#![cfg_attr(not(test), deny(clippy::expect_used, clippy::panic))]
 #![deny(rustdoc::broken_intra_doc_links)]
 
 #[cfg(any(feature = "one-d", feature = "two-d"))]

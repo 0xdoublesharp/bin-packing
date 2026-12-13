@@ -55,10 +55,10 @@ struct NewSheetCandidate {
     cost: f64,
 }
 
-// Variant names match the canonical shelf-packing strategy names (Next-Fit, First-Fit,
-// Best-Fit decreasing height). Renaming them to `Next`, `First`, `Best` would lose the
-// link to the algorithm literature, so we silence the nitpick lint.
-#[allow(clippy::enum_variant_names)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "Use the conventional next-fit, first-fit and best-fit names"
+)]
 #[derive(Debug, Clone, Copy)]
 enum ShelfStrategy {
     NextFit,

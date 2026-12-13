@@ -50,7 +50,10 @@ pub(crate) fn placements_overlap(a: &Placement3D, b: &Placement3D) -> bool {
 
 /// Whether a candidate placement at `(x, y, z)` with the given extents fits
 /// inside the bin and does not overlap any element of `placed`.
-#[allow(clippy::too_many_arguments)] // Spec API: caller passes bin extents and candidate extents explicitly.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Placement checks need all three axes and explicit bin bounds"
+)]
 pub(crate) fn placement_feasible(
     x: u32,
     y: u32,

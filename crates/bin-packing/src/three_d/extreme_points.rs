@@ -583,7 +583,10 @@ fn place_item_multi_bin(
 
 /// Score a candidate placement under `scoring`. All results are normalised
 /// to "lower is better".
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Score candidate coordinates and dimensions alongside the current bin"
+)]
 fn score_candidate(
     scoring: ExtremePointsScoring,
     bin: &Bin3D,
@@ -640,7 +643,10 @@ fn score_candidate(
 /// immediately outside it. Positive-area overlap of their contact patches
 /// would therefore imply positive-volume overlap of the neighbours.
 /// Consequently, the sum of patch areas is exactly their union area.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Score candidate coordinates and dimensions alongside the current bin"
+)]
 fn contact_point_score(
     bin: &Bin3D,
     placements: &[Placement3D],

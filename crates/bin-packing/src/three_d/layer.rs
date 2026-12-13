@@ -813,27 +813,23 @@ mod tests {
                 allowed_rotations: RotationMask3D::ALL,
             }],
         };
-        type Solver = fn(&ThreeDProblem, &ThreeDOptions) -> Result<ThreeDSolution>;
-        let cases: [(&str, Solver); 5] = [
-            ("layer_building", solve_layer_building),
-            ("layer_building_max_rects", solve_layer_building_max_rects),
-            ("layer_building_skyline", solve_layer_building_skyline),
-            ("layer_building_guillotine", solve_layer_building_guillotine),
-            ("layer_building_shelf", solve_layer_building_shelf),
+        let cases = [
+            ("layer_building", ThreeDAlgorithm::LayerBuilding),
+            ("layer_building_max_rects", ThreeDAlgorithm::LayerBuildingMaxRects),
+            ("layer_building_skyline", ThreeDAlgorithm::LayerBuildingSkyline),
+            ("layer_building_guillotine", ThreeDAlgorithm::LayerBuildingGuillotine),
+            ("layer_building_shelf", ThreeDAlgorithm::LayerBuildingShelf),
         ];
-        for (expected_name, solver) in cases {
-            let solution =
-                solver(&problem, &ThreeDOptions::default()).expect("solve layer variant");
+        for (expected_name, algorithm) in cases {
+            let solution = crate::three_d::solve_3d(
+                problem.clone(),
+                ThreeDOptions { algorithm, ..Default::default() },
+            )
+            .expect("dispatch layer variant");
             assert_eq!(solution.algorithm, expected_name);
             assert!(solution.unplaced.is_empty(), "{expected_name}");
             assert!(solution.bin_count >= 1, "{expected_name}");
         }
-        // Keep the dispatch-aware enum honest by touching every variant.
-        let _ = ThreeDAlgorithm::LayerBuilding;
-        let _ = ThreeDAlgorithm::LayerBuildingMaxRects;
-        let _ = ThreeDAlgorithm::LayerBuildingSkyline;
-        let _ = ThreeDAlgorithm::LayerBuildingGuillotine;
-        let _ = ThreeDAlgorithm::LayerBuildingShelf;
     }
 
     #[test]
