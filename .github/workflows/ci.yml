@@ -210,8 +210,24 @@ jobs:
           mode: trim
           budget: 4GiB
 
+  release-graphics:
+    name: Verify release figures
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+      - name: Check figures before starting the native release matrix
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: python3 -B scripts/release_graphics.py --check-release "$RELEASE_TAG"
+
   node-native-release:
     name: Build Node native ${{ matrix.target }}
+    needs: release-graphics
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     strategy:
@@ -319,6 +335,9 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Recheck the figures in the checkout used for publication
+        run: python3 -B scripts/release_graphics.py --check-release "$RELEASE_TAG"
 
       - name: Install Rust toolchain
         run: rustup show
@@ -429,4 +448,8 @@ jobs:
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           body_path: docs/releases/${{ env.RELEASE_TAG }}.md
+          files: |
+            docs/benchmark-material.svg
+            docs/benchmark-speed.svg
+          fail_on_unmatched_files: true
           generate_release_notes: true

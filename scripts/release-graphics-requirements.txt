@@ -1,0 +1,6 @@
+# CPython 3.12 wheels for macOS and Linux, arm64 and x86_64.
+packingsolver==0.1.1422 \
+    --hash=sha256:68855fe8dc721ce4f72e7c79b069818a7041d48ac6cdc6be2fe0b7bef4fb472a \
+    --hash=sha256:4651a0180bd1e606d5522ee59b0aeaed6f09b34e9bd91ac253f6ba18f8773157 \
+    --hash=sha256:bd0b598fe2b1097d46a92fe0996f5976fd8ed5016a863798444e35db50de15c2 \
+    --hash=sha256:602313af57d5351a217cbd4bacc6ab5a2917c85cabafe0dc0e5945e71c021db3

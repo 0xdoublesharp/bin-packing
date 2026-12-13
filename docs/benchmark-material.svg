@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 358" role="img" aria-labelledby="title details" font-family="Arial, Helvetica, sans-serif">
+<!-- v0.7.0 dev e2bce3ce862a1f0cbe8ef0ad07902fab6207f0689a4bfa6bcc305549dd6026ce -->
+<title id="title">Who used less material?</title>
+<desc id="details">𝄪 Harrier (Bars), 24/24 paired. Incomplete jobs: ours 0, reference 0. Wins 0, ties 24, losses 0. Total 447 vs 447. 𝄪 Kestrel (Sheets), 23/24 paired. Incomplete jobs: ours 0, reference 1. Wins 2, ties 20, losses 1. Total 128 vs 129. 𝄪 Condor (Bins), 22/22 paired. Incomplete jobs: ours 0, reference 0. Wins 1, ties 20, losses 1. Total 54 vs 54. 𝄪 Osprey (Strip · m), 36/36 paired. Incomplete jobs: ours 0, reference 0. Wins 17, ties 5, losses 14. Total 20.378 vs 20.395.</desc>
+<rect x="0.00" y="0" width="960.00" height="358" rx="16" fill="#f7fafc"/>
+<text x="24" y="37" font-size="26" font-weight="700" fill="#102a43" text-anchor="start">Who used less material?</text>
+<text x="936" y="36" font-size="17" font-weight="400" fill="#425972" text-anchor="end">Jobs by result   ·   Lower totals win</text>
+<text x="24" y="80" font-size="16" font-weight="400" fill="#425972" text-anchor="start">Our solver</text>
+<text x="199" y="80" font-size="16" font-weight="400" fill="#425972" text-anchor="middle">Paired</text>
+<rect x="260.00" y="68" width="12.00" height="12" rx="2" fill="#007565"/>
+<text x="278" y="80" font-size="16" font-weight="400" fill="#425972" text-anchor="start">We used less</text>
+<rect x="400.00" y="68" width="12.00" height="12" rx="2" fill="#ccd9e5"/>
+<text x="418" y="80" font-size="16" font-weight="400" fill="#425972" text-anchor="start">Same</text>
+<rect x="484.00" y="68" width="12.00" height="12" rx="2" fill="#b74415"/>
+<text x="502" y="80" font-size="16" font-weight="400" fill="#425972" text-anchor="start">They used less</text>
+<text x="715" y="80" font-size="16" font-weight="400" fill="#425972" text-anchor="end">Ours</text>
+<text x="860" y="80" font-size="16" font-weight="400" fill="#425972" text-anchor="end">PackingSolver</text>
+<rect x="24.00" y="93" width="912.00" height="1" rx="0" fill="#d9e2ec"/>
+<path transform="translate(24 103)" fill="#007565" d="M0 0H5V3L8 6L11 3V0H16V5H13L10 8L13 11H16V16H11V13L8 10L5 13V16H0V11H3L6 8L3 5H0Z"/>
+<text x="49" y="117" font-size="19" font-weight="700" fill="#102a43" text-anchor="start">Harrier</text>
+<text x="199" y="122" font-size="17" font-weight="400" fill="#425972" text-anchor="middle">24/24</text>
+<text x="24" y="136" font-size="14" font-weight="400" fill="#425972" text-anchor="start">0 / 24 / 0</text>
+<rect x="260.00" y="103" width="365.00" height="24" rx="0" fill="#ccd9e5"/>
+<text x="715" y="122" font-size="19" font-weight="700" fill="#102a43" text-anchor="end">447</text>
+<text x="860" y="122" font-size="19" font-weight="700" fill="#102a43" text-anchor="end">447</text>
+<text x="875" y="121" font-size="15" font-weight="400" fill="#425972" text-anchor="start">Bars</text>
+<rect x="24.00" y="146" width="912.00" height="1" rx="0" fill="#d9e2ec"/>
+<path transform="translate(24 156)" fill="#007565" d="M0 0H5V3L8 6L11 3V0H16V5H13L10 8L13 11H16V16H11V13L8 10L5 13V16H0V11H3L6 8L3 5H0Z"/>
+<text x="49" y="170" font-size="19" font-weight="700" fill="#102a43" text-anchor="start">Kestrel</text>
+<text x="199" y="175" font-size="17" font-weight="400" fill="#425972" text-anchor="middle">23/24</text>
+<text x="24" y="189" font-size="14" font-weight="400" fill="#425972" text-anchor="start">2 / 20 / 1</text>
+<rect x="260.00" y="156" width="31.74" height="24" rx="0" fill="#007565"/>
+<rect x="291.74" y="156" width="317.39" height="24" rx="0" fill="#ccd9e5"/>
+<rect x="609.13" y="156" width="15.87" height="24" rx="0" fill="#b74415"/>
+<text x="715" y="175" font-size="19" font-weight="700" fill="#102a43" text-anchor="end">128</text>
+<text x="860" y="175" font-size="19" font-weight="700" fill="#102a43" text-anchor="end">129</text>
+<text x="875" y="174" font-size="15" font-weight="400" fill="#425972" text-anchor="start">Sheets</text>
+<rect x="24.00" y="199" width="912.00" height="1" rx="0" fill="#d9e2ec"/>
+<path transform="translate(24 209)" fill="#007565" d="M0 0H5V3L8 6L11 3V0H16V5H13L10 8L13 11H16V16H11V13L8 10L5 13V16H0V11H3L6 8L3 5H0Z"/>
+<text x="49" y="223" font-size="19" font-weight="700" fill="#102a43" text-anchor="start">Condor</text>
+<text x="199" y="228" font-size="17" font-weight="400" fill="#425972" text-anchor="middle">22/22</text>
+<text x="24" y="242" font-size="14" font-weight="400" fill="#425972" text-anchor="start">1 / 20 / 1</text>
+<rect x="260.00" y="209" width="16.59" height="24" rx="0" fill="#007565"/>
+<rect x="276.59" y="209" width="331.82" height="24" rx="0" fill="#ccd9e5"/>
+<rect x="608.41" y="209" width="16.59" height="24" rx="0" fill="#b74415"/>
+<text x="715" y="228" font-size="19" font-weight="700" fill="#102a43" text-anchor="end">54</text>
+<text x="860" y="228" font-size="19" font-weight="700" fill="#102a43" text-anchor="end">54</text>
+<text x="875" y="227" font-size="15" font-weight="400" fill="#425972" text-anchor="start">Bins</text>
+<rect x="24.00" y="252" width="912.00" height="1" rx="0" fill="#d9e2ec"/>
+<path transform="translate(24 262)" fill="#007565" d="M0 0H5V3L8 6L11 3V0H16V5H13L10 8L13 11H16V16H11V13L8 10L5 13V16H0V11H3L6 8L3 5H0Z"/>
+<text x="49" y="276" font-size="19" font-weight="700" fill="#102a43" text-anchor="start">Osprey</text>
+<text x="199" y="281" font-size="17" font-weight="400" fill="#425972" text-anchor="middle">36/36</text>
+<text x="24" y="295" font-size="14" font-weight="400" fill="#425972" text-anchor="start">17 / 5 / 14</text>
+<rect x="260.00" y="262" width="172.36" height="24" rx="0" fill="#007565"/>
+<rect x="432.36" y="262" width="50.69" height="24" rx="0" fill="#ccd9e5"/>
+<rect x="483.06" y="262" width="141.94" height="24" rx="0" fill="#b74415"/>
+<text x="715" y="281" font-size="19" font-weight="700" fill="#102a43" text-anchor="end">20.378</text>
+<text x="860" y="281" font-size="19" font-weight="700" fill="#102a43" text-anchor="end">20.395</text>
+<text x="875" y="280" font-size="15" font-weight="400" fill="#425972" text-anchor="start">Strip · m</text>
+<rect x="24.00" y="306" width="912.00" height="1" rx="0" fill="#d9e2ec"/>
+<text x="24" y="337" font-size="16" font-weight="400" fill="#425972" text-anchor="start">v0.7.0 dev   /   PackingSolver 0.1.1422   /   Apple M2 Max</text>
+<text x="936" y="337" font-size="16" font-weight="400" fill="#425972" text-anchor="end">Incomplete jobs · Ours 0 / PackingSolver 1</text>
+</svg>

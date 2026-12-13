@@ -20,6 +20,12 @@ published Rust API documentation independently after crates.io ingestion.
    facts with `python3 -B scripts/check-docs.py --write`. Review its diff, update
    runnable examples and resolve source/doc disagreements. See
    [documentation maintenance](documentation.md).
+5. The same documentation command measures both libraries and regenerates
+   the two README figures when the version, solver, or benchmark changes.
+   Run it on an otherwise quiet Mac or Linux machine with Rust, Python 3.11+
+   and `uv`. The runner uses an isolated Python 3.12 environment and a pinned
+   PackingSolver wheel. Review and include both `docs/benchmark-*.svg` files
+   with the release changes. See [benchmark maintenance](benchmarks.md#refreshing-the-figures).
 
 ## Verify before tagging
 
@@ -29,9 +35,17 @@ Use the Scratch wrapper for all disposable work when local storage is configured
 ./scripts/check-quality.sh
 ./scripts/check-features.sh
 ./scripts/check-bindings.sh
+python3 -B scripts/release_graphics.py --check-release "vVERSION"
 python3 scripts/scratch.py run cargo package -p bin-packing --locked
 git diff --check
 ```
+
+Replace `vVERSION` with the tag being prepared. For a new, untagged version,
+`check-docs.py --write` runs a fresh comparison even if you already measured
+a development snapshot for that version. To force a fresh release run, use
+`python3 -B scripts/release_graphics.py --refresh`. Include both SVGs in the
+release commit. CI checks them before the native release matrix starts and
+again in the publish checkout. It attaches both figures to the GitHub release.
 
 The package command verifies the actual crate archive without publishing. Binding
 checks rebuild native and all configured WASM variants, verify tarballs,

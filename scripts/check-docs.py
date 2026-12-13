@@ -278,6 +278,11 @@ def main():
             parser.error('Run --write and --rust-examples separately')
         return subprocess.run([sys.executable, '-B', 'scripts/scratch.py', 'run',
                                sys.executable, '-B', 'scripts/check-docs.py', '--rust-examples'], cwd=ROOT, check=False).returncode
+    if args.write:
+        # Compare on the release author's machine, outside the CI publishing
+        # job. Unchanged figures require neither a compiler nor a network call.
+        subprocess.run([sys.executable, '-B', 'scripts/release_graphics.py', '--if-needed'],
+                       cwd=ROOT, check=True)
     stale = []
     for path, expected in generated_files(ROOT, rust_defaults(ROOT)).items():
         actual = path.read_text() if path.exists() else ''

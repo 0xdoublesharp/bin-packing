@@ -30,6 +30,25 @@ compares sheet count and solve time across search budgets and other solvers.
 - Lean 4 proofs: [proofs/](proofs/) — machine-checked packing, cutting, loading,
   irregular geometry, bound, optimization, and MIR refinement proofs.
 
+## Packing quality and speed
+
+We run both libraries on the same computer using 106 fixed jobs. The 𝄪
+marks our solvers. The first chart shows how often we used less, the
+same, or more material. The totals include only jobs both solvers finished.
+
+![Material use on bars, rectangular sheets, boxes, and irregular strips compared with PackingSolver](docs/benchmark-material.svg)
+
+For speed at the same material use, read the **equal material** column.
+A ratio of 2× means our solve took half the time. A ratio of 0.5× means
+PackingSolver took half the time. The ratios can change with the CPU,
+order mix, and search settings. Both timers run until the solver returns.
+A solver can [report a matching layout much earlier](docs/experiments/2026-12-13-packing-techniques.md#how-much-of-the-3d-speed-gap-comes-from-stopping-early).
+
+![Paired solve speed against PackingSolver for all complete jobs and for equal material use](docs/benchmark-speed.svg)
+
+See the [workloads and scoring rules](docs/benchmarks.md) and
+[how the algorithms work](docs/experiments/2026-12-13-packing-techniques.md).
+
 ## Features
 
 Version 0.7.0 adds two ways to spend more time looking for a smaller sheet

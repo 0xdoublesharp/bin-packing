@@ -10,6 +10,10 @@ For a quick feature tour or a Getting Started guide, see the top-level
 [README](../README.md). For API reference, use `cargo doc --open` or
 [docs.rs/bin-packing](https://docs.rs/bin-packing).
 
+See the [same-machine benchmarks](benchmarks.md) for comparisons with
+PackingSolver and the [packing techniques report](experiments/2026-12-13-packing-techniques.md)
+for examples of how the library saves material and proves minimum counts.
+
 ## Layout
 
 - **[one-d/](one-d/)** — one-dimensional cutting stock (linear bar / pipe
