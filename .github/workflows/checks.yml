@@ -1,0 +1,196 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+    inputs:
+      artifacts:
+        type: boolean
+        default: false
+      revision:
+        type: string
+        required: true
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  DOCS_PLAYWRIGHT_VERSION: "1.66.0"
+  DOCS_TYPESCRIPT_VERSION: "7.0.2"
+  NODE_VERSION: "26"
+
+jobs:
+  rust:
+    name: Quality gate
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Configure Cargo Steward wrapper
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [[ -n "${RUSTC_WRAPPER:-}" && "$RUSTC_WRAPPER" != cargo-steward ]]; then
+            printf 'CARGO_STEWARD_INNER=%s\n' "$RUSTC_WRAPPER" >> "$GITHUB_ENV"
+          fi
+          echo "RUSTC_WRAPPER=cargo-steward" >> "$GITHUB_ENV"
+      - name: Track Cargo build cache
+        if: runner.os != 'Windows'
+        uses: 0xdoublesharp/cargo-steward@v0.2.7
+        with:
+          mode: start
+      - name: Install repo quality tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: taplo-cli,typos-cli
+
+      - name: Run repo quality gate
+        run: ./scripts/check-quality.sh
+
+      - name: Check feature combinations and fuzz project
+        run: ./scripts/check-features.sh
+      - name: Trim Cargo build cache
+        if: runner.os != 'Windows'
+        uses: 0xdoublesharp/cargo-steward@v0.2.7
+        with:
+          mode: trim
+          budget: 4GiB
+
+  wasm:
+    name: Node, WebAssembly and browser contracts
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+
+      - name: Configure Cargo Steward wrapper
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [[ -n "${RUSTC_WRAPPER:-}" && "$RUSTC_WRAPPER" != cargo-steward ]]; then
+            printf 'CARGO_STEWARD_INNER=%s\n' "$RUSTC_WRAPPER" >> "$GITHUB_ENV"
+          fi
+          echo "RUSTC_WRAPPER=cargo-steward" >> "$GITHUB_ENV"
+      - name: Track Cargo build cache
+        if: runner.os != 'Windows'
+        uses: 0xdoublesharp/cargo-steward@v0.2.7
+        with:
+          mode: start
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Enable pnpm
+        run: |
+          npm install --global pnpm@12.29.0
+
+      - name: Install dependencies
+        run: pnpm --dir bindings/node install --frozen-lockfile
+
+      - name: Build native binding
+        run: pnpm --dir bindings/node run build
+
+      - name: Test native binding
+        run: pnpm --dir bindings/node test
+
+      - name: Test packed native package
+        run: node bindings/test/package-native.cjs
+
+      - name: Run native API examples
+        run: node bindings/test/docs-examples.cjs native
+
+      - name: Install wasm target
+        run: rustup target add wasm32-unknown-unknown
+
+      - uses: actions/cache@v5
+        id: wasm-tools
+        with:
+          path: ~/.cargo/bin/wasm-pack
+          key: wasm-pack-linux-x64-0.15.1
+      - name: Install wasm-pack
+        if: steps.wasm-tools.outputs.cache-hit != 'true'
+        run: cargo install wasm-pack --locked --version 0.15.1
+
+      - name: Build wasm package
+        run: npm --prefix bindings/wasm run build
+
+      - name: Test wasm package
+        run: npm --prefix bindings/wasm test
+
+      - name: Run WASM API examples
+        run: node bindings/test/docs-examples.cjs wasm
+
+      - name: Install declaration and browser test tools
+        run: |
+          npm install --prefix "$RUNNER_TEMP/bin-packing-doc-tools" --no-audit --no-fund --no-package-lock "typescript@$DOCS_TYPESCRIPT_VERSION" "playwright@$DOCS_PLAYWRIGHT_VERSION" webpack@5.111.1
+          node "$RUNNER_TEMP/bin-packing-doc-tools/node_modules/playwright/cli.js" install --with-deps chromium --only-shell
+
+      - name: Test packed WASM entry points and production bundles
+        env:
+          WEBPACK_PATH: ${{ runner.temp }}/bin-packing-doc-tools/node_modules/webpack
+        run: node bindings/test/package-wasm.mjs
+
+      - name: Verify declarations, generated cases and browser APIs
+        run: |
+          node bindings/test/package-types.mjs "$RUNNER_TEMP/bin-packing-doc-tools/node_modules/typescript/bin/tsc"
+          node bindings/test/solver-finder.cjs --cases 300
+          node bindings/test/package-browser.cjs "$RUNNER_TEMP/bin-packing-doc-tools/node_modules/playwright"
+
+      - name: Upload native loader
+        if: inputs.artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: node-loader
+          path: bindings/node/index.js
+          if-no-files-found: error
+
+      - name: Upload native artifact
+        if: inputs.artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: node-native-x86_64-unknown-linux-gnu
+          path: bindings/node/bin-packing.*.node
+          if-no-files-found: error
+
+      - name: Upload tested WASM package
+        if: inputs.artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: wasm-dist
+          path: bindings/wasm/dist
+          if-no-files-found: error
+      - name: Trim Cargo build cache
+        if: runner.os != 'Windows'
+        uses: 0xdoublesharp/cargo-steward@v0.2.7
+        with:
+          mode: trim
+          budget: 4GiB

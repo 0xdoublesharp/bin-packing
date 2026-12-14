@@ -1,7 +1,15 @@
 # Publishing
 
-Pushing a stable `vMAJOR.MINOR.PATCH` tag or running [CI](../.github/workflows/ci.yml)
+Pushing a stable `vMAJOR.MINOR.PATCH` tag or running [Release Bin Packing](../.github/workflows/ci.yml)
 manually on an existing tag publishes to npm, crates.io, and GitHub.
+
+[CI](../.github/workflows/checks.yml) checks pull requests and pushes to
+`main`. Releases call the same checks on the resolved tag commit and reuse
+the tested Linux x64 addon, loader and WASM distribution. The release
+matrix builds the other five native targets.
+
+[Lean proofs](../.github/workflows/proofs.yml) run on proof changes, on Rust
+solver changes reaching `main`, and on manual dispatch.
 
 ## Trusted publishing
 

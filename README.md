@@ -2,7 +2,7 @@
 
 # Bin Packing
 
-[![CI](https://github.com/0xdoublesharp/bin-packing/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/0xdoublesharp/bin-packing/actions/workflows/ci.yml)
+[![CI](https://github.com/0xdoublesharp/bin-packing/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/0xdoublesharp/bin-packing/actions/workflows/checks.yml)
 [![crate](https://img.shields.io/crates/v/bin-packing)](https://crates.io/crates/bin-packing)
 [![npm](https://img.shields.io/npm/v/@0xdoublesharp/bin-packing)](https://www.npmjs.com/package/@0xdoublesharp/bin-packing)
 [![WASM](https://img.shields.io/npm/v/@0xdoublesharp/bin-packing-wasm?label=wasm)](https://www.npmjs.com/package/@0xdoublesharp/bin-packing-wasm)

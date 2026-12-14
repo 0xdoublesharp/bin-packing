@@ -1,5 +1,6 @@
 """Keep source packages and release metadata on the same version."""
 import json
+import re
 from pathlib import Path
 import tomllib
 import unittest
@@ -52,6 +53,20 @@ class VersionTests(unittest.TestCase):
                 for package in local.values():
                     self.assertEqual(package['version'], version)
                     self.assertNotIn('source', package)
+
+    def test_release_uses_each_native_target_once(self):
+        workflows = ROOT / '.github/workflows'
+        checks = (workflows / 'checks.yml').read_text()
+        release = (workflows / 'ci.yml').read_text()
+        targets = json.loads((ROOT / 'bindings/node/package.json').read_text())['napi']['targets']
+        linux = re.findall(r'^ +name: node-native-([\w-]+)$', checks, re.M)
+        matrix = re.findall(r'^ +target: ([\w-]+)$', release, re.M)
+        self.assertEqual(linux, ['x86_64-unknown-linux-gnu'])
+        self.assertCountEqual(linux + matrix, targets)
+        self.assertIn('uses: ./.github/workflows/checks.yml', release)
+        self.assertIn('artifacts: true', release)
+        self.assertNotIn('id-token: write', checks)
+        self.assertNotIn('pull_request:', release)
 
     def test_release_uses_github_notes_without_tracked_bodies(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()

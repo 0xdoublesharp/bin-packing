@@ -1,4 +1,4 @@
-name: CI
+name: Release Bin Packing
 
 on:
   workflow_dispatch:
@@ -7,238 +7,56 @@ on:
         description: Existing release tag to build and publish
         required: true
         type: string
-  pull_request:
   push:
-    branches:
-      - main
-      - "codex/**"
-      - "feature/**"
     tags:
       - "v*"
 
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
-  DOCS_PLAYWRIGHT_VERSION: "1.66.0"
-  DOCS_TYPESCRIPT_VERSION: "7.0.2"
   NODE_VERSION: "26"
 
 jobs:
-  rust:
-    name: Quality gate
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
-
-      - name: Block tracked plans, archives and orphaned instructions
-        run: python3 -B scripts/check_policy.py
-
-      - name: Install Rust toolchain
-        run: rustup show
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Configure Cargo Steward wrapper
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          if [[ -n "${RUSTC_WRAPPER:-}" && "$RUSTC_WRAPPER" != cargo-steward ]]; then
-            printf 'CARGO_STEWARD_INNER=%s\n' "$RUSTC_WRAPPER" >> "$GITHUB_ENV"
-          fi
-          echo "RUSTC_WRAPPER=cargo-steward" >> "$GITHUB_ENV"
-      - name: Track Cargo build cache
-        if: runner.os != 'Windows'
-        uses: 0xdoublesharp/cargo-steward@v0.2.7
-        with:
-          mode: start
-      - name: Install repo quality tools
-        uses: taiki-e/install-action@v2
-        with:
-          tool: taplo-cli,typos-cli
-
-      - name: Run repo quality gate
-        run: ./scripts/check-quality.sh
-
-      - name: Check feature combinations and fuzz project
-        run: ./scripts/check-features.sh
-      - name: Trim Cargo build cache
-        if: runner.os != 'Windows'
-        uses: 0xdoublesharp/cargo-steward@v0.2.7
-        with:
-          mode: trim
-          budget: 4GiB
-
-  node:
-    name: Node binding
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
-
-      - name: Install Rust toolchain
-        run: rustup show
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Configure Cargo Steward wrapper
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          if [[ -n "${RUSTC_WRAPPER:-}" && "$RUSTC_WRAPPER" != cargo-steward ]]; then
-            printf 'CARGO_STEWARD_INNER=%s\n' "$RUSTC_WRAPPER" >> "$GITHUB_ENV"
-          fi
-          echo "RUSTC_WRAPPER=cargo-steward" >> "$GITHUB_ENV"
-      - name: Track Cargo build cache
-        if: runner.os != 'Windows'
-        uses: 0xdoublesharp/cargo-steward@v0.2.7
-        with:
-          mode: start
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-
-      - name: Enable pnpm
-        run: |
-          npm install --global pnpm@12.29.0
-
-      - name: Install dependencies
-        run: pnpm --dir bindings/node install --frozen-lockfile
-
-      - name: Build native binding
-        run: pnpm --dir bindings/node run build
-
-      - name: Test native binding
-        run: pnpm --dir bindings/node test
-
-      - name: Test packed native package
-        run: node bindings/test/package-native.cjs
-
-      - name: Run native API examples
-        run: node bindings/test/docs-examples.cjs native
-      - name: Trim Cargo build cache
-        if: runner.os != 'Windows'
-        uses: 0xdoublesharp/cargo-steward@v0.2.7
-        with:
-          mode: trim
-          budget: 4GiB
-
-  wasm:
-    name: WebAssembly package
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
-
-      - name: Install Rust toolchain
-        run: rustup show
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Configure Cargo Steward wrapper
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          if [[ -n "${RUSTC_WRAPPER:-}" && "$RUSTC_WRAPPER" != cargo-steward ]]; then
-            printf 'CARGO_STEWARD_INNER=%s\n' "$RUSTC_WRAPPER" >> "$GITHUB_ENV"
-          fi
-          echo "RUSTC_WRAPPER=cargo-steward" >> "$GITHUB_ENV"
-      - name: Track Cargo build cache
-        if: runner.os != 'Windows'
-        uses: 0xdoublesharp/cargo-steward@v0.2.7
-        with:
-          mode: start
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-
-      - name: Install wasm target
-        run: rustup target add wasm32-unknown-unknown
-
-      - name: Install wasm-pack
-        run: cargo install wasm-pack --locked --version 0.15.1
-
-      - name: Build wasm package
-        run: npm --prefix bindings/wasm run build
-
-      - name: Test wasm package
-        run: npm --prefix bindings/wasm test
-
-      - name: Run WASM API examples
-        run: node bindings/test/docs-examples.cjs wasm
-
-      - name: Build native package for cross-backend contracts
-        run: |
-          npm install --global pnpm@12.29.0
-          pnpm --dir bindings/node install --frozen-lockfile
-          pnpm --dir bindings/node run build
-
-      - name: Install declaration and browser test tools
-        run: |
-          npm install --prefix "$RUNNER_TEMP/bin-packing-doc-tools" --no-audit --no-fund --no-package-lock "typescript@$DOCS_TYPESCRIPT_VERSION" "playwright@$DOCS_PLAYWRIGHT_VERSION" webpack@5.111.1
-          node "$RUNNER_TEMP/bin-packing-doc-tools/node_modules/playwright/cli.js" install --with-deps chromium --only-shell
-
-      - name: Test packed WASM entry points and production bundles
-        env:
-          WEBPACK_PATH: ${{ runner.temp }}/bin-packing-doc-tools/node_modules/webpack
-        run: node bindings/test/package-wasm.mjs
-
-      - name: Verify declarations, generated cases and browser APIs
-        run: |
-          node bindings/test/package-types.mjs "$RUNNER_TEMP/bin-packing-doc-tools/node_modules/typescript/bin/tsc"
-          node bindings/test/solver-finder.cjs --cases 300
-          node bindings/test/package-browser.cjs "$RUNNER_TEMP/bin-packing-doc-tools/node_modules/playwright"
-
-      - name: Upload tested WASM package
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v7
-        with:
-          name: wasm-dist
-          path: bindings/wasm/dist
-          if-no-files-found: error
-      - name: Trim Cargo build cache
-        if: runner.os != 'Windows'
-        uses: 0xdoublesharp/cargo-steward@v0.2.7
-        with:
-          mode: trim
-          budget: 4GiB
-
   release-graphics:
     name: Verify release figures
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    outputs:
+      revision: ${{ steps.source.outputs.commit }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+      - id: source
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Check figures before starting the native release matrix
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: python3 -B scripts/release_graphics.py --check-release "$RELEASE_TAG"
 
+  checks:
+    needs: release-graphics
+    uses: ./.github/workflows/checks.yml
+    with:
+      revision: ${{ needs.release-graphics.outputs.revision }}
+      artifacts: true
+
   node-native-release:
     name: Build Node native ${{ matrix.target }}
-    needs: release-graphics
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: [release-graphics, checks]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
           - os: macos-26-intel
@@ -253,7 +71,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+          ref: ${{ needs.release-graphics.outputs.revision }}
 
       - name: Install Rust toolchain
         run: rustup show
@@ -297,14 +116,6 @@ jobs:
       - name: Test native artifact
         run: pnpm --dir bindings/node test
 
-      - name: Upload native loader
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        uses: actions/upload-artifact@v7
-        with:
-          name: node-loader
-          path: bindings/node/index.js
-          if-no-files-found: error
-
       - name: Upload native artifact
         uses: actions/upload-artifact@v7
         with:
@@ -320,11 +131,9 @@ jobs:
 
   publish:
     name: Publish crates.io and npm
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs:
-      - rust
-      - node
-      - wasm
+      - release-graphics
+      - checks
       - node-native-release
     runs-on: ubuntu-24.04
     permissions:
@@ -336,10 +145,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
-
-      - name: Recheck the figures in the checkout used for publication
-        run: python3 -B scripts/release_graphics.py --check-release "$RELEASE_TAG"
+          persist-credentials: false
+          ref: ${{ needs.release-graphics.outputs.revision }}
 
       - name: Install Rust toolchain
         run: rustup show

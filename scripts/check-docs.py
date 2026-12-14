@@ -108,7 +108,7 @@ def render_reference(root, defaults):
     toolchain = tomllib.loads((root / 'rust-toolchain.toml').read_text())['toolchain']
     node = json.loads((root / 'bindings/node/package.json').read_text())
     wasm = json.loads((root / 'bindings/wasm/package.json').read_text())
-    workflow = (root / '.github/workflows/ci.yml').read_text()
+    workflow = (root / '.github/workflows/checks.yml').read_text()
     ci_tools = {}
     for name in ['DOCS_TYPESCRIPT_VERSION', 'DOCS_PLAYWRIGHT_VERSION', 'NODE_VERSION']:
         value = re.search(r'^  ' + name + r': "([^"]+)"$', workflow, re.M)
