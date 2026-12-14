@@ -274,11 +274,14 @@ def measure(args, workspace=ROOT, source_dir='crates/bin-packing/src', package=N
         raise ValueError('coverage is below the requested minimum')
 
 
+DEFAULT_TOOLCHAIN = 'nightly-2026-10-12'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-dir', required=True, type=Path)
     parser.add_argument('--target-dir', required=True, type=Path)
-    parser.add_argument('--toolchain', default='nightly-2026-10-12')
+    parser.add_argument('--toolchain', default=DEFAULT_TOOLCHAIN)
     parser.add_argument('--jobs', type=int, default=4)
     parser.add_argument('--min-lines', type=float, default=97)
     parser.add_argument('--min-branches', type=float, default=90)
