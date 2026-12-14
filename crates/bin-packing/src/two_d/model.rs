@@ -190,7 +190,10 @@ pub struct SolverMetrics2D {
 pub struct TwoDSolution {
     /// Name of the algorithm that produced this solution.
     pub algorithm: String,
-    /// Whether the layouts are guillotine-compatible.
+    /// Geometric guillotine compatibility. Packing algorithms certify that
+    /// groups can be separated with the requested kerf. External evaluation
+    /// also checks necessary trim clearances. Use a physical saw planner to
+    /// verify the whole sequence, including cuts that finish narrow margins.
     pub guillotine: bool,
     /// Number of sheets consumed.
     pub sheet_count: usize,

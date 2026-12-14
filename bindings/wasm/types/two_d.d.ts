@@ -92,6 +92,7 @@ export interface SolverMetrics2D {
 
 export interface TwoDSolution {
   algorithm: string;
+  /** Geometric separation with kerf. Use a saw planner to verify finishing trims. */
   guillotine: boolean;
   sheet_count: number;
   total_waste_area: number;
