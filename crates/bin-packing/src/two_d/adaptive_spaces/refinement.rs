@@ -6,7 +6,7 @@ use super::{
     MaterializedSheets, NO_NODE, RepairAttempt, Rr2DConfig, RrMove, RrScratch, SlicingTree2D,
     TwoDProblem, area_u64, goal_driven_rr_2d, materialize_placements, try_insert,
 };
-use rand::{RngCore, SeedableRng, rngs::SmallRng};
+use rand::{Rng, SeedableRng, rngs::SmallRng};
 use std::cmp::Reverse;
 
 type RepairResult = (Option<MaterializedSheets>, usize, usize);

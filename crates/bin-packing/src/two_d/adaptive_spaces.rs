@@ -17,7 +17,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
-use rand::{RngCore, SeedableRng, rngs::SmallRng};
+use rand::{Rng, SeedableRng, rngs::SmallRng};
 
 use crate::axis::area_u64;
 
@@ -2034,8 +2034,7 @@ mod tests {
                     }
                 } else {
                     let mut cands = Vec::new();
-                    for vi in 0..tree.hot.len() {
-                        let h = tree.hot[vi];
+                    for (vi, h) in tree.hot.iter().enumerate() {
                         if h.w + pw <= h.aw && ph <= h.ah {
                             cands.push((vi as u32, 0u8));
                         }

@@ -34,7 +34,7 @@ class ScratchTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'inside the build workspace'):
                 module.run(source, ['true'], '..')
             config = json.loads((source / '.scratch.json').read_text())
-            command = ['python3', '-c', 'import os,sys;from pathlib import Path;assert sys.argv[1]=="a b;$x";assert not Path("ignored").exists();assert Path(os.environ["TMPDIR"]).is_dir();assert all(Path(os.environ[key]).is_relative_to(Path(os.environ["TMPDIR"]).parent) for key in ["CARGO_HOME","CARGO_TARGET_DIR","npm_config_cache","npm_config_store_dir","WASM_PACK_CACHE","COREPACK_HOME"]);Path("kept.txt").write_text("build copy");sys.exit(7)', 'a b;$x']
+            command = ['python3', '-c', 'import os,sys;from pathlib import Path;assert sys.argv[1]=="a b;$x";assert not Path("ignored").exists();assert Path(os.environ["TMPDIR"]).is_dir();assert all(Path(os.environ[key]).is_relative_to(Path(os.environ["TMPDIR"]).parent) for key in ["CARGO_HOME","CARGO_TARGET_DIR","npm_config_cache","pnpm_config_store_dir","WASM_PACK_CACHE","COREPACK_HOME"]);Path("kept.txt").write_text("build copy");sys.exit(7)', 'a b;$x']
             self.assertEqual(module.run(source, command, '.'), 7)
             self.assertEqual((source / 'kept.txt').read_text(), 'original')
             workspace = Path(config['root']) / 'workspace'

@@ -5,7 +5,8 @@ use bin_packing::three_d::{
 use bin_packing::two_d::{
     RectDemand2D, Sheet2D, TwoDAlgorithm, TwoDOptions, TwoDProblem, solve_2d,
 };
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use std::hint::black_box;
 
 fn benchmark_one_d(c: &mut Criterion) {
     let mut group = c.benchmark_group("solve_1d");

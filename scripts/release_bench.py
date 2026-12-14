@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Paired stock-count runs against packingsolver==0.1.1422, Python 3.12.
+"""Paired stock-count runs against packingsolver==0.1.1438, Python 3.12.
 
 Each job has one discarded pair and five timed pairs. Both sides start a
 fresh process per solve. Only Rust solve (including input cloning) and
@@ -25,7 +25,7 @@ CHECK = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('compare-p
 require = CHECK.require
 with (CHECK.ROOT / 'Cargo.toml').open('rb') as manifest:
     CRATE_VERSION = tomllib.load(manifest)['workspace']['package']['version']
-WHEEL_VERSION = '0.1.1422'
+WHEEL_VERSION = '0.1.1438'
 MODULES = {'one_d': 'onedimensional', 'two_d': 'rectangle', 'three_d': 'box'}
 LABELS = {'one_d': '1D', 'two_d': '2D', 'three_d': '3D'}
 

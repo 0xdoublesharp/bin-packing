@@ -5,7 +5,7 @@
 //! threshold. Each assignment fixes rotations and packs via MaxRects
 //! best-area-fit.
 
-use rand::{RngCore, SeedableRng, rngs::SmallRng};
+use rand::{Rng, SeedableRng, rngs::SmallRng};
 
 use crate::Result;
 

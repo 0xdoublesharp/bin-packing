@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 mod rotation_tree;
 pub(super) use rotation_tree::{ImprovementSearch, winning_mask, winning_mask_improving};
 
-use rand::{RngCore, SeedableRng, rngs::SmallRng};
+use rand::{Rng, SeedableRng, rngs::SmallRng};
 
 use crate::Result;
 

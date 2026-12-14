@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare cropped widths in millimetres on the 36 synthetic v2 strip jobs.
 
-Use the release packingsolver_compare example and packingsolver==0.1.1422.
+Use the release packingsolver_compare example and packingsolver==0.1.1438.
 Each method has a discarded warmup and five alternating measured trials in
 fresh processes. The timers cover the Rust solve (including input cloning)
 or Python optimize call (including binding overhead). Startup, model setup,

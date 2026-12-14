@@ -1057,17 +1057,17 @@ fn absorb_unplaced(
             if min_pair >= u.weight {
                 continue;
             }
-            'pair_scan: for x in 0..bin.cuts.len() {
-                let wx = bin.cuts[x].weight;
+            'pair_scan: for (x, first) in bin.cuts.iter().enumerate() {
+                let wx = first.weight;
                 if wx >= u.weight {
                     continue;
                 }
-                for y in (x + 1)..bin.cuts.len() {
+                for (y, second) in bin.cuts.iter().enumerate().skip(x + 1) {
                     if *budget == 0 {
                         break 'pair_scan;
                     }
                     *budget -= 1;
-                    let sum = wx + bin.cuts[y].weight;
+                    let sum = wx + second.weight;
                     if sum >= min_pair && sum < u.weight {
                         let residual = free + sum - u.weight;
                         if best_12.is_none_or(|(best_res, _, _, _)| residual < best_res) {

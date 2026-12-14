@@ -159,7 +159,7 @@ pub(super) fn solve(
 mod tests {
     use super::*;
     use crate::one_d::{CutDemand1D, solve_1d};
-    use rand::Rng;
+    use rand::RngExt;
 
     fn bar(length: u32, kerf: u32) -> Stock1D {
         Stock1D {

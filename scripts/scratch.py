@@ -151,7 +151,7 @@ def run(source, command, cwd):
             'TMP': str(root / 'tmp'),
             'TEMP': str(root / 'tmp'),
             'npm_config_cache': str(root / 'cache/npm'),
-            'npm_config_store_dir': str(root / 'cache/pnpm'),
+            'pnpm_config_store_dir': str(root / 'cache/pnpm'),
             'XDG_CACHE_HOME': str(root / 'cache/xdg'),
             'WASM_PACK_CACHE': str(root / 'cache/wasm-pack'),
             'COREPACK_HOME': str(root / 'cache/corepack'),

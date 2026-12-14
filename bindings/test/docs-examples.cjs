@@ -4,6 +4,16 @@ const assert = require('node:assert/strict');
 
 function exercise(api) {
   {
+    const { solution, stock_indices, demand_indices } = api.solve2dIndexed({
+      sheets: [{ name: 'Birch', width: 1209, height: 600, kerf: 3 }],
+      demands: [{ name: 'Panel', width: 300, height: 600, quantity: 4, can_rotate: false }]
+    }, { algorithm: 'guillotine' });
+    assert.equal(solution.sheet_count, 1);
+    assert.deepEqual(solution.unplaced, []);
+    assert.deepEqual(stock_indices, [0]);
+    assert.deepEqual(demand_indices, [[0, 0, 0, 0]]);
+  }
+  {
     const binPacking = api;
 
     const cutList = binPacking.solve1d(

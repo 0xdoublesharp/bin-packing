@@ -23,7 +23,6 @@ serde.workspace = true
 # for `u128`, breaking `JSON.stringify`) or a hard error (which it produces for
 # `u64` values above 2^53).
 serde_json.workspace = true
-serde-wasm-bindgen.workspace = true
 wasm-bindgen.workspace = true
 
 [features]

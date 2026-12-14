@@ -19,7 +19,7 @@
 //! executed (minimum 1). The best solution across all iterations under
 //! [`ThreeDSolution::is_better_than`] is returned.
 
-use rand::{Rng, SeedableRng, rngs::SmallRng};
+use rand::{RngExt, SeedableRng, rngs::SmallRng};
 
 use super::common::volume_u64;
 use super::extreme_points::{ExtremePointsScoring, solve_with_scoring_on_items};

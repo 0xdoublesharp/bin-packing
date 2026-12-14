@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 358" role="img" aria-labelledby="title details" font-family="Arial, Helvetica, sans-serif">
-<!-- v0.7.0 dev e2bce3ce862a1f0cbe8ef0ad07902fab6207f0689a4bfa6bcc305549dd6026ce -->
+<!-- v0.8.0 83481ae1b81acf5c6db8f24ee815005bff16702de4eb28e28f001675359153d6 -->
 <title id="title">Who used less material?</title>
 <desc id="details">𝄪 Harrier (Bars), 24/24 paired. Incomplete jobs: ours 0, reference 0. Wins 0, ties 24, losses 0. Total 447 vs 447. 𝄪 Kestrel (Sheets), 23/24 paired. Incomplete jobs: ours 0, reference 1. Wins 2, ties 20, losses 1. Total 128 vs 129. 𝄪 Condor (Bins), 22/22 paired. Incomplete jobs: ours 0, reference 0. Wins 1, ties 20, losses 1. Total 54 vs 54. 𝄪 Osprey (Strip · m), 36/36 paired. Incomplete jobs: ours 0, reference 0. Wins 17, ties 5, losses 14. Total 20.378 vs 20.395.</desc>
 <rect x="0.00" y="0" width="960.00" height="358" rx="16" fill="#f7fafc"/>
@@ -58,6 +58,6 @@
 <text x="860" y="281" font-size="19" font-weight="700" fill="#102a43" text-anchor="end">20.395</text>
 <text x="875" y="280" font-size="15" font-weight="400" fill="#425972" text-anchor="start">Strip · m</text>
 <rect x="24.00" y="306" width="912.00" height="1" rx="0" fill="#d9e2ec"/>
-<text x="24" y="337" font-size="16" font-weight="400" fill="#425972" text-anchor="start">v0.7.0 dev   /   PackingSolver 0.1.1422   /   Apple M2 Max</text>
+<text x="24" y="337" font-size="16" font-weight="400" fill="#425972" text-anchor="start">v0.8.0   /   PackingSolver 0.1.1438   /   Apple M2 Max</text>
 <text x="936" y="337" font-size="16" font-weight="400" fill="#425972" text-anchor="end">Incomplete jobs · Ours 0 / PackingSolver 1</text>
 </svg>

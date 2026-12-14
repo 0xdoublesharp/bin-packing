@@ -9,7 +9,7 @@
 
 use std::cmp::Reverse;
 
-use rand::{RngCore, SeedableRng, rngs::SmallRng};
+use rand::{Rng, SeedableRng, rngs::SmallRng};
 
 use super::common::{build_solution, check_bin_count_cap, surface_area_u64, volume_u64};
 use super::model::ItemInstance3D;

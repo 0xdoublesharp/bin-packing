@@ -1,6 +1,6 @@
 mod mixed;
 
-use rand::{Rng, SeedableRng, prelude::SliceRandom, rngs::SmallRng};
+use rand::{RngExt, SeedableRng, prelude::SliceRandom, rngs::SmallRng};
 use std::collections::BTreeSet;
 
 use crate::{BinPackingError, Result};
@@ -944,7 +944,7 @@ fn sort_pieces_descending(pieces: &mut [PieceInstance]) {
 
 #[cfg(test)]
 mod tests {
-    use rand::RngCore;
+    use rand::Rng;
 
     use super::*;
     use crate::one_d::model::{CutDemand1D, OneDAlgorithm, OneDOptions, OneDProblem, Stock1D};

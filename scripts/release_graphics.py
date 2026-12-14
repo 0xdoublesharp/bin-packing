@@ -21,7 +21,7 @@ CHARTS = ('material', 'speed')
 # Order, labels and expected sample sizes are deliberately independent of the runner.
 SUITES = {'1D': ('Harrier', 'Bars', 24), '2D': ('Kestrel', 'Sheets', 24),
           '3D': ('Condor', 'Bins', 22), 'Strip': ('Osprey', 'Strip · m', 36)}
-PEER = 'PackingSolver 0.1.1422'
+PEER = 'PackingSolver 0.1.1438'
 INK, MUTED, RULE = '#102a43', '#425972', '#d9e2ec'
 OUR, SAME, OTHER = '#007565', '#ccd9e5', '#b74415'
 
