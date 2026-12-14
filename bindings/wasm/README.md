@@ -26,4 +26,4 @@ Starting with 0.8, import cut sequencing from
 [`@0xdoublesharp/cut-planning-wasm`](https://github.com/0xdoublesharp/cut-planning).
 Use its `/planning/web` build when you already have the layout.
 
-[Browser example](https://github.com/0xdoublesharp/bin-packing/blob/main/bindings/test/package-browser.cjs) · [Native Node.js](https://www.npmjs.com/package/@0xdoublesharp/bin-packing)
+[Browser example](https://github.com/0xdoublesharp/bin-packing/blob/main/bindings/test/package-browser.cjs) · [Native Node.js](https://www.npmjs.com/package/@0xdoublesharp/bin-packing) · [Material and speed](https://github.com/0xdoublesharp/bin-packing#material-use-and-solve-time)

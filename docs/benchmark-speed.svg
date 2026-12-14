@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 358" role="img" aria-labelledby="title details" font-family="Arial, Helvetica, sans-serif">
-<!-- v0.8.0 1931cea0fcbc0019d45891230f216386386c2736c8e0c50e0cfaf47929449120 -->
+<!-- v0.8.0 397eb1b9c2989b0d888b61e930eafc13ee86d6406bf00022466837f39015efea -->
 <title id="title">Solve time</title>
-<desc id="details">𝄪 1D bars (Bars), 24/24 paired. Incomplete jobs: ours 0, reference 0. Median ratio 5.42×, 5.42× on 24 ties. Median times 0.0531 vs 0.217 ms. 𝄪 2D sheets (Sheets), 23/24 paired. Incomplete jobs: ours 0, reference 1. Median ratio 29.68×, 25.40× on 20 ties. Median times 0.567 vs 14.9 ms. 𝄪 3D boxes (Bins), 22/22 paired. Incomplete jobs: ours 0, reference 0. Median ratio 589.76×, 630.16× on 20 ties. Median times 0.692 vs 679 ms. 𝄪 Irregular (Strip · m), 36/36 paired. Incomplete jobs: ours 0, reference 0. Median ratio 2.71×, 1.85× on 5 ties. Median times 6.09 vs 15.8 ms.</desc>
+<desc id="details">𝄪 1D bars (Bars), 24/24 paired. Incomplete jobs: ours 0, reference 0. Median ratio 5.13×, 5.13× on 24 ties. Median times 0.0552 vs 0.226 ms. 𝄪 2D sheets (Sheets), 23/24 paired. Incomplete jobs: ours 0, reference 1. Median ratio 29.16×, 25.19× on 20 ties. Median times 0.649 vs 16.1 ms. 𝄪 3D boxes (Bins), 22/22 paired. Incomplete jobs: ours 0, reference 0. Median ratio 569.63×, 589.36× on 20 ties. Median times 0.693 vs 701 ms. 𝄪 Irregular (Strip · m), 36/36 paired. Incomplete jobs: ours 0, reference 0. Median ratio 2.70×, 1.77× on 5 ties. Median times 5.81 vs 16.1 ms.</desc>
 <rect x="0.00" y="0" width="960.00" height="358" rx="16" fill="#f7fafc"/>
 <text x="24" y="37" font-size="26" font-weight="700" fill="#102a43" text-anchor="start">Solve time</text>
 <text x="936" y="36" font-size="17" font-weight="400" fill="#425972" text-anchor="end">PackingSolver time ÷ Bin Packing time</text>
@@ -16,49 +16,49 @@
 <path transform="translate(24 103)" fill="#007565" d="M0 0H5V3L8 6L11 3V0H16V5H13L10 8L13 11H16V16H11V13L8 10L5 13V16H0V11H3L6 8L3 5H0Z"/>
 <text x="49" y="117" font-size="19" font-weight="700" fill="#102a43" text-anchor="start">1D bars</text>
 <text x="199" y="122" font-size="17" font-weight="400" fill="#425972" text-anchor="middle">24/24</text>
-<text x="24" y="136" font-size="14" font-weight="400" fill="#425972" text-anchor="start">0.0531 vs 0.217 ms</text>
+<text x="24" y="136" font-size="14" font-weight="400" fill="#425972" text-anchor="start">0.0552 vs 0.226 ms</text>
 <rect x="260.00" y="114" width="370.00" height="3" rx="0" fill="#d9e2ec"/>
 <rect x="444.00" y="101" width="2.00" height="29" rx="0" fill="#425972"/>
-<rect x="445.00" y="112" width="45.08" height="7" rx="0" fill="#007565"/>
-<circle cx="490.08" cy="115.5" r="7" fill="#007565"/>
-<text x="731" y="122" font-size="19" font-weight="700" fill="#007565" text-anchor="end">5.42×</text>
-<text x="864" y="122" font-size="19" font-weight="700" fill="#102a43" text-anchor="end">5.42×</text>
+<rect x="445.00" y="112" width="43.64" height="7" rx="0" fill="#007565"/>
+<circle cx="488.64" cy="115.5" r="7" fill="#007565"/>
+<text x="731" y="122" font-size="19" font-weight="700" fill="#007565" text-anchor="end">5.13×</text>
+<text x="864" y="122" font-size="19" font-weight="700" fill="#102a43" text-anchor="end">5.13×</text>
 <text x="934" y="121" font-size="16" font-weight="400" fill="#425972" text-anchor="end">n=24</text>
 <rect x="24.00" y="146" width="912.00" height="1" rx="0" fill="#d9e2ec"/>
 <path transform="translate(24 156)" fill="#007565" d="M0 0H5V3L8 6L11 3V0H16V5H13L10 8L13 11H16V16H11V13L8 10L5 13V16H0V11H3L6 8L3 5H0Z"/>
 <text x="49" y="170" font-size="19" font-weight="700" fill="#102a43" text-anchor="start">2D sheets</text>
 <text x="199" y="175" font-size="17" font-weight="400" fill="#425972" text-anchor="middle">23/24</text>
-<text x="24" y="189" font-size="14" font-weight="400" fill="#425972" text-anchor="start">0.567 vs 14.9 ms</text>
+<text x="24" y="189" font-size="14" font-weight="400" fill="#425972" text-anchor="start">0.649 vs 16.1 ms</text>
 <rect x="260.00" y="167" width="370.00" height="3" rx="0" fill="#d9e2ec"/>
 <rect x="444.00" y="154" width="2.00" height="29" rx="0" fill="#425972"/>
-<rect x="445.00" y="165" width="90.49" height="7" rx="0" fill="#007565"/>
-<circle cx="535.49" cy="168.5" r="7" fill="#007565"/>
-<text x="731" y="175" font-size="19" font-weight="700" fill="#007565" text-anchor="end">29.68×</text>
-<text x="864" y="175" font-size="19" font-weight="700" fill="#102a43" text-anchor="end">25.40×</text>
+<rect x="445.00" y="165" width="90.02" height="7" rx="0" fill="#007565"/>
+<circle cx="535.02" cy="168.5" r="7" fill="#007565"/>
+<text x="731" y="175" font-size="19" font-weight="700" fill="#007565" text-anchor="end">29.16×</text>
+<text x="864" y="175" font-size="19" font-weight="700" fill="#102a43" text-anchor="end">25.19×</text>
 <text x="934" y="174" font-size="16" font-weight="400" fill="#425972" text-anchor="end">n=20</text>
 <rect x="24.00" y="199" width="912.00" height="1" rx="0" fill="#d9e2ec"/>
 <path transform="translate(24 209)" fill="#007565" d="M0 0H5V3L8 6L11 3V0H16V5H13L10 8L13 11H16V16H11V13L8 10L5 13V16H0V11H3L6 8L3 5H0Z"/>
 <text x="49" y="223" font-size="19" font-weight="700" fill="#102a43" text-anchor="start">3D boxes</text>
 <text x="199" y="228" font-size="17" font-weight="400" fill="#425972" text-anchor="middle">22/22</text>
-<text x="24" y="242" font-size="14" font-weight="400" fill="#425972" text-anchor="start">0.692 vs 679 ms</text>
+<text x="24" y="242" font-size="14" font-weight="400" fill="#425972" text-anchor="start">0.693 vs 701 ms</text>
 <rect x="260.00" y="220" width="370.00" height="3" rx="0" fill="#d9e2ec"/>
 <rect x="444.00" y="207" width="2.00" height="29" rx="0" fill="#425972"/>
-<rect x="445.00" y="218" width="170.27" height="7" rx="0" fill="#007565"/>
-<circle cx="615.27" cy="221.5" r="7" fill="#007565"/>
-<text x="731" y="228" font-size="19" font-weight="700" fill="#007565" text-anchor="end">589.76×</text>
-<text x="864" y="228" font-size="19" font-weight="700" fill="#102a43" text-anchor="end">630.16×</text>
+<rect x="445.00" y="218" width="169.35" height="7" rx="0" fill="#007565"/>
+<circle cx="614.35" cy="221.5" r="7" fill="#007565"/>
+<text x="731" y="228" font-size="19" font-weight="700" fill="#007565" text-anchor="end">569.63×</text>
+<text x="864" y="228" font-size="19" font-weight="700" fill="#102a43" text-anchor="end">589.36×</text>
 <text x="934" y="227" font-size="16" font-weight="400" fill="#425972" text-anchor="end">n=20</text>
 <rect x="24.00" y="252" width="912.00" height="1" rx="0" fill="#d9e2ec"/>
 <path transform="translate(24 262)" fill="#007565" d="M0 0H5V3L8 6L11 3V0H16V5H13L10 8L13 11H16V16H11V13L8 10L5 13V16H0V11H3L6 8L3 5H0Z"/>
 <text x="49" y="276" font-size="19" font-weight="700" fill="#102a43" text-anchor="start">Irregular</text>
 <text x="199" y="281" font-size="17" font-weight="400" fill="#425972" text-anchor="middle">36/36</text>
-<text x="24" y="295" font-size="14" font-weight="400" fill="#425972" text-anchor="start">6.09 vs 15.8 ms</text>
+<text x="24" y="295" font-size="14" font-weight="400" fill="#425972" text-anchor="start">5.81 vs 16.1 ms</text>
 <rect x="260.00" y="273" width="370.00" height="3" rx="0" fill="#d9e2ec"/>
 <rect x="444.00" y="260" width="2.00" height="29" rx="0" fill="#425972"/>
-<rect x="445.00" y="271" width="26.65" height="7" rx="0" fill="#007565"/>
-<circle cx="471.65" cy="274.5" r="7" fill="#007565"/>
-<text x="731" y="281" font-size="19" font-weight="700" fill="#007565" text-anchor="end">2.71×</text>
-<text x="864" y="281" font-size="19" font-weight="700" fill="#102a43" text-anchor="end">1.85×</text>
+<rect x="445.00" y="271" width="26.47" height="7" rx="0" fill="#007565"/>
+<circle cx="471.47" cy="274.5" r="7" fill="#007565"/>
+<text x="731" y="281" font-size="19" font-weight="700" fill="#007565" text-anchor="end">2.70×</text>
+<text x="864" y="281" font-size="19" font-weight="700" fill="#102a43" text-anchor="end">1.77×</text>
 <text x="934" y="280" font-size="16" font-weight="400" fill="#425972" text-anchor="end">n=5</text>
 <rect x="24.00" y="306" width="912.00" height="1" rx="0" fill="#d9e2ec"/>
 <text x="24" y="337" font-size="16" font-weight="400" fill="#425972" text-anchor="start">v0.8.0   /   PackingSolver 0.1.1438   /   Apple M2 Max</text>

@@ -20,4 +20,4 @@ console.log(solution.sheet_count) // 1
 Starting with 0.8, import cut sequencing from
 [`@0xdoublesharp/cut-planning`](https://github.com/0xdoublesharp/cut-planning).
 
-[Examples](https://github.com/0xdoublesharp/bin-packing/blob/main/bindings/test/docs-examples.cjs) · [WebAssembly](https://www.npmjs.com/package/@0xdoublesharp/bin-packing-wasm)
+[Examples](https://github.com/0xdoublesharp/bin-packing/blob/main/bindings/test/docs-examples.cjs) · [WebAssembly](https://www.npmjs.com/package/@0xdoublesharp/bin-packing-wasm) · [Material and speed](https://github.com/0xdoublesharp/bin-packing#material-use-and-solve-time)
