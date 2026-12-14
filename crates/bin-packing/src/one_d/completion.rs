@@ -1389,6 +1389,9 @@ fn improve_by_rebalancing(
     lower: usize,
     budget: &mut usize,
 ) -> Vec<Vec<Cut>> {
+    debug_assert!(
+        lower as u64 * u64::from(cap) >= rem_cuts.iter().map(|c| u64::from(c.weight)).sum::<u64>()
+    );
     let mut bins: Vec<Bin> = plan.into_iter().map(Bin::from_cuts).collect();
     let mut rounds = 0usize;
     const MAX_ROUNDS: usize = 32;

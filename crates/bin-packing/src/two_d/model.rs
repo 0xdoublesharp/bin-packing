@@ -491,6 +491,15 @@ impl FreeBounds {
 }
 
 impl TwoDProblem {
+    /// Price one sheet per source index using the same arithmetic as the solver.
+    /// This does not check stock availability.
+    ///
+    /// # Errors
+    /// Returns an error for an unknown stock row or a non-finite total.
+    pub fn material_cost(&self, stock_indices: &[usize]) -> Result<f64> {
+        sheet_cost(&self.sheets, stock_indices.iter().copied())
+    }
+
     /// Check stock and demand rows without expanding copies.
     ///
     /// # Errors
@@ -768,6 +777,41 @@ fn update_coverage(
     };
 }
 
+// Display order depends on used area and labels. A price cap must not.
+// Sum prices in a canonical order and retain low bits lost to rounding.
+fn sheet_cost(
+    sheets: &[Sheet2D],
+    mut indices: impl ExactSizeIterator<Item = usize>,
+) -> Result<f64> {
+    let unknown =
+        || BinPackingError::InvalidSolution { reason: "source stock index out of range".into() };
+    let cost = if let [sheet] = sheets {
+        let count = indices.len();
+        if indices.any(|i| i != 0) {
+            return Err(unknown());
+        }
+        sheet.cost * count as f64
+    } else {
+        let mut prices = indices
+            .map(|i| sheets.get(i).map(|s| s.cost).ok_or_else(unknown))
+            .collect::<Result<Vec<_>>>()?;
+        prices.sort_unstable_by(f64::total_cmp);
+        let mut sum = 0.;
+        let mut error = 0.;
+        for price in prices {
+            let adjusted = price - error;
+            let next = sum + adjusted;
+            error = (next - sum) - adjusted;
+            sum = next;
+        }
+        sum
+    };
+    if !cost.is_finite() {
+        return Err(BinPackingError::Unsupported("total sheet cost exceeds f64::MAX".into()));
+    }
+    Ok(cost)
+}
+
 impl TwoDSolution {
     pub(crate) fn from_layouts(
         algorithm: impl Into<String>,
@@ -778,6 +822,7 @@ impl TwoDSolution {
         metrics: SolverMetrics2D,
         min_usable_side: u32,
     ) -> Result<Self> {
+        let total_cost = sheet_cost(sheets, layouts.iter().map(|(index, _)| *index))?;
         let mut computed_layouts = layouts
             .into_iter()
             .map(|(sheet_index, placements)| {
@@ -845,10 +890,6 @@ impl TwoDSolution {
             })?;
         // Kerf is a subset of waste on every sheet.
         let total_kerf_area = computed_layouts.iter().map(|layout| layout.kerf_area).sum();
-        let total_cost: f64 = computed_layouts.iter().map(|layout| layout.cost).sum();
-        if !total_cost.is_finite() {
-            return Err(BinPackingError::Unsupported("total sheet cost exceeds f64::MAX".into()));
-        }
         let max_usable_drop_area = computed_layouts
             .iter()
             .map(|layout| layout.largest_usable_drop_area)

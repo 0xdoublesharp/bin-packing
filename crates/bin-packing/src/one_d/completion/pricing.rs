@@ -178,7 +178,11 @@ fn construct(
         left.reverse();
     }
     if !left.is_empty() {
-        let target = lower.saturating_sub(plan.len());
+        // Rounded patterns can strand slack that the global bound counted.
+        // Keep this stronger residual bound local to the chosen patterns.
+        let weight = left.iter().map(|c| u64::from(c.weight)).sum::<u64>();
+        let target =
+            lower.saturating_sub(plan.len()).max(weight.div_ceil(u64::from(capacity)) as usize);
         let mut rest = fast_bfd(&left, capacity);
         if rest.len() > target
             && let Some(cover) = super::tail::cover(&left, capacity, target)

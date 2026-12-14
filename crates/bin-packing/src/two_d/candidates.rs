@@ -24,7 +24,7 @@ pub struct IndexedSolution2D {
 
 /// Solve once with unambiguous source indices, including repeated display names.
 /// The solver works with temporary row identifiers, then restores original
-/// names and the ordinary stable sheet ordering before summing costs.
+/// names and the ordinary stable sheet ordering without repricing the stock.
 ///
 /// # Errors
 /// Propagates ordinary input and solve errors. Duplicate stock labels are
@@ -99,10 +99,6 @@ pub(super) fn restore_indices(
     }
     if next.iter().zip(&problem.demands).any(|(&n, d)| n != d.quantity) {
         return Err(BinPackingError::InvalidSolution { reason: "source quantity mismatch".into() });
-    }
-    solution.total_cost = solution.layouts.iter().map(|l| l.cost).sum();
-    if !solution.total_cost.is_finite() {
-        return Err(BinPackingError::Unsupported("total sheet cost exceeds f64::MAX".into()));
     }
     Ok(IndexedSolution2D {
         solution,
@@ -430,6 +426,36 @@ mod tests {
             can_rotate: false,
         };
         TwoDProblem { sheets: vec![stock.clone(), stock], demands: vec![part.clone(), part] }
+    }
+
+    #[test]
+    fn sheet_names_cannot_decide_a_fractional_material_cap() {
+        let mut p = order();
+        p.demands.truncate(1);
+        p.demands[0].quantity = 6;
+        p.sheets.truncate(1);
+        assert!(p.material_cost(&[1]).is_err());
+        p.sheets = vec![p.sheets[0].clone(); 3];
+        assert!(p.material_cost(&[3]).is_err());
+        for names in [["A", "B", "C"], ["C", "B", "A"]] {
+            for ((sheet, name), cost) in p.sheets.iter_mut().zip(names).zip([0.1, 0.2, 0.3]) {
+                sheet.name = name.into();
+                sheet.cost = cost;
+            }
+            let mut limits = CandidateOptions2D {
+                max_material_cost: Some(0.6),
+                max_solves: 1,
+                ..Default::default()
+            };
+            let solve = |l: &CandidateOptions2D| {
+                solve_2d_candidates(&p, Default::default(), l).expect("priced stock")
+            };
+            let plans = solve(&limits);
+            assert_eq!(plans.len(), 1);
+            assert_eq!(plans[0].solution.total_cost, 0.6);
+            limits.max_material_cost = Some(0.6_f64.next_down());
+            assert!(solve(&limits).is_empty());
+        }
     }
 
     #[test]
