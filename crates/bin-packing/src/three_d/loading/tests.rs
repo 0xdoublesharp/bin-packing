@@ -436,6 +436,65 @@ fn loading_u64_extremes_are_split_without_wrapping_weights_or_moments() {
 }
 
 #[test]
+fn mixed_stack_shortfalls_match_all_vertical_orders_with_one_bin() {
+    let weights = [2u64, 3, 4];
+    let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    for height in [3, 4, 5, 6] {
+        for payload in [4, 7, 9] {
+            for limit in [0, 3, 7] {
+                for ordered in [false, true] {
+                    let mut p = problem(1, height, 1, vec![demand(1, 2, 1, 1); 3]);
+                    p.packing.problem.bins[0].quantity = Some(1);
+                    p.packing.item_weights = weights.to_vec();
+                    p.packing.bin_max_weights = vec![Some(payload)];
+                    p.item_rules = (0..3)
+                        .map(|i| StackItemRules3D {
+                            nesting_height: u32::from(i == 1),
+                            maximum_weight_above: Some(if i == 0 { limit } else { 7 }),
+                            group_id: 2 - i,
+                            ..Default::default()
+                        })
+                        .collect();
+                    if ordered {
+                        p.unloading = UnloadingConstraint3D::OnlyXMovements;
+                    }
+                    // Every nonempty subset and order is a prefix of a permutation.
+                    let fits = |ids: &[usize]| {
+                        let mass = |items: &[usize]| items.iter().map(|&i| weights[i]).sum::<u64>();
+                        mass(ids) <= payload
+                            && 2 * ids.len() as u32 - u32::from(ids[1..].contains(&1)) <= height
+                            && (!ordered || ids.is_sorted())
+                            && ids.iter().enumerate().all(|(k, &i)| {
+                                mass(&ids[k + 1..]) <= if i == 0 { limit } else { 7 }
+                            })
+                    };
+                    let optimum = (1..=3)
+                        .rev()
+                        .find(|&n| orders.iter().any(|o| fits(&o[..n])))
+                        .expect("one fits");
+                    for max_states in [0, 2, 5, 12, 128] {
+                        let opts =
+                            LoadingOptions3D { beam_width: 32, max_states, ..Default::default() };
+                        let s = solve_loading_3d(p.clone(), opts).expect("partial solution");
+                        let ids: Vec<_> =
+                            s.layouts[0].stacks[0].items.iter().map(|i| i.demand_index).collect();
+                        assert!(fits(&ids));
+                        assert!(s.explored_states <= max_states);
+                        assert_eq!(
+                            ids.len() + s.unplaced.iter().map(|u| u.quantity).sum::<usize>(),
+                            3
+                        );
+                        if max_states == 128 || !s.search_truncated {
+                            assert_eq!(ids.len(), optimum);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn loading_tiny_homogeneous_cases_match_an_independent_capacity_oracle() {
     for quantity in 1..=6 {
         for nesting in 0..=1 {

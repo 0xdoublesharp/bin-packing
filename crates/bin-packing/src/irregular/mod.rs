@@ -632,6 +632,32 @@ mod tests {
     }
 
     #[test]
+    fn diagonal_rectangle_clearance_is_translation_invariant() {
+        let problem = IrregularProblem {
+            bins: vec![bin(rectangle(999_999., 999_999.))],
+            demands: vec![fixed_demand(rectangle(1., 1.), 2)],
+        };
+        let mut candidate = assert_valid(&problem, IrregularOptions::default());
+        // Corner offsets of 3 and 4 tenths give a gap of exactly 5 tenths.
+        for end in [10., 2., 900_000.] {
+            let layout = &mut candidate.layouts[0];
+            layout.placements[0].x = end - 1.;
+            layout.placements[0].y = end - 1.;
+            layout.placements[1].x = end + 0.3;
+            layout.placements[1].y = end + 0.4;
+            layout.used_width = end + 0.3 + 1.;
+            layout.used_height = end + 0.4 + 1.;
+            for _ in 0..2 {
+                candidate.options.item_spacing = 0.5;
+                validate_irregular(&problem, &candidate).expect("exact diagonal clearance");
+                candidate.options.item_spacing = 0.5_f64.next_up();
+                assert!(validate_irregular(&problem, &candidate).is_err(), "shortfall at {end}");
+                candidate.layouts[0].placements.swap(0, 1);
+            }
+        }
+    }
+
+    #[test]
     fn decimal_rectangles_accept_the_requested_gap_but_no_more() {
         let problem = IrregularProblem {
             bins: vec![IrregularBin { quantity: Some(1), ..bin(rectangle(0.9, 0.4)) }],

@@ -166,6 +166,17 @@ mod intersection_tests {
     }
 
     #[test]
+    fn diagonal_circle_clearance_survives_large_decimal_grid_squares() {
+        let a = Circle { center: point(0., 0.), radius: 2499.9 };
+        for (inside, radius) in [(false, 2500.), (true, 7500.)] {
+            let b = Circle { center: point(3000., 4000.), radius };
+            assert!(circles_clear(a, b, 0.1_f64.next_down(), inside));
+            assert!(circles_clear(a, b, 0.1, inside));
+            assert!(!circles_clear(a, b, 0.1_f64.next_up(), inside));
+        }
+    }
+
+    #[test]
     fn circle_area_is_independent_of_distance_from_origin() {
         let area = |x| {
             let contour = Contour2D::Circle { center: point(x, 0.0), radius: 0.1 };
@@ -898,12 +909,16 @@ fn circles_clear(a: Circle, b: Circle, spacing: f64, inside: bool) -> bool {
     if dx == 0 || dy == 0 {
         return if inside { dx.max(dy) <= reach } else { dx.max(dy) >= reach };
     }
-    let squared = dx.checked_mul(dx).and_then(|xx| xx.checked_add(dy.checked_mul(dy)?));
-    squared.zip(reach.checked_mul(reach)).is_some_and(
-        |(d2, r2)| {
-            if inside { d2 <= r2 } else { d2 >= r2 }
-        },
-    )
+    // A scaled coordinate can fit in 128 bits even when its square cannot.
+    // carrying_mul returns (low, high). A carry out of the high sum puts
+    // the distance beyond every possible squared reach.
+    let (xx, high_x) = dx.carrying_mul(dx, 0);
+    let (low, high_y) = dy.carrying_mul(dy, xx);
+    let Some(high) = high_x.checked_add(high_y) else {
+        return !inside;
+    };
+    let (low_r, high_r) = reach.carrying_mul(reach, 0);
+    if inside { (high, low) <= (high_r, low_r) } else { (high, low) >= (high_r, low_r) }
 }
 
 // A validated polygon with four axis-aligned sides, no holes, and no other
@@ -932,14 +947,19 @@ pub(super) fn overlaps(first: &PreparedShape, second: &PreparedShape, spacing: f
     {
         return false;
     }
-    // If projections overlap on either axis, the other axis gives the exact
-    // rectangle distance. Avoid undoing its decimal comparison in geo.
-    if ((a.min().x <= b.max().x && b.min().x <= a.max().x)
-        || (a.min().y <= b.max().y && b.min().y <= a.max().y))
-        && is_rectangle(first)
-        && is_rectangle(second)
-    {
-        return true;
+    if is_rectangle(first) && is_rectangle(second) {
+        // Overlapping projections leave only the axis test above. Otherwise
+        // compare the nearest corners as points, keeping the original decimal
+        // coordinates until the distance comparison.
+        let x0 = a.max().x.min(b.max().x);
+        let x1 = a.min().x.max(b.min().x);
+        let y0 = a.max().y.min(b.max().y);
+        let y1 = a.min().y.max(b.min().y);
+        if x0 >= x1 || y0 >= y1 {
+            return true;
+        }
+        let corner = |x, y| Circle { center: Point2D { x, y }, radius: 0.0 };
+        return !circles_clear(corner(x0, y0), corner(x1, y1), spacing, false);
     }
     if first.geometry.relate(&second.geometry).get(CoordPos::Inside, CoordPos::Inside)
         == Dimensions::TwoDimensional

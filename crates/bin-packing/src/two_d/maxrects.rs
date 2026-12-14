@@ -1477,6 +1477,74 @@ mod tests {
     }
 
     #[test]
+    fn capped_multistart_matches_all_six_tie_orders() {
+        use super::{pack_with_order, solve_multistart_for_auto};
+        use crate::two_d::bounded_search::validate_solution;
+        let opts = TwoDOptions { seed: Some(7), multistart_runs: 64, ..Default::default() };
+        let mut improvements = 0;
+        for kerf in [0, 1] {
+            for width in 4..=8 {
+                for height in 4..=8 {
+                    let p = TwoDProblem {
+                        sheets: vec![Sheet2D {
+                            name: "stock".into(),
+                            width,
+                            height,
+                            cost: 1.,
+                            quantity: None,
+                            edge_kerf_relief: false,
+                            kerf,
+                        }],
+                        demands: [(4, 2, false), (2, 4, false), (4, 2, true), (3, 2, false)]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (width, height, can_rotate))| RectDemand2D {
+                                name: i.to_string(),
+                                width,
+                                height,
+                                quantity: 1,
+                                can_rotate,
+                            })
+                            .collect(),
+                    };
+                    let items = p.expanded_items();
+                    let pack = |[i, j, k]: [usize; 3]| {
+                        let order = [i, j, k, 3].map(|idx| items[idx].clone());
+                        let s = pack_with_order(
+                            &p,
+                            &opts,
+                            &order,
+                            "oracle",
+                            1,
+                            MaxRectsStrategy::BestAreaFit,
+                        )
+                        .expect("uncapped");
+                        assert!(s.unplaced.is_empty());
+                        s.sheet_count
+                    };
+                    let counts = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]
+                        .map(pack);
+                    let best = *counts.iter().min().expect("orders");
+                    let initial = *counts.iter().max().expect("orders");
+                    assert!(solve_multistart_for_auto(&p, &opts, best, 1).is_none());
+                    let next = solve_multistart_for_auto(&p, &opts, initial, 1);
+                    assert_eq!(
+                        next.as_ref().map(|s| s.sheet_count),
+                        (best < initial).then_some(best)
+                    );
+                    if let Some(s) = next {
+                        improvements += 1;
+                        assert!(s.unplaced.is_empty());
+                        validate_solution(&p, &s)
+                            .expect("assigned to the correct source after shuffling");
+                    }
+                }
+            }
+        }
+        assert!(improvements > 0);
+    }
+
+    #[test]
     fn multistart_ordering_is_seeded_and_explores_tie_groups() {
         let items = vec![
             ItemInstance2D {

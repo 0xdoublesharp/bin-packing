@@ -829,6 +829,39 @@ mod tests {
     }
 
     #[test]
+    fn auto_finds_a_four_sheet_cover_by_reordering_tied_parts() {
+        // 93 units of material cannot fit on three 5x5 sheets.
+        let p = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "s".into(),
+                width: 5,
+                height: 5,
+                cost: 1.,
+                quantity: None,
+                edge_kerf_relief: false,
+                kerf: 0,
+            }],
+            demands: [(3, 2, 6, false), (2, 3, 6, false), (2, 2, 3, false), (1, 3, 3, true)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (width, height, quantity, can_rotate))| RectDemand2D {
+                    name: i.to_string(),
+                    width,
+                    height,
+                    quantity,
+                    can_rotate,
+                })
+                .collect(),
+        };
+        let opts = TwoDOptions { seed: Some(7), multistart_runs: 8, ..Default::default() };
+        let s = solve_auto_unrestricted_fast(&p, &opts, lower_bound_2d(&p).expect("bound"))
+            .expect("packing");
+        assert_eq!(s.sheet_count, 4);
+        assert!(s.unplaced.is_empty());
+        bounded_search::validate_solution(&p, &s).expect("replay");
+    }
+
+    #[test]
     fn fast_portfolios_conserve_source_rows_across_rotation_and_inventory_limits() {
         use rand::{Rng, SeedableRng, rngs::SmallRng};
         let mut rng = SmallRng::seed_from_u64(0x504c_5957);
