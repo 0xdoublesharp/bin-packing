@@ -337,7 +337,17 @@ fn visit(
         let variants = match algorithm {
             Trial::Solve(algorithm, beam_width) => {
                 let trial = TwoDOptions { algorithm, beam_width, ..options.clone() };
-                if include_beam && algorithm == Guillotine {
+                if algorithm == Auto && limits.max_solves > 1 {
+                    // The same bounded pattern search can find a second
+                    // cover at the minimum stock count. Keep it available
+                    // for downstream constraints and machine scoring.
+                    let (best, alternative) =
+                        super::solve_auto_finalists(index_names(problem), trial)?;
+                    std::iter::once(best)
+                        .chain(alternative)
+                        .map(|s| restore_indices(problem, s))
+                        .collect::<Result<Vec<_>>>()?
+                } else if include_beam && algorithm == Guillotine {
                     super::guillotine::finalists(&index_names(problem), &trial)?
                         .into_iter()
                         .map(|s| restore_indices(problem, s))

@@ -27,6 +27,7 @@ mod skyline;
 pub mod spacing;
 pub mod staged;
 mod strips;
+mod tight;
 mod tiling;
 
 pub use model::{
@@ -173,6 +174,7 @@ fn is_fast_single_stock(problem: &TwoDProblem) -> bool {
 /// A restart on the same axes can reuse them and vary only the final search.
 /// Unrestricted constructors do use the seed and must always be rebuilt.
 struct AutoStart {
+    alternative: Option<TwoDSolution>,
     initial: Result<TwoDSolution>,
     guide: Option<(usize, Vec<u64>)>,
 }
@@ -195,7 +197,12 @@ fn start_auto(
 ) -> AutoStart {
     let shortcut = structural_candidate(problem, options);
     if let Some((solution, true)) = shortcut {
-        return AutoStart { initial: Ok(solution), guide: None };
+        return AutoStart { alternative: None, initial: Ok(solution), guide: None };
+    }
+    if shortcut.is_none()
+        && let Some((solution, alternative)) = tight::candidate(problem, options)
+    {
+        return AutoStart { alternative, initial: Ok(solution), guide: None };
     }
     let fast_single = is_fast_single_stock(problem);
     let guide = cached_guide.or_else(|| bounds::best_dff_guide(problem));
@@ -230,14 +237,21 @@ fn start_auto(
         if ensemble.as_ref().ok().is_none_or(|best| other.is_better_than(best)) {
             ensemble = Ok(other);
         }
-        return AutoStart { initial: ensemble, guide: None };
+        return AutoStart { alternative: None, initial: ensemble, guide: None };
     }
     let hit_lb = fast_single
         && ensemble.as_ref().is_ok_and(|s| s.unplaced.is_empty() && s.sheet_count <= lower);
-    AutoStart { initial: ensemble, guide: if hit_lb { None } else { guide } }
+    AutoStart { alternative: None, initial: ensemble, guide: if hit_lb { None } else { guide } }
 }
 
 fn solve_auto(problem: TwoDProblem, options: TwoDOptions) -> Result<TwoDSolution> {
+    solve_auto_finalists(problem, options).map(|(best, _)| best)
+}
+
+fn solve_auto_finalists(
+    problem: TwoDProblem,
+    options: TwoDOptions,
+) -> Result<(TwoDSolution, Option<TwoDSolution>)> {
     let start = start_auto(&problem, &options, None);
     let mut ensemble = start.challenger(&problem, &options).map_or(start.initial, Ok);
     let lower = start.guide.as_ref().map_or(0, |g| g.0);
@@ -267,7 +281,7 @@ fn solve_auto(problem: TwoDProblem, options: TwoDOptions) -> Result<TwoDSolution
             }
         }
     }
-    ensemble
+    ensemble.map(|solution| (solution, start.alternative))
 }
 
 /// Fast single-stock unrestricted cascade: runs the 4 SWAR MaxRects strategies
