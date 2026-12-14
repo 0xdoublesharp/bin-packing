@@ -91,7 +91,6 @@ fn solve_with_budget(
     // request should also keep a verified cover before spending search work.
     if incumbent.is_none()
         && let Some(mut cover) = super::matching::solve(problem, options, super::SolveFor::Order)
-        && cover.exact
     {
         cover.algorithm = "column_generation".into();
         return Ok(cover);
@@ -1221,5 +1220,76 @@ mod tests {
                 .expect("uninterrupted"),
             Some(2)
         );
+    }
+
+    #[test]
+    fn restricted_pool_improvement_only_certifies_when_it_meets_the_bound() {
+        // A feasible four-singleton incumbent. Pure patterns can group
+        // the two short cuts together but never pair a six with a four.
+        for (short, bound) in [(4, 2.), (5, 3.)] {
+            let p = OneDProblem {
+                stock: vec![Stock1D {
+                    name: "bar".into(),
+                    length: 10,
+                    kerf: 0,
+                    trim: 0,
+                    cost: 1.,
+                    available: None,
+                }],
+                demands: [6, short]
+                    .map(|length| CutDemand1D { name: length.to_string(), length, quantity: 2 })
+                    .to_vec(),
+            };
+            let mut separate = p.clone();
+            separate.stock[0].kerf = 10;
+            let opts = OneDOptions {
+                column_generation_rounds: 0,
+                exact_pattern_limit: 0,
+                ..Default::default()
+            };
+            let incumbent = super::heuristics::solve_ffd(&separate, &opts).expect("singleton plan");
+            assert_eq!(incumbent.stock_count, 4);
+            let s =
+                super::solve_with_incumbent(&p, &opts, Some(&incumbent)).expect("restricted pool");
+            assert_eq!((s.stock_count, s.lower_bound, s.exact), (3, Some(bound), bound == 3.));
+            assert_eq!(s.metrics.enumerated_patterns, 0);
+            assert_eq!(s.layouts.iter().map(|b| b.cuts.len()).sum::<usize>(), 4);
+        }
+    }
+
+    #[test]
+    fn exact_singletons_keep_their_stronger_count_certificate() {
+        let p = OneDProblem {
+            stock: vec![Stock1D {
+                name: "bar".into(),
+                length: 10,
+                kerf: 0,
+                trim: 0,
+                cost: 1.,
+                available: None,
+            }],
+            demands: [6, 7]
+                .map(|length| CutDemand1D { name: length.to_string(), length, quantity: 16 })
+                .to_vec(),
+        };
+        let opts = OneDOptions::default();
+        let incumbent = crate::one_d::matching::solve(&p, &opts, crate::one_d::SolveFor::Order)
+            .expect("all singletons");
+        let s =
+            super::solve_with_incumbent(&p, &opts, Some(&incumbent)).expect("count certificate");
+        assert_eq!(s, incumbent);
+    }
+
+    #[test]
+    fn pricing_stops_at_the_memo_limit_even_with_work_remaining() {
+        // Distinct powers of two give a different residual capacity at
+        // every leaf. The work budget permits the full tree, memory does not.
+        let weights: [u32; 18] = std::array::from_fn(|i| 1 << i);
+        let mut work = super::MAX_WORK;
+        assert!(
+            best_pricing_pattern(&weights, &[1; 18], &[0.5; 18], (1 << 18) - 1, &mut work)
+                .is_none()
+        );
+        assert!(work > 0);
     }
 }

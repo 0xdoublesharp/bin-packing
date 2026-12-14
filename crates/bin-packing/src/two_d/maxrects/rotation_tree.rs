@@ -71,7 +71,66 @@ struct Tree<'a> {
     stopped: bool,
 }
 
-impl Tree<'_> {
+impl<'a> Tree<'a> {
+    fn new(problem: &'a TwoDProblem, rows: &[(usize, usize)], min_side: u32) -> Self {
+        let stock = &problem.sheets[0];
+        let area = u64::from(stock.width) * u64::from(stock.height);
+        let (width, height) = effective_bounds(stock);
+        let free_rects = vec![Rect { x: 0, y: 0, width, height }];
+        let empty = Node {
+            incoming: (0, 0),
+            sheet: SheetState {
+                stock_index: 0,
+                bounds: FreeBounds::of(&free_rects),
+                free_rects,
+                placements: Vec::new(),
+            },
+            placed: Vec::new(),
+            waste: area,
+            drops: None,
+            edges: vec![Edge::Unknown; 2 * rows.len()],
+        };
+        let mut suffix = vec![
+            SuffixBounds {
+                area: 0,
+                min_area: u64::MAX,
+                min_short: u32::MAX,
+                min_long: u32::MAX,
+                next_area: 0,
+                next_short: 0,
+                next_long: 0,
+            };
+            rows.len() + 1
+        ];
+        for idx in (0..rows.len()).rev() {
+            let d = &problem.demands[rows[idx].0];
+            let a = u64::from(d.width) * u64::from(d.height);
+            let prev = &suffix[idx + 1];
+            suffix[idx] = SuffixBounds {
+                area: prev.area + u128::from(a) * d.quantity as u128,
+                min_area: prev.min_area.min(a),
+                min_short: prev.min_short.min(d.width.min(d.height)),
+                min_long: prev.min_long.min(d.width.max(d.height)),
+                next_area: a,
+                next_short: d.width.min(d.height),
+                next_long: d.width.max(d.height),
+            };
+        }
+        Self {
+            problem,
+            min_side,
+            sheet_area: area,
+            edge_relief: stock.edge_kerf_relief,
+            suffix,
+            nodes: vec![empty],
+            remaining: 2 * CACHE_GEOMETRY,
+            best: None,
+            strict_cap: None,
+            stop_at: 0,
+            stopped: false,
+        }
+    }
+
     // Cache the best free rectangle including the original free-index tie.
     // One column per (row, orientation). Failed fits are cached as well.
     fn score(&mut self, id: usize, col: usize, item: Oriented) -> Option<Fit> {
@@ -146,18 +205,21 @@ impl Tree<'_> {
     }
 
     // Sheet IDs live only on the current DFS path. If a completed branch
-    // crosses the cache watermark, undo its new edges in reverse order.
-    // Ancestors keep their states, and evicted moves can be recomputed.
+    // crosses the cache watermark, clear its edges from surviving ancestors.
+    // Edges within the evicted branch disappear with the nodes themselves.
     fn release(&mut self, start: usize) {
         if self.nodes.len() <= CACHE_NODES && self.remaining >= CACHE_GEOMETRY {
             return;
         }
-        while self.nodes.len() > start {
-            let Some(node) = self.nodes.pop() else { break };
+        let (kept, evicted) = self.nodes.split_at_mut(start);
+        for node in evicted {
             let (id, col) = node.incoming;
             self.remaining += node.sheet.free_rects.len() + node.placed.len();
-            self.nodes[id].edges[col] = Edge::Unknown;
+            if id < start {
+                kept[id].edges[col] = Edge::Unknown;
+            }
         }
+        self.nodes.truncate(start);
     }
 
     // Once no old sheet can take another copy, every new sheet follows
@@ -207,9 +269,6 @@ impl Tree<'_> {
     ///    free rectangle area is already strictly below `best_largest` (since free-rect
     ///    areas can only shrink monotonically as more items are placed).
     fn can_reach_best(&self, depth: usize, sheets: &[usize]) -> bool {
-        if self.stopped {
-            return false;
-        }
         if self.edge_relief {
             return true;
         }
@@ -270,19 +329,16 @@ impl Tree<'_> {
         mask: usize,
         sheets: &[usize],
     ) -> Option<()> {
-        if self.stopped {
-            return Some(());
-        }
         let Some((&(i, bit), tail)) = rows.split_first() else {
-            if let Some(cap) = self.strict_cap {
-                if sheets.len() <= cap {
-                    let waste: u64 = sheets.iter().map(|&id| self.nodes[id].waste).sum();
-                    self.best = Some((sheets.len(), waste, Reverse(0), Reverse(0), mask));
-                    if sheets.len() <= self.stop_at {
-                        self.stopped = true;
-                    } else {
-                        self.strict_cap = Some(sheets.len().saturating_sub(1));
-                    }
+            if self.strict_cap.is_some() {
+                // can_reach_best checks the cap before recursion, including
+                // at the last row. Strict searches never use edge relief.
+                let waste: u64 = sheets.iter().map(|&id| self.nodes[id].waste).sum();
+                self.best = Some((sheets.len(), waste, Reverse(0), Reverse(0), mask));
+                if sheets.len() <= self.stop_at {
+                    self.stopped = true;
+                } else {
+                    self.strict_cap = Some(sheets.len().saturating_sub(1));
                 }
                 return Some(());
             }
@@ -340,6 +396,8 @@ impl Tree<'_> {
         let row = &self.problem.demands[i];
         let stock = &self.problem.sheets[0];
         for rotated in [false, true] {
+            // Only a completed child can stop the search. Check once before
+            // processing another orientation on the way back up the tree.
             if self.stopped {
                 break;
             }
@@ -384,6 +442,20 @@ impl Tree<'_> {
     }
 }
 
+fn ordered_rows(problem: &TwoDProblem, rotatable: &[usize]) -> Vec<(usize, usize)> {
+    let mut rows: Vec<_> = (0..problem.demands.len()).map(|i| (i, 0)).collect();
+    for (bit, &i) in rotatable.iter().enumerate() {
+        rows[i].1 = 1 << bit;
+    }
+    // Stable sorting before expansion gives the same contiguous runs as
+    // sort_items_descending, independent of the orientation assignment.
+    rows.sort_by_key(|&(i, _)| {
+        let d = &problem.demands[i];
+        Reverse((u64::from(d.width) * u64::from(d.height), d.width.max(d.height)))
+    });
+    rows
+}
+
 /// Return the winning assignment, or defer to the ordinary sweep. A feasible
 /// orientation always exists for every row, and one sheet per piece suffices.
 /// This makes partial masks dominated and allows sheet-count pruning. Bound
@@ -403,16 +475,7 @@ pub(in crate::two_d) fn winning_mask(
         return None;
     }
     area.checked_mul(n as u64)?;
-    let mut rows: Vec<_> = (0..problem.demands.len()).map(|i| (i, 0)).collect();
-    for (bit, &i) in rotatable.iter().enumerate() {
-        rows[i].1 = 1 << bit;
-    }
-    // Stable sorting before expansion gives the same contiguous runs as
-    // sort_items_descending, independent of the orientation assignment.
-    rows.sort_by_key(|&(i, _)| {
-        let d = &problem.demands[i];
-        Reverse((u64::from(d.width) * u64::from(d.height), d.width.max(d.height)))
-    });
+    let rows = ordered_rows(problem, rotatable);
     // From the last rotation onwards every mask has its own branch.
     // If most copies occur there and the order could fit a single sheet,
     // reusing *other* sheets is unlikely to recover the lost parallelism.
@@ -431,60 +494,7 @@ pub(in crate::two_d) fn winning_mask(
             }
         }
     }
-    let (width, height) = effective_bounds(stock);
-    let free_rects = vec![Rect { x: 0, y: 0, width, height }];
-    let empty = Node {
-        incoming: (0, 0),
-        sheet: SheetState {
-            stock_index: 0,
-            bounds: FreeBounds::of(&free_rects),
-            free_rects,
-            placements: Vec::new(),
-        },
-        placed: Vec::new(),
-        waste: area,
-        drops: None,
-        edges: vec![Edge::Unknown; 2 * rows.len()],
-    };
-    let mut suffix = vec![
-        SuffixBounds {
-            area: 0,
-            min_area: u64::MAX,
-            min_short: u32::MAX,
-            min_long: u32::MAX,
-            next_area: 0,
-            next_short: 0,
-            next_long: 0,
-        };
-        rows.len() + 1
-    ];
-    for idx in (0..rows.len()).rev() {
-        let d = &problem.demands[rows[idx].0];
-        let a = u64::from(d.width) * u64::from(d.height);
-        let prev = &suffix[idx + 1];
-        suffix[idx] = SuffixBounds {
-            area: prev.area + u128::from(a) * d.quantity as u128,
-            min_area: prev.min_area.min(a),
-            min_short: prev.min_short.min(d.width.min(d.height)),
-            min_long: prev.min_long.min(d.width.max(d.height)),
-            next_area: a,
-            next_short: d.width.min(d.height),
-            next_long: d.width.max(d.height),
-        };
-    }
-    let mut tree = Tree {
-        problem,
-        min_side,
-        sheet_area: area,
-        edge_relief: stock.edge_kerf_relief,
-        suffix,
-        nodes: vec![empty],
-        remaining: 2 * CACHE_GEOMETRY,
-        best: None,
-        strict_cap: None,
-        stop_at: 0,
-        stopped: false,
-    };
+    let mut tree = Tree::new(problem, &rows, min_side);
     tree.visit(&rows, 0, 0, &[])?;
     tree.best.map(|rank| rank.4)
 }
@@ -516,73 +526,205 @@ pub(in crate::two_d) fn winning_mask_improving(
     {
         return ImprovementSearch::Unsupported;
     }
-    let mut rows: Vec<_> = (0..problem.demands.len()).map(|i| (i, 0)).collect();
-    for (bit, &i) in rotatable.iter().enumerate() {
-        rows[i].1 = 1 << bit;
-    }
-    rows.sort_by_key(|&(i, _)| {
-        let d = &problem.demands[i];
-        Reverse((u64::from(d.width) * u64::from(d.height), d.width.max(d.height)))
-    });
-    let (width, height) = effective_bounds(stock);
-    let free_rects = vec![Rect { x: 0, y: 0, width, height }];
-    let empty = Node {
-        incoming: (0, 0),
-        sheet: SheetState {
-            stock_index: 0,
-            bounds: FreeBounds::of(&free_rects),
-            free_rects,
-            placements: Vec::new(),
-        },
-        placed: Vec::new(),
-        waste: area,
-        drops: None,
-        edges: vec![Edge::Unknown; 2 * rows.len()],
-    };
-    let mut suffix = vec![
-        SuffixBounds {
-            area: 0,
-            min_area: u64::MAX,
-            min_short: u32::MAX,
-            min_long: u32::MAX,
-            next_area: 0,
-            next_short: 0,
-            next_long: 0,
-        };
-        rows.len() + 1
-    ];
-    for idx in (0..rows.len()).rev() {
-        let d = &problem.demands[rows[idx].0];
-        let a = u64::from(d.width) * u64::from(d.height);
-        let prev = &suffix[idx + 1];
-        suffix[idx] = SuffixBounds {
-            area: prev.area + u128::from(a) * d.quantity as u128,
-            min_area: prev.min_area.min(a),
-            min_short: prev.min_short.min(d.width.min(d.height)),
-            min_long: prev.min_long.min(d.width.max(d.height)),
-            next_area: a,
-            next_short: d.width.min(d.height),
-            next_long: d.width.max(d.height),
-        };
-    }
-    let mut tree = Tree {
-        problem,
-        min_side,
-        sheet_area: area,
-        edge_relief: false,
-        suffix,
-        nodes: vec![empty],
-        remaining: 2 * CACHE_GEOMETRY,
-        best: None,
-        strict_cap: Some(incumbent_sheets - 1),
-        stop_at: lower_bound.max(1),
-        stopped: false,
-    };
+    let rows = ordered_rows(problem, rotatable);
+    let mut tree = Tree::new(problem, &rows, min_side);
+    tree.strict_cap = Some(incumbent_sheets - 1);
+    tree.stop_at = lower_bound.max(1);
     if tree.visit(&rows, 0, 0, &[]).is_none() {
         return ImprovementSearch::Unsupported;
     }
     match tree.best {
         Some(rank) => ImprovementSearch::Found(rank.4),
         None => ImprovementSearch::ProvedNone,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::two_d::{RectDemand2D, Sheet2D};
+
+    fn strips() -> TwoDProblem {
+        TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "stock".into(),
+                width: 6,
+                height: 3,
+                cost: 1.,
+                quantity: None,
+                kerf: 0,
+                edge_kerf_relief: false,
+            }],
+            demands: (0..3)
+                .map(|i| RectDemand2D {
+                    name: i.to_string(),
+                    width: 3,
+                    height: 2,
+                    quantity: 1,
+                    can_rotate: true,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn releasing_a_dense_branch_restores_the_geometry_budget_and_parent_edges() {
+        let mut p = strips();
+        p.sheets[0].width = 3 * 724;
+        p.sheets[0].height = 2;
+        p.demands[0].quantity = 724;
+        let mut tree = Tree::new(&p, &ordered_rows(&p, &[0, 1, 2]), 0);
+        let item = Oriented { width: 3, height: 2, rotated: false };
+        let mut ids = Vec::new();
+        assert_eq!(tree.fresh(&mut ids, 724, 0, item), Some(true));
+        assert_eq!(tree.nodes[ids[0]].waste, 0);
+        assert!(tree.remaining < CACHE_GEOMETRY);
+        assert!(tree.nodes.len() < CACHE_NODES);
+        tree.release(1);
+        assert_eq!(tree.remaining, 2 * CACHE_GEOMETRY);
+        assert_eq!(tree.nodes.len(), 1);
+        assert!(matches!(tree.nodes[0].edges[0], Edge::Unknown));
+        assert!(tree.score(0, 0, item).is_some());
+        assert_eq!(tree.advance(0, 0), Some(1));
+        assert_eq!(tree.nodes[1].placed.len(), 1);
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn single_worker_keeps_the_cached_search_for_a_long_tail() {
+        let mut p = strips();
+        p.sheets[0].width = 12;
+        p.demands[2].quantity = 4;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("one worker");
+        // Six rotated strips fill 12x3. A parallel sweep has no benefit here.
+        assert_eq!(pool.install(|| winning_mask(&p, &[0, 1, 2], 0)), Some(7));
+    }
+
+    #[test]
+    fn blocked_orientation_does_not_consume_cache_or_prevent_rotation() {
+        let mut p = strips();
+        p.demands[0].width = 2;
+        p.demands[0].height = 6;
+        let mut tree = Tree::new(&p, &ordered_rows(&p, &[0, 1, 2]), 0);
+        let mut ids = Vec::new();
+        let upright = Oriented { width: 2, height: 6, rotated: false };
+        assert_eq!(tree.fresh(&mut ids, 1, 0, upright), None);
+        assert!(ids.is_empty());
+        assert_eq!(tree.advance(0, 0), None);
+        assert_eq!(tree.remaining, 2 * CACHE_GEOMETRY);
+        assert_eq!(tree.nodes.len(), 1);
+
+        let rotated = Oriented { width: 6, height: 2, rotated: true };
+        assert_eq!(tree.fresh(&mut ids, 1, 1, rotated), Some(true));
+        assert_eq!(ids.len(), 1);
+        assert_eq!(tree.nodes[ids[0]].waste, 6);
+    }
+
+    #[test]
+    fn tightening_the_cap_rules_out_siblings_with_too_many_open_sheets() {
+        let mut p = strips();
+        // Two 4x4 squares force two sheets despite the area bound of one.
+        // The remaining strip fits either way, but after the first leaf the
+        // already-open sheets alone rule out every further improvement.
+        p.sheets[0].height = 6;
+        p.demands.truncate(2);
+        p.demands[0].width = 4;
+        p.demands[0].height = 4;
+        p.demands[0].quantity = 2;
+        p.demands[1].width = 1;
+        assert!(matches!(winning_mask_improving(&p, &[1], 0, 3, 1), ImprovementSearch::Found(0)));
+    }
+
+    #[test]
+    fn improving_search_tightens_the_cap_until_all_three_strips_turn() {
+        let p = strips();
+        let search = |count| winning_mask_improving(&p, &[0, 1, 2], 0, count, 1);
+        // The first mask uses two sheets. Only three 2x3 columns tile the sheet.
+        assert!(matches!(search(3), ImprovementSearch::Found(7)));
+        assert!(matches!(search(2), ImprovementSearch::Found(7)));
+        assert!(matches!(search(1), ImprovementSearch::ProvedNone));
+        assert_eq!(winning_mask(&p, &[0, 1, 2], 0), Some(7));
+        // On wider stock the first mask already fits. Only the fully
+        // rotated mask leaves a 3x3 offcut, so raising the threshold
+        // above three restores the original mask as the tie winner.
+        let mut wider = p;
+        wider.sheets[0].width = 9;
+        assert_eq!(winning_mask(&wider, &[0, 1, 2], 3), Some(7));
+        assert_eq!(winning_mask(&wider, &[0, 1, 2], 4), Some(0));
+    }
+
+    #[test]
+    fn both_searches_defer_when_the_one_sheet_per_piece_bound_is_unsafe() {
+        let check = |p: &TwoDProblem| {
+            p.validate().expect("valid packing input");
+            p.ensure_feasible_demands().expect("each piece can fit");
+            let bits = [0, 1, 2];
+            assert_eq!(winning_mask(p, &bits, 0), None);
+            assert!(matches!(
+                winning_mask_improving(p, &bits, 0, 3, 1),
+                ImprovementSearch::Unsupported
+            ));
+        };
+        let mut p = strips();
+        p.sheets[0].quantity = Some(2);
+        check(&p);
+        p.sheets[0].quantity = None;
+        p.sheets[0].cost = f64::MAX;
+        check(&p);
+
+        let mut p = strips();
+        p.sheets[0].width = 1 << 30;
+        p.sheets[0].height = 1 << 30;
+        p.demands[0].quantity = 14; // 16 full sheets have area 2^64.
+        check(&p);
+
+        let mut p = strips();
+        p.sheets.push(Sheet2D { name: "other".into(), ..p.sheets[0].clone() });
+        check(&p);
+    }
+
+    #[test]
+    fn search_limits_defer_instead_of_reporting_no_improvement() {
+        let mut p = strips();
+        let check = |p: &TwoDProblem, bits: &[usize]| {
+            assert_eq!(winning_mask(p, bits, 0), None);
+            assert!(matches!(
+                winning_mask_improving(p, bits, 0, 3, 1),
+                ImprovementSearch::Unsupported
+            ));
+        };
+        p.demands[0].quantity = 4095;
+        check(&p, &[0, 1, 2]);
+        p.demands[0].quantity = 1;
+        p.demands.extend((3..33).map(|i| RectDemand2D {
+            name: i.to_string(),
+            width: 1,
+            height: 1,
+            quantity: 1,
+            can_rotate: false,
+        }));
+        check(&p, &[0, 1, 2]);
+        p.demands.truncate(17);
+        for d in &mut p.demands {
+            d.width = 3;
+            d.height = 2;
+            d.can_rotate = true;
+        }
+        check(&p, &(0..17).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_single_path_can_exhaust_the_geometry_budget_before_the_node_limit() {
+        // Each successive node retains all preceding placements. The first
+        // 1024 copies alone require 1024 * 1025 / 2 rectangles.
+        let mut p = strips();
+        p.sheets[0].width = 3072;
+        p.sheets[0].height = 2;
+        p.demands[0].quantity = 1024;
+        assert_eq!(winning_mask(&p, &[0, 1, 2], 0), None);
+        assert!(matches!(
+            winning_mask_improving(&p, &[0, 1, 2], 0, 3, 2),
+            ImprovementSearch::Unsupported
+        ));
     }
 }

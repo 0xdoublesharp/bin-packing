@@ -74,7 +74,8 @@ fn l2_bound(cuts: &[Cut], cap: u32) -> usize {
     let mut lower = total.div_ceil(u64::from(cap)).max((n - mid) as u64);
 
     let eval = |alpha: u32, lower: &mut u64| {
-        if alpha == 0 || alpha > half {
+        // Both a positive cut and cap - weight + 1 are at least one.
+        if alpha > half {
             return;
         }
         let hi_lim = cap - alpha;
@@ -513,7 +514,9 @@ fn mbs_prime(
 
     impl Dfs<'_> {
         fn visit(&mut self, idx: usize, load: u32, count: usize) {
-            if self.best_load == self.room || self.probes == 0 {
+            // The caller stops on an exact fill, but the descent itself
+            // may have consumed the last probe.
+            if self.probes == 0 {
                 return;
             }
             if load > self.best_load || (load == self.best_load && count < self.best_count) {
@@ -1196,9 +1199,8 @@ fn polarize_cascade(bins: &mut Vec<Bin>, cap: u32, budget: &mut usize) -> bool {
                 if *budget == 0 || pair_moves >= 48 {
                     break 'pair_pol;
                 }
-                if bins[j].load == cap {
-                    continue;
-                }
+                // With no extra cut, repartition_pair already rejects either
+                // full bin before spending probes, including a newly full i.
                 if let Some((na, nb)) = repartition_pair(&bins[i], &bins[j], None, cap, budget) {
                     bins[i] = na;
                     bins[j] = nb;
@@ -1646,6 +1648,9 @@ pub(super) fn improve(
     }
     seen.into_iter().all(|v| v).then_some(bins)
 }
+
+#[cfg(test)]
+mod decisions;
 
 #[cfg(test)]
 mod tests {

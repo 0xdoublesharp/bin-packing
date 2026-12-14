@@ -482,4 +482,10 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn repeated_stock_candidate_declines_parts_that_fit_neither_orientation() {
+        let p = repeated(5, 7, 8, 3, 2);
+        assert!(candidate(&p, &TwoDOptions::default()).expect("unsupported geometry").is_none());
+    }
 }

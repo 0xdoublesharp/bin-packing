@@ -514,18 +514,26 @@ impl Search<'_> {
                 self.waste += waste;
                 self.path.push((stock_index, counts));
                 self.visit(next_cost, length)?;
-                if let Some((_, counts)) = self.path.pop() {
-                    for (left, count) in self.remaining.iter_mut().zip(counts) {
-                        *left += count;
-                    }
-                }
-                self.waste -= waste;
-                self.usage[stock_index] -= 1;
+                self.backtrack(waste)?;
                 if self.truncated.is_some() {
                     return Ok(());
                 }
             }
         }
+        Ok(())
+    }
+
+    // Undo the exact stock and counts pushed by the caller. An empty path
+    // must never silently change inventory while leaving demand untouched.
+    fn backtrack(&mut self, waste: u64) -> Result<()> {
+        let Some((stock_index, counts)) = self.path.pop() else {
+            return Err(BinPackingError::Unsupported("arc-flow search path is empty".into()));
+        };
+        for (left, count) in self.remaining.iter_mut().zip(counts) {
+            *left += count;
+        }
+        self.waste -= waste;
+        self.usage[stock_index] -= 1;
         Ok(())
     }
 
@@ -578,5 +586,103 @@ impl Search<'_> {
                 notes: Vec::new(),
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::one_d::CutDemand1D;
+
+    fn singletons(quantity: usize) -> OneDProblem {
+        OneDProblem {
+            stock: vec![Stock1D {
+                name: "bar".into(),
+                length: 10,
+                trim: 1,
+                kerf: 1,
+                cost: 1.,
+                available: None,
+            }],
+            demands: vec![CutDemand1D { name: "cut".into(), length: 9, quantity }],
+        }
+    }
+
+    #[test]
+    fn graph_and_search_budgets_stop_at_different_boundaries() {
+        // With only a singleton or an empty pattern, the graph has two
+        // nodes and two arcs. Each descent charges both an arc and a state.
+        let p = singletons(6);
+        for limit in 1..=5 {
+            let opts = OneDOptions {
+                exact_pattern_limit: limit,
+                column_generation_rounds: 1,
+                ..Default::default()
+            };
+            let s = solve_1d_arc_flow(p.clone(), opts).expect("retained incumbent");
+            let reason = if limit < 4 { "graph budget" } else { "search budget" };
+            assert!(s.metrics.notes.iter().any(|note| note.contains(reason)));
+            assert_eq!(s.stock_count, 6);
+            assert!(!s.exact && s.unplaced.is_empty());
+        }
+        // Running out of memo slots alone must not truncate the search.
+        let opts = OneDOptions {
+            exact_pattern_limit: 4,
+            column_generation_rounds: 8,
+            ..Default::default()
+        };
+        let s = solve_1d_arc_flow(p, opts).expect("complete search");
+        assert!(s.exact && s.metrics.notes.iter().any(|note| note.contains("memo_states=4 ")));
+    }
+
+    #[test]
+    fn inexact_integer_cost_sums_disable_memoization() {
+        for cost in [1_u64 << 52, 1_u64 << 54] {
+            let mut p = singletons(3);
+            p.stock[0].cost = cost as f64;
+            let s = solve_1d_min_cost(p, OneDOptions::default()).expect("finite costs");
+            assert_eq!(s.total_cost, 3. * cost as f64);
+            assert!(s.exact && s.metrics.notes.iter().any(|note| note.contains("memo_states=0 ")));
+        }
+    }
+
+    #[test]
+    fn cost_search_prefers_placing_a_missing_cut_and_rechecks_the_pattern() {
+        let problem = singletons(2);
+        let mut limited = problem.clone();
+        limited.stock[0].available = Some(1);
+        let incumbent =
+            crate::one_d::solve_1d(limited, OneDOptions::default()).expect("partial witness");
+        assert_eq!(incumbent.unplaced.len(), 1);
+        // At a terminal node, a more expensive complete plan wins over
+        // leaving one missing. No more arcs are needed to evaluate it.
+        let mut search = Search {
+            objective: Objective::Cost,
+            problem: &problem,
+            graphs: &[],
+            incumbent,
+            remaining: vec![0],
+            usage: vec![2],
+            path: vec![(0, vec![1]), (0, vec![1])],
+            waste: 0,
+            memo: HashMap::new(),
+            memo_limit: 0,
+            budget: Budget::new(1),
+            states: 0,
+            patterns: 0,
+            truncated: None,
+        };
+        search.visit(2., 9).expect("full witness");
+        assert!(search.incumbent.unplaced.is_empty());
+        assert_eq!(search.incumbent.total_cost, 2.);
+        search.backtrack(0).expect("restore first copy");
+        search.backtrack(0).expect("restore second copy");
+        assert!(matches!(search.backtrack(0), Err(BinPackingError::Unsupported(_))));
+        assert_eq!(search.remaining, [2]);
+        assert_eq!(search.usage, [0]);
+        search.path = vec![(0, vec![2])];
+        search.remaining[0] = 0;
+        search.usage[0] = 1;
+        assert!(matches!(search.solution(), Err(BinPackingError::Unsupported(_))));
     }
 }

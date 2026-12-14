@@ -283,8 +283,8 @@ def main():
     parser.add_argument('--target-dir', required=True, type=Path)
     parser.add_argument('--toolchain', default=DEFAULT_TOOLCHAIN)
     parser.add_argument('--jobs', type=int, default=4)
-    parser.add_argument('--min-lines', type=float, default=97)
-    parser.add_argument('--min-branches', type=float, default=90)
+    parser.add_argument('--min-lines', type=float, default=99.1)
+    parser.add_argument('--min-branches', type=float, default=99.1)
     args = parser.parse_args()
     if args.jobs < 1 or not 0 <= args.min_lines <= 100 or not 0 <= args.min_branches <= 100:
         parser.error('jobs must be positive and coverage minimums must be between 0 and 100')

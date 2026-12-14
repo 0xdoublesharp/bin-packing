@@ -147,4 +147,29 @@ mod tests {
             assert!(!check_candidate(&input(), &placements, 1), "corruption {change}");
         }
     }
+
+    #[test]
+    fn coincident_placements_on_different_sheets_and_out_of_range_sources() {
+        let mut p = input();
+        let mut placements = valid();
+        placements[1].sheet_index = 1;
+        placements[1].x = 0;
+        assert!(check_candidate(&p, &placements, 2));
+        placements[1].demand_index = usize::MAX;
+        assert!(!check_candidate(&p, &placements, 2));
+        p.sheets.push(p.sheets[0].clone());
+        assert!(!check_candidate(&p, &valid(), 1));
+    }
+
+    #[test]
+    fn height_alone_can_exceed_the_normalized_grid_limit() {
+        let mut p = input();
+        p.sheets[0].height = 33;
+        let result = super::super::solve_2d_grid_refined(p, Default::default(), Default::default())
+            .expect("baseline");
+        assert_eq!(
+            result.refinement.skip_reason,
+            Some(super::super::RefinementSkipReason2D::GridTooLarge)
+        );
+    }
 }

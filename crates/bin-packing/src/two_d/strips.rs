@@ -253,6 +253,13 @@ mod tests {
             .map(|(id, length)| Entry { id, length, value: length.into() })
             .collect();
         assert_eq!(take(&mut pool, 2500, &mut 0).expect("true residual").len(), 3);
+        let mut pool: Vec<_> = [1000, 1001, 500]
+            .into_iter()
+            .enumerate()
+            .map(|(id, length)| Entry { id, length, value: length.into() })
+            .collect();
+        assert_eq!(take(&mut pool, 2500, &mut 0).expect("overfull window").len(), 2);
+        assert_eq!(pool.len(), 1);
     }
 
     #[test]
@@ -315,6 +322,14 @@ mod tests {
                 })
                 .collect(),
         };
+        for (width, height, can_rotate) in [(6, 21, false), (6, 38, true), (17, 21, true)] {
+            let mut impossible = p.clone();
+            let part = &mut impossible.demands[0];
+            part.width = width;
+            part.height = height;
+            part.can_rotate = can_rotate;
+            assert!(build(&impossible, false, 39, &mut 0).is_none());
+        }
         for transpose in [false, true] {
             let layouts = build(&p, transpose, 39, &mut 0).expect("strip packing");
             let s = TwoDSolution::from_layouts(

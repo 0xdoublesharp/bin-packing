@@ -381,6 +381,21 @@ mod tests {
         let mut tight = base.clone();
         tight.bins[0].shape = rectangle(3., 3.);
         compare(tight, open.clone());
+        compare(base.clone(), IrregularOptions { bin_spacing: 0.5, ..open.clone() });
+        // The two trapezoids tile a 5 x 4 rectangle. Both fit alone, but
+        // a successful pairing must not authorize an overlong shelf.
+        let mut overlong = base.clone();
+        overlong.demands = vec![
+            fixed_demand(polygon(&[(0., 0.), (4., 0.), (1., 4.), (0., 4.)]), 1),
+            fixed_demand(polygon(&[(3., 0.), (4., 0.), (4., 4.), (0., 4.)]), 1),
+        ];
+        compare(overlong, open.clone());
+        // log2 can round to the lower integer here, leaving a profile one
+        // tick too wide. Ordinary contact search can still fit both parts.
+        let mut rounded = base.clone();
+        rounded.bins[0].shape = rectangle(2049., 1.);
+        rounded.demands = vec![fixed_demand(rectangle(1024_f64.next_up(), 1.), 2)];
+        compare(rounded, open.clone());
         let mut single = base.clone();
         single.demands[0].quantity = 1;
         compare(single, open.clone());
@@ -397,6 +412,30 @@ mod tests {
             solve_irregular_strip(base, invalid),
             Err(crate::BinPackingError::InvalidConstraint { .. })
         ));
+    }
+
+    #[test]
+    fn paired_triangles_fit_with_unused_stock_above_the_shelf() {
+        let triangle = polygon(&[(0., 0.), (3., 0.), (0., 4.)]);
+        let options = IrregularOptions {
+            objective: IrregularObjective::OpenDimensionX,
+            rotation_step_degrees: 2.,
+            max_orientations: 128,
+            ..Default::default()
+        };
+        // The larger rotation set exceeds the insertion cache and profile
+        // limits. The complementary pair remains available in either case.
+        let mut discrete = fixed_demand(triangle.clone(), 2);
+        discrete.allowed_rotations.push(RotationRange2D { start: 180., end: 180. });
+        for part in [discrete, demand(triangle, 2)] {
+            let problem =
+                IrregularProblem { bins: vec![bin(rectangle(10., 6.))], demands: vec![part] };
+            let result = solve_irregular_strip(problem.clone(), options.clone()).expect("strip");
+            validate_irregular(&problem, &result).expect("original triangles");
+            assert_eq!(result.algorithm, "native_irregular_strip");
+            let layout = &result.layouts[0];
+            assert_eq!((layout.used_width, layout.used_height, layout.used_area), (3., 4., 12.));
+        }
     }
 
     #[test]
@@ -766,6 +805,28 @@ mod tests {
     }
 
     #[test]
+    fn circle_contacts_respect_stock_margins_and_polygon_defects() {
+        let mut p = IrregularProblem {
+            bins: vec![bin(circle(0., 0., 3.))],
+            demands: vec![fixed_demand(circle(0., 0., 2.), 1)],
+        };
+        let options = IrregularOptions { bin_spacing: 1., ..Default::default() };
+        let exact = assert_valid(&p, options.clone());
+        assert!(exact.feasible);
+        assert_eq!(exact.layouts[0].used_width, 5.);
+        p.bins[0].spacing = 1.01;
+        let tight = assert_valid(&p, options);
+        assert_eq!(tight.unplaced_quantities, [1]);
+        assert!(tight.layouts.is_empty());
+
+        p.bins[0] = bin(rectangle(12., 6.));
+        p.bins[0].defects.push(rectangle(6., 6.));
+        let cut = assert_valid(&p, IrregularOptions { defect_spacing: 1., ..Default::default() });
+        assert!(cut.feasible);
+        assert!(cut.layouts[0].placements[0].x >= 9.);
+    }
+
+    #[test]
     fn circular_arcs_keep_analytic_area_and_a_conservative_envelope() {
         let semicircle = Shape2D {
             components: vec![Polygon2D {
@@ -931,6 +992,7 @@ mod tests {
         for (objective, width, height, extent) in [
             (IrregularObjective::OpenDimensionX, 10.0, 2.0, (4.0, 2.0)),
             (IrregularObjective::OpenDimensionY, 2.0, 10.0, (2.0, 4.0)),
+            (IrregularObjective::OpenDimensionY, 10.0, 10.0, (4.0, 2.0)),
             (IrregularObjective::OpenDimensionXY, 10.0, 2.0, (4.0, 2.0)),
         ] {
             let problem = IrregularProblem {
@@ -945,6 +1007,39 @@ mod tests {
             assert_eq!(result.layouts.len(), 1);
             assert_eq!((result.layouts[0].used_width, result.layouts[0].used_height), extent);
         }
+    }
+
+    #[test]
+    fn exact_fit_exhausts_the_probe_budget_between_orientations() {
+        let mut part = fixed_demand(rectangle(2., 1.), 1);
+        part.allowed_rotations.push(RotationRange2D { start: 90., end: 90. });
+        let problem = IrregularProblem { bins: vec![bin(rectangle(2., 1.))], demands: vec![part] };
+        let result =
+            assert_valid(&problem, IrregularOptions { max_states: 1, ..Default::default() });
+        assert!(result.feasible && result.search_truncated);
+        assert_eq!(result.explored_states, 1);
+        assert_eq!(result.layouts[0].placements[0].rotation_degrees, 0.);
+    }
+
+    #[test]
+    fn skipping_the_last_copy_keeps_a_more_profitable_partial_layout() {
+        // The small part has higher profit density, but blocks the more
+        // valuable full sheet. Neither layout can fit the last demand.
+        let problem = IrregularProblem {
+            bins: vec![IrregularBin { quantity: Some(1), ..bin(rectangle(2., 2.)) }],
+            demands: vec![
+                IrregularDemand { profit: 2., ..fixed_demand(rectangle(1., 1.), 1) },
+                IrregularDemand { profit: 6., ..fixed_demand(rectangle(2., 2.), 1) },
+                fixed_demand(rectangle(3., 3.), 1),
+            ],
+        };
+        let options =
+            IrregularOptions { objective: IrregularObjective::Knapsack, ..Default::default() };
+        let greedy = assert_valid(&problem, IrregularOptions { max_states: 0, ..options.clone() });
+        assert_eq!(greedy.total_profit, 2.);
+        let packed = assert_valid(&problem, options);
+        assert_eq!(packed.total_profit, 6.);
+        assert_eq!(packed.unplaced_quantities, [1, 0, 1]);
     }
 
     #[test]
@@ -970,6 +1065,14 @@ mod tests {
         let decoded: IrregularSolution =
             serde_json::from_str(&encoded).expect("deserialize irregular result");
         validate_irregular(&problem, &decoded).expect("serialized independent readback");
+
+        let mut overlapping = problem;
+        let components = &mut overlapping.demands[0].shape.components;
+        components[1] = components[0].clone();
+        assert!(matches!(
+            solve_irregular(overlapping, IrregularOptions::default()),
+            Err(crate::BinPackingError::InvalidConstraint { field, .. }) if field == "shape.components"
+        ));
     }
 
     #[test]
@@ -1702,13 +1805,18 @@ mod tests {
         let baseline = assert_valid(&problem, IrregularOptions::default());
         assert!(baseline.feasible);
         assert_eq!(baseline.layouts.len(), 2);
-        let mutations: [fn(&mut IrregularSolution); 9] = [
+        let mutations: [fn(&mut IrregularSolution); 11] = [
             |result| result.algorithm.clear(),
             |result| result.unplaced_quantities.clear(),
             |result| result.explored_states = result.options.max_states.saturating_add(1),
             |result| result.construction_probes = 32_769,
             |result| result.layouts[0].bin_index = usize::MAX,
             |result| result.layouts[0].placements.clear(),
+            |result| result.layouts.push(result.layouts[0].clone()),
+            |result| {
+                let placement = result.layouts[0].placements[0].clone();
+                result.layouts[0].placements.resize(3, placement);
+            },
             |result| result.feasible = false,
             |result| result.layouts[0].used_height = f64::NAN,
             |result| result.options.objective = IrregularObjective::OpenDimensionX,

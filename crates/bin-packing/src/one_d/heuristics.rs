@@ -245,7 +245,7 @@ pub(super) fn solve_portfolio(
                     eliminate_bins(problem, &mut bins, options.improvement_rounds);
                 }
                 if cutoff != usize::MAX {
-                    if !unplaced.is_empty() || bins.len() >= cutoff {
+                    if bins.len() >= cutoff {
                         return Ok(None);
                     }
                     for piece in bins.iter_mut().flat_map(|bin| &mut bin.pieces) {
@@ -468,33 +468,31 @@ fn scan_with_slack(
             {
                 return Ok(None);
             }
-            let stock = &problem.stock[stock_index];
-            let mut bin = PackedBin::new(stock_index);
-            let piece_name = piece.name.clone();
-            let piece_length = piece.length;
-            let inserted = bin.add_piece(piece.clone(), stock);
-
-            // `choose_new_stock` already filtered by `stock.usable_length() >=
-            // piece.length`, so a fresh empty bin must accept the piece. If it
-            // doesn't we have an internal invariant violation — report it as
-            // `Unsupported` so callers can distinguish it from a legitimate
-            // infeasible-demand error.
-            debug_assert!(inserted, "fresh bin rejected a feasibility-checked piece");
-            if !inserted {
-                return Err(BinPackingError::Unsupported(format!(
-                    "internal invariant violation: fresh bin rejected piece \
-                    `{piece_name}` of length {piece_length}"
-                )));
-            }
-
-            bins.push(bin);
+            bins.push(open_bin(problem, stock_index, piece)?);
             usage_counts[stock_index] = usage_counts[stock_index].saturating_add(1);
+        } else if slack.is_some() {
+            // A bounded trial competes with a complete incumbent. It
+            // cannot win once even one cut is unplaced.
+            return Ok(None);
         } else {
             unplaced.push(piece.clone());
         }
     }
 
     Ok(Some((bins, unplaced)))
+}
+
+// A rejected cut after stock selection is an internal inconsistency,
+// distinct from a demand that cannot be filled from available inventory.
+fn open_bin(problem: &OneDProblem, stock_index: usize, piece: &PieceInstance) -> Result<PackedBin> {
+    let mut bin = PackedBin::new(stock_index);
+    if !bin.add_piece(piece.clone(), &problem.stock[stock_index]) {
+        return Err(BinPackingError::Unsupported(format!(
+            "internal invariant violation: fresh bin rejected piece `{}` of length {}",
+            piece.name, piece.length
+        )));
+    }
+    Ok(bin)
 }
 
 fn choose_existing_bin(
@@ -1306,5 +1304,134 @@ mod tests {
         let donor = [removable_piece.clone(), removable_piece];
         assert_eq!(plan_reinsertion(&saw, &full_bins, &[9, 0], 1, &donor), Some(vec![0, 0]));
         assert!(plan_reinsertion(&saw, &full_bins, &[8, 0], 1, &donor).is_none());
+    }
+
+    #[test]
+    fn best_fit_certifies_the_bound_after_three_bar_repair_fails() {
+        // First fit leaves a lone 3 on a seventh bar. Reaching six needs
+        // more than a local exchange: 13+3+3, 10+7+2, 7+7+4 and three pairs.
+        let mut p = problem();
+        p.stock[0].length = 19;
+        p.demands = [13, 11, 11, 10, 10, 9, 8, 8, 7, 7, 7, 4, 3, 3, 2]
+            .into_iter()
+            .enumerate()
+            .map(|(i, length)| CutDemand1D { name: i.to_string(), length, quantity: 1 })
+            .collect();
+        let opts = OneDOptions::default();
+        assert_eq!(solve_ffd(&p, &opts).expect("first fit").stock_count, 7);
+        for available in [None, Some(6)] {
+            p.stock[0].available = available;
+            let s = solve_portfolio(&p, &opts).expect("portfolio");
+            assert_eq!(s.algorithm, "best_fit_decreasing");
+            assert_eq!((s.stock_count, s.lower_bound, s.metrics.iterations), (6, Some(6.), 2));
+            assert!(s.exact && s.unplaced.is_empty());
+        }
+    }
+
+    #[test]
+    fn indexed_restarts_stop_when_another_bar_cannot_help() {
+        let mut p = problem();
+        p.demands = vec![CutDemand1D { name: "large".into(), length: 60, quantity: 128 }];
+        for strategy in [PlacementStrategy::FirstFit, PlacementStrategy::BestFit] {
+            let (bars, unplaced) = pack_ordered_capped(&p, p.expanded_pieces(), strategy, Some(2))
+                .expect("capped packing");
+            assert_eq!((bars.len(), unplaced.len()), (2, 1));
+            assert_eq!(unplaced[0].length, 60);
+        }
+        p.demands[0].length = 101;
+        assert!(matches!(
+            pack_indexed(&p.stock[0], p.expanded_pieces(), PlacementStrategy::FirstFit, None),
+            Err(BinPackingError::Unsupported(_))
+        ));
+    }
+
+    fn order(cap: u32, available: Option<usize>, rows: &[(u32, usize)]) -> OneDProblem {
+        let mut p = problem();
+        p.stock[0].length = cap;
+        p.stock[0].available = available;
+        p.demands = rows
+            .iter()
+            .map(|&(length, quantity)| CutDemand1D { name: length.to_string(), length, quantity })
+            .collect();
+        p
+    }
+
+    #[test]
+    fn improved_restarts_restore_labels_and_need_a_complete_witness_to_certify() {
+        let options = OneDOptions {
+            improvement_rounds: 1,
+            multistart_runs: 8,
+            seed: Some(12),
+            ..Default::default()
+        };
+        let complete = order(9, None, &[(1, 3), (2, 6), (3, 8), (5, 3), (6, 4), (7, 2), (8, 4)]);
+        let s = solve_portfolio(&complete, &options).expect("successful restart");
+        assert_eq!(s.algorithm, "local_search");
+        assert_eq!((s.stock_count, s.lower_bound, s.exact), (14, Some(14.), true));
+        assert!(s.unplaced.is_empty());
+        assert!(s.layouts.iter().flat_map(|b| &b.cuts).all(|c| c.name == c.length.to_string()));
+
+        // Count equals the length bound of eight but the six largest cuts
+        // cannot take a partner. The restart only reduces the wasted length.
+        let shortage = order(9, Some(8), &[(3, 3), (4, 1), (5, 2), (7, 3), (8, 3)]);
+        let s = solve_portfolio(&shortage, &options).expect("partial restart");
+        assert_eq!(s.algorithm, "local_search");
+        assert_eq!((s.stock_count, s.total_waste, s.lower_bound, s.exact), (8, 11, None, false));
+        assert!(!s.unplaced.is_empty());
+    }
+
+    #[test]
+    fn indexed_restart_with_shortages_cannot_replace_a_complete_incumbent() {
+        let p = order(17, Some(67), &[(1, 49), (4, 14), (7, 16), (10, 39), (14, 16), (15, 12)]);
+        let opts = OneDOptions {
+            algorithm: OneDAlgorithm::LocalSearch,
+            improvement_rounds: 1,
+            multistart_runs: 1,
+            seed: Some(12),
+            ..Default::default()
+        };
+        let mut pieces = p.expanded_pieces();
+        sort_pieces_descending(&mut pieces);
+        let mut rng = SmallRng::seed_from_u64(crate::parallel::iteration_seed(12, 0));
+        perturb_piece_order(&mut pieces, &mut rng);
+        let (_, missing) = pack_ordered(&p, pieces, PlacementStrategy::BestFit).expect("restart");
+        assert!(!missing.is_empty());
+        let s = solve_portfolio(&p, &opts).expect("portfolio");
+        assert!(s.unplaced.is_empty());
+        assert_eq!(s.stock_count, 67);
+    }
+
+    #[test]
+    fn completion_can_improve_again_after_an_exchange() {
+        let p = order(11, Some(84), &[(2, 58), (3, 23), (5, 23), (6, 27), (7, 22), (10, 24)]);
+        let opts = OneDOptions {
+            improvement_rounds: 1,
+            multistart_runs: 8,
+            seed: Some(12),
+            ..Default::default()
+        };
+        let mut pieces = p.expanded_pieces();
+        sort_pieces_descending(&mut pieces);
+        let (mut bins, mut tail) =
+            pack_ordered(&p, pieces, PlacementStrategy::FirstFit).expect("first fit");
+        assert!(crate::one_d::exchange::repair(&p.stock[0], &mut bins, &mut tail, 78, 1));
+        let s = solve_portfolio(&p, &opts).expect("portfolio");
+        assert!(s.stock_count < bins.len() && s.unplaced.is_empty());
+        assert!(s.metrics.notes.iter().any(|n| n.contains("bin_completion")));
+    }
+
+    #[test]
+    fn opening_a_bar_rechecks_usable_length_after_stock_selection() {
+        let mut p = problem();
+        let cut = p.expanded_pieces().remove(0);
+        p.stock[0].trim = 55;
+        let bin = open_bin(&p, 0, &cut).expect("exact fit");
+        assert_eq!(bin.remaining_length(&p.stock[0]), 0);
+        p.stock[0].trim += 1;
+        assert!(matches!(
+            open_bin(&p, 0, &cut),
+            Err(BinPackingError::Unsupported(message))
+                if message.contains(&cut.name) && message.contains("45")
+        ));
     }
 }

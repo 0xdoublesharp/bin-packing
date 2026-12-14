@@ -25,7 +25,7 @@ pub(super) fn repair(
     }
     // Destroying a whole sheet is disruptive when it holds many small parts.
     if count >= 10 * target {
-        return partial_repair(problem, seed, cfg, target);
+        return partial_repair(problem, seed, cfg, target, 12_000, 24_000_000);
     }
     // First use ordinary monotone acceptance with longer searches. Then
     // allow a temporary increase in leftover weight, always measured from
@@ -134,9 +134,9 @@ fn partial_repair(
     seed: u64,
     cfg: &Rr2DConfig<'_>,
     target: usize,
+    limit: usize,
+    probes: usize,
 ) -> RepairResult {
-    const LIMIT: usize = 12_000;
-    const PROBES: usize = 24_000_000;
     let make = || {
         (0..target)
             .map(|_| SlicingTree2D::new(cfg.cap_w, cfg.cap_h, cfg.min_w, cfg.min_h))
@@ -153,11 +153,11 @@ fn partial_repair(
     let mut cur_cost = u128::MAX;
     let mut scratch = RrScratch {
         rng: SmallRng::seed_from_u64(seed),
-        budget: PROBES,
+        budget: probes,
         out: Vec::new(),
         left: Vec::new(),
     };
-    for it in 0..LIMIT {
+    for it in 0..limit {
         pool.clear();
         if it == 0 || it - best_iter >= 5000 {
             best = u128::MAX;
@@ -176,11 +176,12 @@ fn partial_repair(
             let anchor = (scratch.rng.next_u32() as usize) % target;
             for (i, (t, dst)) in current.iter().zip(&mut trial).enumerate() {
                 dst.clear();
-                if t.root != NO_NODE {
-                    let rate = if i == anchor && target > 2 { pct * 2 } else { pct };
-                    dst.root = t.prune_into(t.root, dst, &mut pool, &mut scratch.rng, rate);
-                    dst.restore_slack();
-                }
+                // A saved trial has at least one unplaced part, and
+                // try_insert always accepts a fitting shape on an empty
+                // sheet. Thus every saved sheet has a root.
+                let rate = if i == anchor && target > 2 { pct * 2 } else { pct };
+                dst.root = t.prune_into(t.root, dst, &mut pool, &mut scratch.rng, rate);
+                dst.restore_slack();
             }
             if pool.len() == left.len() {
                 continue;
@@ -215,7 +216,7 @@ fn partial_repair(
         let mut cost = 0;
         for &(_, row) in &order {
             let Some(inserted) = try_insert(&mut trial, cfg, row, mv, &mut scratch) else {
-                return (None, it + 1, PROBES - scratch.budget);
+                return (None, it + 1, probes - scratch.budget);
             };
             if !inserted {
                 cost += u128::from(cfg.shapes[row].area);
@@ -237,7 +238,7 @@ fn partial_repair(
             return (
                 Some(materialize_placements(problem, cfg.kerf, bins)),
                 it + 1,
-                PROBES - scratch.budget,
+                probes - scratch.budget,
             );
         }
         if cost <= allowed {
@@ -250,5 +251,47 @@ fn partial_repair(
             }
         }
     }
-    (None, LIMIT, PROBES - scratch.budget)
+    (None, limit, probes - scratch.budget)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::two_d::RectDemand2D;
+
+    #[test]
+    fn interrupted_partial_repairs_do_not_emit_incomplete_sheets() {
+        let p = TwoDProblem {
+            sheets: vec![],
+            demands: vec![RectDemand2D {
+                name: "tile".into(),
+                width: 3,
+                height: 3,
+                quantity: 30,
+                can_rotate: false,
+            }],
+        };
+        let (shapes, min_w, min_h) = super::super::fitting_shapes(&p, 0, 8, 8).expect("fits");
+        let cfg = Rr2DConfig {
+            cap_w: 8,
+            cap_h: 8,
+            min_w,
+            min_h,
+            kerf: 0,
+            guillotine: true,
+            lower: 1,
+            shapes: &shapes,
+            probe_budget: 1000,
+        };
+        let (empty, iterations, probes) = partial_repair(&p, 2, &cfg, 3, 100, 0);
+        assert!(empty.is_none());
+        assert_eq!((iterations, probes), (1, 0));
+        let (empty, iterations, probes) = partial_repair(&p, 2, &cfg, 3, 100, 100_000);
+        assert!(empty.is_none());
+        assert_eq!(iterations, 100);
+        assert!(probes > 0 && probes < 100_000);
+        let mut tree = SlicingTree2D::new(8, 8, 3, 3);
+        tree.restore_slack();
+        assert!(tree.live.is_empty());
+    }
 }

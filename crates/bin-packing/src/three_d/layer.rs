@@ -293,37 +293,10 @@ fn solve_with_inner(
             let (placements_2d, _leftover_2d) =
                 place_into_sheet(&items_2d, bin.width, bin.depth, inner, &two_d_options)?;
 
-            if placements_2d.is_empty() {
-                // The 2D backend could not place anything from this
-                // candidate set into the layer — which should not
-                // normally happen because the candidates already fit the
-                // bin's footprint. Guard against an infinite loop: if
-                // nothing was placed, the leftover set equals the input,
-                // so open a new bin.
+            if !recover_layer(&placements_2d, &mut pending, layer_y_offset, &mut bin_ok_placements)?
+            {
                 break;
             }
-
-            // Map each synthetic 2D placement name back to the exact
-            // pending item index. Demand names are not required to be
-            // unique, so name-based occurrence matching is not safe here.
-            let mut consumed_mask = vec![false; pending.len()];
-            for p2d in &placements_2d {
-                let idx = parse_layer_item_index(&p2d.name)
-                    .filter(|&i| i < pending.len() && !consumed_mask[i])
-                    .ok_or_else(|| BinPackingError::InvalidSolution {
-                        reason: "layer backend returned an unknown or repeated item".into(),
-                    })?;
-                consumed_mask[idx] = true;
-                bin_ok_placements.push(build_placement(p2d, &pending[idx], layer_y_offset));
-            }
-
-            let mut retain_cursor: usize = 0;
-            pending.retain(|_| {
-                let keep = !consumed_mask[retain_cursor];
-                retain_cursor += 1;
-                keep
-            });
-
             layer_y_offset = layer_y_offset.saturating_add(layer_height);
 
             if layer_y_offset == bin.height {
@@ -331,12 +304,9 @@ fn solve_with_inner(
             }
         }
 
-        if bin_ok_placements.is_empty() {
-            return Err(BinPackingError::InvalidSolution {
-                reason: "layer backend could not place any compatible item in an empty bin".into(),
-            });
-        }
-
+        // A compatible first item was selected and recover_layer
+        // rejects a floor solver that makes no progress on a fresh bin.
+        debug_assert!(!bin_ok_placements.is_empty());
         bin_placements.push((bin_index, bin_ok_placements));
     }
 
@@ -401,6 +371,46 @@ fn layer_items<'a>(
         });
     }
     items
+}
+
+/// Append a layer to this bin and remove its boxes from the pending queue.
+/// An empty layer can finish a partially filled bin. An empty first layer
+/// would repeat the same work forever.
+fn recover_layer(
+    placements_2d: &[Placement2D],
+    pending: &mut Vec<OrientedItem>,
+    layer_y_offset: u32,
+    bin_ok_placements: &mut Vec<Placement3D>,
+) -> Result<bool> {
+    if placements_2d.is_empty() {
+        if bin_ok_placements.is_empty() {
+            return Err(BinPackingError::InvalidSolution {
+                reason: "layer backend could not place any compatible item in an empty bin".into(),
+            });
+        }
+        return Ok(false);
+    }
+    // Map each synthetic 2D placement name back to the exact
+    // pending item index. Demand names are not required to be
+    // unique, so name-based occurrence matching is not safe here.
+    let mut consumed_mask = vec![false; pending.len()];
+    for p2d in placements_2d {
+        let idx = parse_layer_item_index(&p2d.name)
+            .filter(|&i| i < pending.len() && !consumed_mask[i])
+            .ok_or_else(|| BinPackingError::InvalidSolution {
+                reason: "layer backend returned an unknown or repeated item".into(),
+            })?;
+        consumed_mask[idx] = true;
+        bin_ok_placements.push(build_placement(p2d, &pending[idx], layer_y_offset));
+    }
+
+    let mut retain_cursor: usize = 0;
+    pending.retain(|_| {
+        let keep = !consumed_mask[retain_cursor];
+        retain_cursor += 1;
+        keep
+    });
+    Ok(true)
 }
 
 /// Convert a 2D placement on the bin floor into a 3D placement at the
@@ -860,5 +870,78 @@ mod tests {
         let not_guillotine = solve_layer_building(&problem, &ThreeDOptions::default())
             .expect("solve non-guillotine");
         assert!(!not_guillotine.guillotine);
+    }
+
+    #[test]
+    fn layer_recovery_checks_progress_and_pending_identity() {
+        let item = problem_one_box().expanded_items().pop().expect("single cube");
+        let mut pending = vec![
+            OrientedItem {
+                item,
+                rotation: Rotation3D::Xyz,
+                x_extent: 4,
+                y_extent: 4,
+                z_extent: 4,
+            };
+            2
+        ];
+        let floor = Placement2D {
+            name: "__layer_item_0__".into(),
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+            rotated: false,
+        };
+        assert!(recover_layer(&[], &mut pending, 0, &mut vec![]).is_err());
+        let unknown = Placement2D { name: "__layer_item_2__".into(), ..floor.clone() };
+        assert!(recover_layer(&[unknown], &mut pending, 0, &mut vec![]).is_err());
+        assert!(
+            recover_layer(&[floor.clone(), floor.clone()], &mut pending, 0, &mut vec![]).is_err()
+        );
+        let mut output = vec![];
+        assert!(recover_layer(&[floor], &mut pending, 0, &mut output).expect("first layer"));
+        assert!(!recover_layer(&[], &mut pending, 4, &mut output).expect("end bin"));
+        assert_eq!((pending.len(), output.len()), (1, 1));
+    }
+
+    #[test]
+    fn later_smaller_bin_wins_when_both_accept_the_footprint() {
+        let mut p = problem_one_box();
+        p.bins.push(Bin3D { name: "small".into(), width: 4, ..p.bins[0].clone() });
+        let solution = solve_layer_building(&p, &ThreeDOptions::default()).expect("solve");
+        assert_eq!(solution.layouts[0].bin_name, "small");
+    }
+
+    #[test]
+    fn a_shortage_does_not_bound_the_number_of_layers() {
+        let mut p = problem_one_box();
+        p.bins[0].quantity = Some(1);
+        p.demands[0].quantity = 9;
+        let opts = ThreeDOptions::default();
+        let partial = solve_layer_building(&p, &opts).expect("partial");
+        assert!(!partial.unplaced.is_empty());
+        p.bins[0].quantity = None;
+        let complete = challenge(&p, &opts, Some(&partial)).expect("unlimited");
+        assert!(complete.unplaced.is_empty());
+        assert_eq!(complete.bin_count, 2);
+    }
+
+    #[test]
+    fn one_bin_incumbent_does_not_rule_out_less_waste_with_other_stock() {
+        let mut p = problem_one_box();
+        let opts = ThreeDOptions::default();
+        let seed = solve_layer_building(&p, &opts).expect("large stock");
+        p.bins.push(Bin3D {
+            name: "exact".into(),
+            width: 4,
+            height: 4,
+            depth: 4,
+            ..p.bins[0].clone()
+        });
+        let result = challenge(&p, &opts, Some(&seed)).expect("mixed stock");
+        assert_eq!(result.bin_count, 1);
+        assert_eq!(result.total_waste_volume, 0);
+        assert!(result.is_better_than(&seed));
     }
 }

@@ -137,7 +137,7 @@ fn enhanced_axis_scales(capacity: u32, item_dims: &[u32]) -> Vec<AxisScale> {
             breakpoints.push(d);
         } else if d > half && d < capacity {
             let t = capacity - d + 1;
-            if t >= 1 && t <= half {
+            if t <= half {
                 breakpoints.push(t);
             }
         }
@@ -215,6 +215,8 @@ fn geometric_bound_with_guide(problem: &TwoDProblem) -> (usize, Vec<u64>, (AxisS
     let y_scales = enhanced_axis_scales(cap_h, &y_dims);
     let nx = x_scales.len();
     let ny = y_scales.len();
+    // All generated scales have positive capacity. Identity and threshold
+    // preserve C, floor divisors are at most C, and FS gives k*C for k >= 1.
     let x_caps: Vec<u64> = x_scales.iter().map(|s| s.apply(cap_w, cap_w)).collect();
     let y_caps: Vec<u64> = y_scales.iter().map(|s| s.apply(cap_h, cap_h)).collect();
 
@@ -228,9 +230,6 @@ fn geometric_bound_with_guide(problem: &TwoDProblem) -> (usize, Vec<u64>, (AxisS
         let m = chunk.len();
         let single = chunk.iter().all(|d| d.count == 1 && d.quantity == 1);
         for (xi, &s) in x_scales.iter().enumerate() {
-            if x_caps[xi] == 0 {
-                continue;
-            }
             let row = &mut x_buf[xi * CHUNK..xi * CHUNK + m];
             for (slot, d) in row.iter_mut().zip(chunk) {
                 let mut arr = [0u64; 2];
@@ -241,9 +240,6 @@ fn geometric_bound_with_guide(problem: &TwoDProblem) -> (usize, Vec<u64>, (AxisS
             }
         }
         for (yi, &s) in y_scales.iter().enumerate() {
-            if y_caps[yi] == 0 {
-                continue;
-            }
             let row = &mut y_buf[yi * CHUNK..yi * CHUNK + m];
             for (slot, d) in row.iter_mut().zip(chunk) {
                 let mut arr = [0u64; 2];
@@ -253,15 +249,9 @@ fn geometric_bound_with_guide(problem: &TwoDProblem) -> (usize, Vec<u64>, (AxisS
                 *slot = arr;
             }
         }
-        for (xi, &cx) in x_caps.iter().enumerate() {
-            if cx == 0 {
-                continue;
-            }
+        for xi in 0..nx {
             let vx = &x_buf[xi * CHUNK..xi * CHUNK + m];
-            for (yi, &cy) in y_caps.iter().enumerate() {
-                if cy == 0 {
-                    continue;
-                }
+            for yi in 0..ny {
                 let vy = &y_buf[yi * CHUNK..yi * CHUNK + m];
                 let slot = &mut loads[xi * ny + yi];
                 // A scaled axis is at most 6 times a padded side (< 2^34).
@@ -294,13 +284,7 @@ fn geometric_bound_with_guide(problem: &TwoDProblem) -> (usize, Vec<u64>, (AxisS
     let mut best_ratio_den = 1u128;
     let mut best_pair = (0usize, 0usize);
     for (xi, &cx) in x_caps.iter().enumerate() {
-        if cx == 0 {
-            continue;
-        }
         for (yi, &cy) in y_caps.iter().enumerate() {
-            if cy == 0 {
-                continue;
-            }
             let capacity = u128::from(cx) * u128::from(cy);
             let load = loads[xi * ny + yi];
             let lb = load.div_ceil(capacity) as usize;
@@ -332,14 +316,12 @@ fn geometric_bound_with_guide(problem: &TwoDProblem) -> (usize, Vec<u64>, (AxisS
     let weights: Vec<u64> = demands
         .iter()
         .map(|d| {
-            let mut min_w = u128::MAX;
-            for &(w, h) in &d.dimensions[..d.count] {
-                let prod = u128::from(sx.apply(w, cap_w)) * u128::from(sy.apply(h, cap_h));
-                if prod < min_w {
-                    min_w = prod;
-                }
-            }
-            if min_w == u128::MAX { 0 } else { min_w.min(u128::from(u64::MAX)) as u64 }
+            d.dimensions[..d.count]
+                .iter()
+                .map(|&(w, h)| u128::from(sx.apply(w, cap_w)) * u128::from(sy.apply(h, cap_h)))
+                .min()
+                .unwrap_or(0)
+                .min(u128::from(u64::MAX)) as u64
         })
         .collect();
     (best_lb, weights, (sx, sy))
@@ -496,6 +478,44 @@ mod tests {
             demand.quantity = 2;
         }
         assert_eq!(lower_bound_2d(&input).expect("valid input"), 3);
+    }
+
+    #[test]
+    fn scale_sampling_uses_distinct_breakpoints_in_dimension_order() {
+        let mut dims: Vec<_> = (1..=48).rev().collect();
+        // Endpoints add no breakpoint. A long dimension of 190 produces
+        // the same threshold as 3 at C=192.
+        dims.extend([0, 3, 190, 192]);
+        let scales = enhanced_axis_scales(192, &dims);
+        let mut expected = axis_scales(192);
+        expected.extend((1..=6).map(AxisScale::FeketeSchepers));
+        for threshold in (1..=48).step_by(2).map(AxisScale::Threshold) {
+            if !expected.contains(&threshold) {
+                expected.push(threshold);
+            }
+        }
+        assert_eq!(scales, expected);
+    }
+
+    #[test]
+    fn unrepresentable_padded_axes_disable_the_geometric_guide() {
+        for (width, height) in [(u32::MAX, 8), (8, u32::MAX)] {
+            let mut p = problem(width, height, &[(4, 4, false)]);
+            p.sheets[0].kerf = 1;
+            // The public limits reject this stock. The internal guide
+            // must also avoid wrapping a padded dimension into a price.
+            assert!(p.validate().is_err());
+            assert_eq!(best_dff_guide(&p), Some((1, Vec::new())));
+        }
+    }
+
+    #[test]
+    fn generated_scales_always_have_positive_capacity() {
+        for c in (1..=64).chain([1 << 30, (1 << 30) + (1 << 29) - 1]) {
+            for s in enhanced_axis_scales(c, &[1, c.div_ceil(2), c]) {
+                assert_ne!(s.apply(c, c), 0, "{s:?} on {c}");
+            }
+        }
     }
 
     #[test]

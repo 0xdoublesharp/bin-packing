@@ -237,4 +237,10 @@ mod tests {
             Err(crate::BinPackingError::Unsupported(_))
         ));
     }
+
+    #[test]
+    fn oversized_axes_can_leave_only_one_valid_thickness() {
+        let p = fixture([2, 3, 4]);
+        assert!(best_pattern([2, 3, 4], &p.demands[0]).is_none());
+    }
 }

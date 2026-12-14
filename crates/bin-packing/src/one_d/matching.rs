@@ -13,6 +13,8 @@ const MAX_LENGTHS: usize = 768;
 const MAX_TRIPLES: usize = 25_000;
 const EXTRA_MOVES: usize = 512;
 
+/// Return a witness only if it certifies optimality. Both Auto and
+/// explicit column generation may finish immediately on a successful match.
 pub(super) fn solve(
     problem: &OneDProblem,
     options: &OneDOptions,
@@ -96,22 +98,7 @@ pub(super) fn solve(
         .enumerate()
     {
         let Some(path) = index.search(&counts, bars, ties, &mut moves) else { continue };
-        // Replay with the real trim and kerf rules. All cuts used once
-        // and all bars full imply equality with the material bound.
-        let mut bins = Vec::with_capacity(bars);
-        for id in path {
-            let mut bin = PackedBin::new(0);
-            for v in index.triples[id] {
-                add(problem, &mut bin, ids[v].pop()?)?;
-            }
-            if bin.remaining_length(stock) != 0 {
-                return None;
-            }
-            bins.push(bin);
-        }
-        if bins.len() != bars || ids.iter().any(|group| !group.is_empty()) {
-            return None;
-        }
+        let bins = index.replay(problem, ids, path, bars)?;
         return Some(OneDSolution::from_bins(
             "full_triples",
             true,
@@ -332,6 +319,32 @@ struct Index {
 }
 
 impl Index {
+    fn replay(
+        &self,
+        problem: &OneDProblem,
+        mut ids: Vec<Vec<usize>>,
+        path: Vec<usize>,
+        bars: usize,
+    ) -> Option<Vec<PackedBin>> {
+        // Replay with the real trim and kerf rules. All cuts used once
+        // and all bars full imply equality with the material bound.
+        let mut bins = Vec::with_capacity(bars);
+        for id in path {
+            let mut bin = PackedBin::new(0);
+            for v in self.triples[id] {
+                add(problem, &mut bin, ids[v].pop()?)?;
+            }
+            if bin.remaining_length(&problem.stock[0]) != 0 {
+                return None;
+            }
+            bins.push(bin);
+        }
+        if bins.len() != bars || ids.iter().any(|group| !group.is_empty()) {
+            return None;
+        }
+        Some(bins)
+    }
+
     /// Two pointers after fixing the smallest length. O(k²) time for k
     /// distinct lengths, O(k + patterns) storage, independent of capacity.
     fn new(weights: &[u32], counts: &[usize], cap: u32, limit: usize) -> Option<Self> {
@@ -803,5 +816,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn triple_replay_requires_full_bars_and_every_cut_once() {
+        let index = Index::new(&[4], &[3], 12, 1).expect("one triple");
+        let replay =
+            |cap, n, bars| index.replay(&order(cap, &[(4, n)]), vec![vec![0; n]], vec![0], bars);
+        assert_eq!(replay(12, 3, 1).expect("exact fill").len(), 1);
+        assert!(replay(13, 3, 1).is_none()); // unused space
+        assert!(replay(11, 3, 1).is_none()); // overflow
+        assert!(replay(12, 3, 2).is_none()); // incomplete path
+        assert!(replay(12, 4, 1).is_none()); // leftover cut
+        assert!(replay(12, 2, 1).is_none()); // missing cut
+    }
+
+    #[test]
+    fn triple_limits_and_material_checks_decline_before_search() {
+        let opts = OneDOptions::default();
+        // Symmetric around one third of capacity, so a material test alone passes.
+        let rows: Vec<_> = (1615..=2385).map(|w| (w, 1)).collect();
+        assert!(rows.len() > MAX_LENGTHS && rows.len().is_multiple_of(3));
+        assert!(solve(&order(6000, &rows), &opts).is_none());
+        assert!(solve(&order(12, &[(4, MAX_CUTS + 3)]), &opts).is_none());
+        assert!(solve(&order(12, &[(3, 24), (7, 12)]), &opts).is_none());
+        assert!(solve(&order(12, &[(4, 32), (5, 1)]), &opts).is_none());
+    }
+
+    #[test]
+    fn balancing_accepts_the_last_permitted_swap_and_declines_the_next() {
+        // Each repetition introduces a group that needs one corrective swap.
+        let rows = [(9, 5), (10, 11), (11, 3), (12, 6), (13, 7)];
+        let opts = OneDOptions::default();
+        let solution = solve(&order(40, &rows.repeat(16)), &opts).expect("last swap suffices");
+        assert_eq!((solution.stock_count, solution.metrics.explored_states), (9 * 16, 16));
+        assert!(solve(&order(40, &rows.repeat(17)), &opts).is_none());
+    }
+
+    #[test]
+    fn triple_search_stops_at_its_backtracking_budget() {
+        // The total weight equals 12 bars, but repeated triple choices
+        // exhaust the move budget before this ordering finds a cover.
+        let counts = [8, 9, 3, 3, 7, 4, 2];
+        let index =
+            Index::new(&[7, 8, 9, 10, 11, 12, 13], &counts, 28, MAX_TRIPLES).expect("catalogue");
+        let mut moves = 0;
+        assert!(index.search(&counts, 12, Ties::Largest, &mut moves).is_none());
+        assert_eq!(moves, 12 + EXTRA_MOVES);
+    }
+
+    #[test]
+    fn balance_can_use_only_shorter_groups() {
+        // Even the four smallest cuts cannot share a bar.
+        let p = order(40, &[(9, 1), (11, 31)]);
+        let s = solve(&p, &OneDOptions::default()).expect("all groups fit");
+        assert_eq!(s.stock_count, 11);
+        assert!(s.exact && s.layouts.iter().all(|b| b.cuts.len() <= 3));
     }
 }

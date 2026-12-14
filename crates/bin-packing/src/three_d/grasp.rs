@@ -38,9 +38,8 @@ const DEFAULT_SEED: u64 = 0;
 ///
 /// At each step the remaining items are evaluated by volume. Items whose
 /// volume is at least `(1.0 - α) × max_volume` form the RCL; one is picked
-/// uniformly at random. If the RCL would be empty (e.g. all volumes are
-/// zero), the single best item is used instead. The process repeats until all
-/// items have been assigned an ordering.
+/// uniformly at random. The maximum itself always meets the threshold,
+/// including when all volumes are zero.
 fn rcl_order(mut items: Vec<ItemInstance3D>, rng: &mut SmallRng) -> Vec<ItemInstance3D> {
     let mut ordered = Vec::with_capacity(items.len());
 
@@ -53,23 +52,12 @@ fn rcl_order(mut items: Vec<ItemInstance3D>, rng: &mut SmallRng) -> Vec<ItemInst
 
         // Build the RCL: indices of items with volume >= threshold.
         let threshold = (max_vol as f64 * (1.0 - GRASP_ALPHA)) as u64;
-        let mut rcl: Vec<usize> = volumes
+        let rcl: Vec<usize> = volumes
             .iter()
             .enumerate()
             .filter_map(|(i, &v)| if v >= threshold { Some(i) } else { None })
             .collect();
 
-        // Fall back to the single best item if the RCL is empty.
-        if rcl.is_empty()
-            && let Some((best_idx, _)) = volumes.iter().enumerate().max_by_key(|&(_, &v)| v)
-        {
-            rcl.push(best_idx);
-        }
-
-        // Pick one uniformly at random from the RCL.
-        if rcl.is_empty() {
-            break;
-        }
         let chosen_idx = rcl[rng.random_range(0..rcl.len())];
 
         // Remove the chosen item from `items` and append it to `ordered`.
@@ -235,5 +223,35 @@ mod tests {
         let first = solve_grasp(&problem, &options).expect("first run");
         let second = solve_grasp(&problem, &options).expect("second run");
         assert_eq!(first.bin_count, second.bin_count, "same seed must produce the same bin count");
+    }
+
+    #[test]
+    fn overflowing_constructions_return_the_first_error() {
+        let problem = ThreeDProblem {
+            bins: vec![Bin3D { cost: f64::MAX, ..bin(1, 1, 1) }],
+            demands: vec![demand("cube", 1, 1, 1, 2)],
+        };
+        let err = solve_grasp(&problem, &options_with(42, 2)).expect_err("two costs overflow");
+        assert!(err.to_string().contains("total 3D bin cost"));
+    }
+
+    #[test]
+    fn randomized_constructors_keep_successes_and_report_failed_orders() {
+        // First fit packs 6,6,4,4 into two bins. The order 4,4,6,6
+        // requires a third bin, which would overflow the total cost.
+        let p = ThreeDProblem {
+            bins: vec![Bin3D { cost: f64::MAX / 2.0, ..bin(10, 1, 1) }],
+            demands: vec![demand("wide", 6, 1, 1, 2), demand("narrow", 4, 1, 1, 2)],
+        };
+        let opts = options_with(42, 32);
+        for solution in
+            [solve_grasp(&p, &opts), super::super::multi_start::solve_multi_start(&p, &opts)]
+        {
+            let solution = solution.expect("valid two-bin order");
+            assert_eq!(solution.bin_count, 2);
+            assert!(solution.unplaced.is_empty());
+            assert_eq!(solution.total_cost, f64::MAX);
+            assert!(solution.metrics.notes.iter().any(|note| note.contains("total 3D bin cost")));
+        }
     }
 }

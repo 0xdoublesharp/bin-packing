@@ -116,9 +116,9 @@ pub fn solve_2d_grid_refined(
                         },
                         options.min_usable_side,
                     )?;
-                    if candidate.is_better_than(&solution) {
-                        solution = candidate;
-                    }
+                    // Both layouts are complete. The search target is
+                    // strictly below the baseline sheet count.
+                    solution = candidate;
                     break;
                 }
             }

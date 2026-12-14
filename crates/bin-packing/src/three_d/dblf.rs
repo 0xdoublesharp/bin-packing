@@ -26,12 +26,12 @@
 
 use std::collections::BTreeSet;
 
-use super::common::{build_solution, placement_feasible, volume_u64};
+use super::common::{build_solution, check_bin_count_cap, placement_feasible, volume_u64};
 use super::model::{
-    Bin3D, ItemInstance3D, MAX_BIN_COUNT_3D, Placement3D, Rotation3D, SolverMetrics3D,
-    ThreeDOptions, ThreeDProblem, ThreeDSolution,
+    Bin3D, ItemInstance3D, Placement3D, Rotation3D, SolverMetrics3D, ThreeDOptions, ThreeDProblem,
+    ThreeDSolution,
 };
-use crate::{BinPackingError, Result};
+use crate::Result;
 
 /// Which scanning strategy to use over the event-point set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,8 +73,8 @@ impl BinState {
 ///
 /// # Errors
 ///
-/// Returns [`BinPackingError::Unsupported`] when the multi-bin loop would
-/// exceed [`MAX_BIN_COUNT_3D`].
+/// Returns [`crate::BinPackingError::Unsupported`] when the multi-bin loop would
+/// exceed [`MAX_BIN_COUNT_3D`](super::model::MAX_BIN_COUNT_3D).
 pub(super) fn solve_deepest_bottom_left(
     problem: &ThreeDProblem,
     options: &ThreeDOptions,
@@ -92,8 +92,8 @@ pub(super) fn solve_deepest_bottom_left(
 ///
 /// # Errors
 ///
-/// Returns [`BinPackingError::Unsupported`] when the multi-bin loop would
-/// exceed [`MAX_BIN_COUNT_3D`].
+/// Returns [`crate::BinPackingError::Unsupported`] when the multi-bin loop would
+/// exceed [`MAX_BIN_COUNT_3D`](super::model::MAX_BIN_COUNT_3D).
 pub(super) fn solve_deepest_bottom_left_fill(
     problem: &ThreeDProblem,
     options: &ThreeDOptions,
@@ -157,152 +157,71 @@ fn place_item_multi_bin(
     // First try every currently-open bin, in the order they were opened.
     for state in states.iter_mut() {
         let bin = &problem.bins[state.bin_index];
-        if try_place_into_bin(state, bin, item, strategy).is_some() {
-            return Ok(true);
-        }
-    }
-
-    // No open bin accepted the item; open a new one. Best-fit by bin
-    // volume among the bin types that still have remaining quantity and
-    // can physically contain at least one orientation of the item. Ties
-    // break on `Bin3D` declaration order.
-    let mut skip_bin_type: Vec<bool> = vec![false; problem.bins.len()];
-    loop {
-        let mut best: Option<(usize, u64)> = None;
-        for (bin_index, bin) in problem.bins.iter().enumerate() {
-            if skip_bin_type[bin_index] {
-                continue;
-            }
-            if let Some(cap) = bin.quantity
-                && bin_quantity_used[bin_index] >= cap
-            {
-                continue;
-            }
-            if !bin_contains_some_orientation(bin, item) {
-                continue;
-            }
-            let volume = volume_u64(bin.width, bin.height, bin.depth);
-            best = match best {
-                None => Some((bin_index, volume)),
-                Some((current_index, current_volume)) => {
-                    if volume < current_volume {
-                        Some((bin_index, volume))
-                    } else {
-                        Some((current_index, current_volume))
-                    }
-                }
-            };
-        }
-        let Some((bin_index, _)) = best else {
-            return Ok(false);
+        // DBL tries just the first point. DBLF keeps scanning until a
+        // rotation fits. Every rotation has the same volume, so ties
+        // always go to the first feasible rotation in declaration order.
+        let limit = match strategy {
+            ScanStrategy::FirstOnly => 1,
+            ScanStrategy::Fill => usize::MAX,
         };
-
-        if states.len() >= MAX_BIN_COUNT_3D {
-            return Err(BinPackingError::Unsupported(format!(
-                "3D bin count cap exceeded: opened {} bins, MAX_BIN_COUNT_3D = {MAX_BIN_COUNT_3D}",
-                states.len()
-            )));
-        }
-
-        let mut state = BinState::new(bin_index);
-        let bin = &problem.bins[bin_index];
-        if try_place_into_bin(&mut state, bin, item, strategy).is_some() {
-            bin_quantity_used[bin_index] = bin_quantity_used[bin_index].saturating_add(1);
-            states.push(state);
+        let choice = state.event_points.iter().take(limit).find_map(|&(z, y, x)| {
+            item.orientations()
+                .find(|&(_, w, h, d)| {
+                    placement_feasible(
+                        x,
+                        y,
+                        z,
+                        w,
+                        h,
+                        d,
+                        bin.width,
+                        bin.height,
+                        bin.depth,
+                        &state.placements,
+                    )
+                })
+                .map(|orientation| ((x, y, z), orientation))
+        });
+        if let Some((anchor, orientation)) = choice {
+            place(state, bin, item, anchor, orientation);
             return Ok(true);
         }
-        // Defensive: `bin_contains_some_orientation` already vetted that
-        // *some* rotation fits this bin in isolation, so a fresh bin with
-        // an empty placement list must accept the item. If it somehow
-        // doesn't (e.g. a pathological rotation filter), skip this bin
-        // type on subsequent iterations so we make progress toward
-        // `unplaced`.
-        skip_bin_type[bin_index] = true;
     }
+
+    // A fresh bin has just the origin. Retain its first fitting rotation
+    // during selection so we never need a second probe or a retry loop.
+    let fresh = problem
+        .bins
+        .iter()
+        .enumerate()
+        .filter(|(i, bin)| bin.quantity.is_none_or(|cap| bin_quantity_used[*i] < cap))
+        .filter_map(|(i, bin)| {
+            item.orientations()
+                .find(|&(_, w, h, d)| w <= bin.width && h <= bin.height && d <= bin.depth)
+                .map(|orientation| (i, bin, orientation))
+        })
+        .min_by_key(|(_, bin, _)| volume_u64(bin.width, bin.height, bin.depth));
+    let Some((index, bin, orientation)) = fresh else { return Ok(false) };
+    check_bin_count_cap(states.len())?;
+    let mut state = BinState::new(index);
+    place(&mut state, bin, item, (0, 0, 0), orientation);
+    bin_quantity_used[index] = bin_quantity_used[index].saturating_add(1);
+    states.push(state);
+    Ok(true)
 }
 
-/// Try to place `item` into `state` under the chosen scan strategy.
-///
-/// For each candidate event point in lex order, select the smallest
-/// rotation by placed volume that fits (ties broken by [`Rotation3D`]
-/// declaration order). DBL stops after the lex-smallest event point;
-/// DBLF keeps scanning until a fit is found.
-fn try_place_into_bin(
+fn place(
     state: &mut BinState,
     bin: &Bin3D,
     item: &ItemInstance3D,
-    strategy: ScanStrategy,
-) -> Option<Placement3D> {
-    // Snapshot the set so the scan is stable even when we later mutate
-    // `state.event_points`.
-    let ep_snapshot: Vec<(u32, u32, u32)> = state.event_points.iter().copied().collect();
-
-    for &(ep_z, ep_y, ep_x) in &ep_snapshot {
-        if let Some((rotation, w, h, d)) = pick_rotation(item, state, bin, ep_x, ep_y, ep_z) {
-            let placement = Placement3D {
-                name: item.name.clone(),
-                x: ep_x,
-                y: ep_y,
-                z: ep_z,
-                width: w,
-                height: h,
-                depth: d,
-                rotation,
-            };
-            state.event_points.remove(&(ep_z, ep_y, ep_x));
-            insert_new_event_points(&placement, bin, &mut state.event_points);
-            state.placements.push(placement.clone());
-            return Some(placement);
-        }
-        if strategy == ScanStrategy::FirstOnly {
-            return None;
-        }
-    }
-    None
-}
-
-/// Pick the best rotation of `item` that fits at `(ep_x, ep_y, ep_z)`
-/// inside `bin` without overlapping any previously placed box.
-///
-/// Selection rule: the smallest enclosing rotation by placed volume,
-/// with ties broken by the rotation's declaration order (via the
-/// natural [`Rotation3D`] enum iterator on [`super::model::RotationMask3D`]).
-/// All six rotations of a given item have the same volume, so in practice
-/// the "smallest" criterion is a no-op and the tiebreaker picks the
-/// first fitting rotation in declaration order — which is exactly what
-/// the plan mandates.
-fn pick_rotation(
-    item: &ItemInstance3D,
-    state: &BinState,
-    bin: &Bin3D,
-    ep_x: u32,
-    ep_y: u32,
-    ep_z: u32,
-) -> Option<(Rotation3D, u32, u32, u32)> {
-    let mut best: Option<(Rotation3D, u32, u32, u32)> = None;
-    let mut best_volume: u64 = u64::MAX;
-    for (rotation, w, h, d) in item.orientations() {
-        if !placement_feasible(
-            ep_x,
-            ep_y,
-            ep_z,
-            w,
-            h,
-            d,
-            bin.width,
-            bin.height,
-            bin.depth,
-            &state.placements,
-        ) {
-            continue;
-        }
-        let volume = volume_u64(w, h, d);
-        if best.is_none() || volume < best_volume {
-            best = Some((rotation, w, h, d));
-            best_volume = volume;
-        }
-    }
-    best
+    (x, y, z): (u32, u32, u32),
+    (rotation, width, height, depth): (Rotation3D, u32, u32, u32),
+) {
+    let placement =
+        Placement3D { name: item.name.clone(), x, y, z, width, height, depth, rotation };
+    state.event_points.remove(&(z, y, x));
+    insert_new_event_points(&placement, bin, &mut state.event_points);
+    state.placements.push(placement);
 }
 
 /// Append the three unprojected corner event points generated by placing
@@ -325,11 +244,6 @@ fn insert_new_event_points(
     if corner_z < bin.depth {
         event_points.insert((corner_z, placement.y, placement.x));
     }
-}
-
-/// Whether `bin` is large enough to hold `item` in at least one allowed rotation.
-fn bin_contains_some_orientation(bin: &Bin3D, item: &ItemInstance3D) -> bool {
-    item.orientations().any(|(_, w, h, d)| w <= bin.width && h <= bin.height && d <= bin.depth)
 }
 
 #[cfg(test)]
@@ -500,5 +414,37 @@ mod tests {
             .find(|placement| placement.name == "b_item")
             .expect("b_item present in dblf layout");
         assert_eq!((b_placement.x, b_placement.y, b_placement.z), (0, 0, 5));
+    }
+
+    #[test]
+    fn fresh_bins_choose_smallest_available_then_first_fitting_rotation() {
+        let mut p = problem_one_box();
+        let item = &mut p.demands[0];
+        item.quantity = 3;
+        item.width = 6;
+        for name in ["first", "second"] {
+            p.bins.push(Bin3D {
+                name: name.into(),
+                width: 4,
+                height: 6,
+                depth: 4,
+                quantity: Some(1),
+                cost: 1.0,
+            });
+        }
+        p.bins[0].quantity = Some(1);
+        for strategy in [ScanStrategy::FirstOnly, ScanStrategy::Fill] {
+            let mut states = Vec::new();
+            let mut used = [0; 3];
+            for item in p.expanded_items() {
+                assert!(
+                    place_item_multi_bin(&p, &item, &mut states, &mut used, strategy)
+                        .expect("place")
+                );
+            }
+            assert_eq!(states.iter().map(|s| s.bin_index).collect::<Vec<_>>(), [1, 2, 0]);
+            assert_eq!(states[0].placements[0].rotation, Rotation3D::Yxz);
+            assert_eq!(states[2].placements[0].rotation, Rotation3D::Xyz);
+        }
     }
 }

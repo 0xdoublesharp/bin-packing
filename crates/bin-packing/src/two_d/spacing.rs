@@ -133,6 +133,15 @@ pub fn solve_2d_spaced(
     gaps: &[Clearance2D],
     min_usable_side: u32,
 ) -> Result<Option<IndexedSolution2D>> {
+    sweep(problem, gaps, min_usable_side, 4_000_000)
+}
+
+fn sweep(
+    problem: &TwoDProblem,
+    gaps: &[Clearance2D],
+    min_usable_side: u32,
+    mut budget: usize,
+) -> Result<Option<IndexedSolution2D>> {
     problem.validate_source(true)?;
     if gaps.len() != problem.demands.len()
         || gaps.len() > 64
@@ -163,7 +172,6 @@ pub fn solve_2d_spaced(
     let mut stock_order: Vec<_> = (0..problem.sheets.len()).collect();
     stock_order.sort_by(|&i, &j| problem.sheets[i].cost.total_cmp(&problem.sheets[j].cost));
     let mut used = vec![0; problem.sheets.len()];
-    let mut budget = 4_000_000;
     for row in rows {
         let d = &problem.demands[row];
         let mut best = None;
@@ -297,6 +305,7 @@ mod tests {
                     },
                 ],
             };
+            assert!(sweep(&order, &gaps, 0, 1).expect("input").is_none());
             let packed = solve_2d_spaced(&order, &gaps, 0).expect("valid input").expect("fits");
             let parts = &packed.solution.layouts[0].placements;
             assert_eq!(parts.len(), 6);

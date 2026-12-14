@@ -27,6 +27,19 @@ const MAX_ANCHOR_PROPOSALS: usize = 16_384;
 const STRIP_ALGORITHM: &str = "native_irregular_strip";
 const ALGORITHM: &str = "native_irregular_contact";
 
+/// Use the same binary length grid for strip profiles and relocation,
+/// with a separate precision budget for each search.
+fn strip_tick(span: f64, bits: i32) -> Option<f64> {
+    if span <= 0. {
+        return None;
+    }
+    let tick = 2f64.powi(span.log2().ceil() as i32 - bits);
+    if !(tick > 0. && tick.is_finite()) {
+        return None;
+    }
+    Some(tick)
+}
+
 struct Oriented {
     geometry: PreparedShape,
     angle: f64,
@@ -961,4 +974,58 @@ fn validate_prepared(
         return Err(invalid("incorrect irregular totals or feasibility flag"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Contour2D, Polygon2D, Shape2D};
+    use super::*;
+
+    #[test]
+    fn strip_grids_preserve_power_of_two_scales_and_reject_unusable_steps() {
+        assert_eq!(strip_tick(256., 16), Some(1. / 256.));
+        assert_eq!(strip_tick(256., 18), Some(1. / 1024.));
+        assert_eq!(strip_tick(256.1, 18), Some(1. / 512.));
+        for span in [0., f64::from_bits(1), f64::INFINITY] {
+            assert_eq!(strip_tick(span, 16), None);
+        }
+    }
+
+    #[test]
+    fn aggregate_vertex_budget_counts_closed_rings_including_holes() {
+        let square = |lo, hi| Contour2D::Polygon {
+            vertices: [(lo, lo), (hi, lo), (hi, hi), (lo, hi)]
+                .map(|(x, y)| Point2D { x, y })
+                .into(),
+        };
+        let frame = Shape2D {
+            components: vec![Polygon2D { exterior: square(0., 4.), holes: vec![square(1., 3.)] }],
+        };
+        let prepared = prepare_shape(&frame, &IrregularOptions::default(), Role::Item)
+            .expect("frame with one cutout");
+        let mut total = MAX_TOTAL_VERTICES - 10;
+        charge_vertices(&mut total, &prepared).expect("both closing vertices fit");
+        assert_eq!(total, MAX_TOTAL_VERTICES);
+        assert!(matches!(
+            charge_vertices(&mut total, &prepared),
+            Err(BinPackingError::InvalidConstraint { field, .. }) if field == "geometry"
+        ));
+    }
+
+    #[test]
+    fn contact_proposals_obey_the_same_translation_limits_as_readback() {
+        let limit = 4_000_000_f64;
+        let corner = Point2D { x: -limit, y: limit };
+        let mut anchors = vec![];
+        for point in [
+            Point2D { x: f64::NAN, y: 0. },
+            Point2D { x: 0., y: f64::INFINITY },
+            Point2D { x: -limit.next_up(), y: 0. },
+            Point2D { x: 0., y: limit.next_up() },
+            corner,
+        ] {
+            push_anchor(&mut anchors, point);
+        }
+        assert_eq!(anchors, [corner]);
+    }
 }

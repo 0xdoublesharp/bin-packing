@@ -643,4 +643,52 @@ mod tests {
         p.demands[0].width = 19;
         assert!(inset_trial(&p, &Default::default()).expect("skip").is_none());
     }
+
+    #[test]
+    fn progressive_through_cuts_run_inset_and_alternate_widths() {
+        let mut p = order();
+        p.demands.truncate(1);
+        p.demands[0].width = 4;
+        p.demands[0].height = 3;
+        p.sheets[0].kerf = 1;
+        p.sheets[1].edge_kerf_relief = true;
+        let mut options =
+            TwoDOptions { beam_width: 4, guillotine_required: true, ..Default::default() };
+        assert!(inset_trial(&p, &options).expect("inset").is_some());
+        let limits = CandidateOptions2D { max_solves: 12, ..Default::default() };
+        for required in [true, false] {
+            options.guillotine_required = required;
+            let mut visited = 0;
+            let attempts = visit_2d_candidates(&p, options.clone(), &limits, |candidate| {
+                assert!(!required || candidate.solution.guillotine);
+                assert!(candidate.solution.unplaced.is_empty());
+                visited += 1;
+                std::ops::ControlFlow::Continue(())
+            })
+            .expect("search");
+            assert!(attempts >= 6 && visited > 0);
+        }
+        p.sheets.truncate(1);
+        p.demands[0].width = 5;
+        assert!(inset_trial(&p, &options).expect("too few sheets").is_none());
+        p.demands[0].width = 10;
+        assert!(inset_trial(&p, &options).expect("too wide").is_none());
+        p.sheets[0].height = 3;
+        assert!(inset_trial(&p, &options).expect("too narrow after inset").is_none());
+    }
+
+    #[test]
+    fn restoring_indices_rejects_lost_rows_and_missing_copies() {
+        let p = order();
+        let mut result = solve_2d(index_names(&p), TwoDOptions::default()).expect("fixture");
+        let mut unknown = result.clone();
+        unknown.layouts[0].sheet_name = "2".into();
+        assert!(
+            matches!(restore_indices(&p, unknown),Err(BinPackingError::InvalidSolution {reason}) if reason == "solver lost a source row")
+        );
+        result.layouts[0].placements.pop();
+        assert!(
+            matches!(restore_indices(&p, result),Err(BinPackingError::InvalidSolution {reason}) if reason == "source quantity mismatch")
+        );
+    }
 }

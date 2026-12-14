@@ -188,4 +188,33 @@ mod tests {
             assert!(challenger(&p, &o, None).is_none());
         }
     }
+
+    #[test]
+    fn rotatable_squares_tile_without_an_extra_orientation() {
+        let p = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "s".into(),
+                width: 4,
+                height: 4,
+                kerf: 0,
+                edge_kerf_relief: false,
+                quantity: Some(1),
+                cost: 1.,
+            }],
+            demands: ["a", "b"]
+                .into_iter()
+                .map(|name| RectDemand2D {
+                    name: name.into(),
+                    width: 1,
+                    height: 1,
+                    can_rotate: true,
+                    quantity: 8,
+                })
+                .collect(),
+        };
+        let result = challenger(&p, &TwoDOptions::default(), None).expect("single sheet");
+        validate_solution(&p, &result).expect("square placement");
+        assert_eq!(result.sheet_count, 1);
+        assert!(result.layouts[0].placements.iter().all(|p| !p.rotated));
+    }
 }

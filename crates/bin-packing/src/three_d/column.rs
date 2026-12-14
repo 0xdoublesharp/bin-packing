@@ -26,7 +26,7 @@ use super::model::{
     Bin3D, ItemInstance3D, Placement3D, Rotation3D, SolverMetrics3D, ThreeDOptions, ThreeDProblem,
     ThreeDSolution,
 };
-use crate::two_d::{self, ItemInstance2D, TwoDAlgorithm, TwoDOptions};
+use crate::two_d::{self, ItemInstance2D, Placement2D, TwoDAlgorithm, TwoDOptions};
 use crate::{BinPackingError, Result};
 
 /// A vertical stack of items with a shared footprint.
@@ -111,14 +111,8 @@ pub(super) fn solve_column_building(
             }
         }
 
-        if stage_indices.is_empty() {
-            // Nothing fits this bin type even on an empty floor. Give up
-            // on the remaining stacks — `select_next_bin` already vetted
-            // that at least one stack could fit, so this branch is a
-            // defensive fallback.
-            debug_assert!(false, "select_next_bin returned a bin that fits no remaining stack");
-            break;
-        }
+        // select_next_bin already found a stack satisfying stack_fits_bin.
+        debug_assert!(!stage_indices.is_empty());
 
         // Build the 2D placement request. The synthetic name lets us
         // recover the stack by index after `place_into_sheet` returns.
@@ -144,47 +138,8 @@ pub(super) fn solve_column_building(
             &TwoDOptions::default(),
         )?;
 
-        // Move each column once, keeping the prior queue order: columns
-        // excluded from the floor, then the inner solver's leftovers.
-        let mut slots: Vec<_> = pending.into_iter().map(Some).collect();
-        let mut take_stack = |index| -> Result<Stack> {
-            slots.get_mut(index).and_then(Option::take).ok_or_else(|| {
-                BinPackingError::InvalidSolution {
-                    reason: "column backend returned an unknown or repeated stack".into(),
-                }
-            })
-        };
-        let mut layout = Vec::new();
-        for p2d in placements_2d {
-            let stack = take_stack(parse_stack_index(&p2d.name)?)?;
-            let mut cursor_y: u32 = 0;
-            for entry in stack.items {
-                layout.push(Placement3D {
-                    name: entry.item.name,
-                    x: p2d.x,
-                    y: cursor_y,
-                    z: p2d.y,
-                    width: entry.x_extent,
-                    height: entry.y_extent,
-                    depth: entry.z_extent,
-                    rotation: entry.rotation,
-                });
-                cursor_y = cursor_y.saturating_add(entry.y_extent);
-            }
-        }
-        let mut next_pending = Vec::with_capacity(carry_indices.len() + unplaced_2d.len());
-        for index in carry_indices {
-            next_pending.push(take_stack(index)?);
-        }
-        for item in unplaced_2d {
-            next_pending.push(take_stack(parse_stack_index(&item.name)?)?);
-        }
-        if layout.is_empty() || slots.iter().any(Option::is_some) {
-            return Err(BinPackingError::InvalidSolution {
-                reason: "column backend produced an empty or incomplete layout".into(),
-            });
-        }
-
+        let (layout, mut next_pending) =
+            recover_columns(pending, carry_indices, placements_2d, unplaced_2d)?;
         bin_placements.push((bin_index, layout));
 
         // Only stock exhaustion can invalidate a pending column. Keep those
@@ -227,6 +182,57 @@ pub(super) fn solve_column_building(
     };
 
     build_solution("column_building", &problem.bins, bin_placements, leftover_items, metrics, false)
+}
+
+/// Reconcile the packed floor and the carry queue with the original stacks.
+/// Every stack must appear exactly once in the output or the next queue.
+fn recover_columns(
+    pending: Vec<Stack>,
+    carry_indices: Vec<usize>,
+    placements_2d: Vec<Placement2D>,
+    unplaced_2d: Vec<ItemInstance2D>,
+) -> Result<(Vec<Placement3D>, Vec<Stack>)> {
+    // Move each column once, keeping the prior queue order: columns
+    // excluded from the floor, then the inner solver's leftovers.
+    let mut slots: Vec<_> = pending.into_iter().map(Some).collect();
+    let mut take_stack = |index| -> Result<Stack> {
+        slots.get_mut(index).and_then(Option::take).ok_or_else(|| {
+            BinPackingError::InvalidSolution {
+                reason: "column backend returned an unknown or repeated stack".into(),
+            }
+        })
+    };
+    let mut layout = Vec::new();
+    for p2d in placements_2d {
+        let stack = take_stack(parse_stack_index(&p2d.name)?)?;
+        let mut cursor_y: u32 = 0;
+        for entry in stack.items {
+            layout.push(Placement3D {
+                name: entry.item.name,
+                x: p2d.x,
+                y: cursor_y,
+                z: p2d.y,
+                width: entry.x_extent,
+                height: entry.y_extent,
+                depth: entry.z_extent,
+                rotation: entry.rotation,
+            });
+            cursor_y = cursor_y.saturating_add(entry.y_extent);
+        }
+    }
+    let mut next_pending = Vec::with_capacity(carry_indices.len() + unplaced_2d.len());
+    for index in carry_indices {
+        next_pending.push(take_stack(index)?);
+    }
+    for item in unplaced_2d {
+        next_pending.push(take_stack(parse_stack_index(&item.name)?)?);
+    }
+    if layout.is_empty() || slots.iter().any(Option::is_some) {
+        return Err(BinPackingError::InvalidSolution {
+            reason: "column backend produced an empty or incomplete layout".into(),
+        });
+    }
+    Ok((layout, next_pending))
 }
 
 /// Build columns using only available stock. Each item checks at most
@@ -676,5 +682,25 @@ mod tests {
         for placement in &solution.layouts[0].placements {
             assert_eq!(placement.y, 0, "heterogeneous footprints should not stack");
         }
+    }
+
+    #[test]
+    fn floor_must_account_for_every_stack_exactly_once() {
+        let p = single_box_problem();
+        let stacks = build_stacks(p.expanded_items().into_iter(), &[&p.bins[0]], &mut vec![]);
+        let placed = Placement2D {
+            name: "__stack_0__".into(),
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+            rotated: false,
+        };
+        let recover = |placements| recover_columns(stacks.clone(), vec![], placements, vec![]);
+        assert!(recover(vec![]).is_err());
+        assert!(recover(vec![placed.clone(), placed.clone()]).is_err());
+        assert!(recover(vec![Placement2D { name: "unknown".into(), ..placed.clone() }]).is_err());
+        let omitted = [stacks.clone(), stacks].concat();
+        assert!(recover_columns(omitted, vec![], vec![placed], vec![]).is_err());
     }
 }

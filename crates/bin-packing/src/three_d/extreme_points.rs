@@ -731,12 +731,10 @@ fn project_extreme_points(
     let d = placement.depth;
 
     let mut generated = PlacementChange::default();
-    let mut insert_if_in_bin = |eps: &mut Anchors, x: u32, y: u32, z: u32| {
-        if x < bin.width
-            && y < bin.height
-            && z < bin.depth
-            && let Entry::Vacant(slot) = eps.entry((y, x, z))
-        {
+    // Each corner below checks its advancing axis. The remaining
+    // coordinates only project back toward zero from an in-bin origin.
+    let mut insert_anchor = |eps: &mut Anchors, x: u32, y: u32, z: u32| {
+        if let Entry::Vacant(slot) = eps.entry((y, x, z)) {
             slot.insert(None);
             generated.inserted[generated.count] = (y, x, z);
             generated.count += 1;
@@ -772,7 +770,7 @@ fn project_extreme_points(
                 proj_z = o_z_end;
             }
         }
-        insert_if_in_bin(eps, corner_x, proj_y, proj_z);
+        insert_anchor(eps, corner_x, proj_y, proj_z);
     }
 
     // Corner (px, py + h, pz): project back in x, back in z.
@@ -803,7 +801,7 @@ fn project_extreme_points(
                 proj_z = o_z_end;
             }
         }
-        insert_if_in_bin(eps, proj_x, corner_y, proj_z);
+        insert_anchor(eps, proj_x, corner_y, proj_z);
     }
 
     // Corner (px, py, pz + d): project back in x, down in y.
@@ -834,7 +832,7 @@ fn project_extreme_points(
                 proj_y = o_y_end;
             }
         }
-        insert_if_in_bin(eps, proj_x, proj_y, corner_z);
+        insert_anchor(eps, proj_x, proj_y, corner_z);
     }
 
     generated
@@ -1200,5 +1198,22 @@ mod tests {
         let solution = solve_extreme_points(&problem, &ThreeDOptions::default()).expect("solve");
         assert_eq!(solution.bin_count, 1);
         assert_eq!(solution.unplaced.len(), 1);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "undo requires a placement")]
+    fn an_undo_record_cannot_be_applied_to_a_fresh_bin() {
+        let p = problem_one_box();
+        let item = &p.expanded_items()[0];
+        let mut occupied = BinState::new(0);
+        let change = try_place_into_bin(
+            &mut occupied,
+            &p.bins[0],
+            item,
+            ExtremePointsScoring::VolumeFitResidual,
+        )
+        .expect("placement");
+        BinState::new(0).undo(change);
     }
 }

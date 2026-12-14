@@ -372,6 +372,40 @@ mod tests {
     }
 
     #[test]
+    fn profile_grid_must_cover_the_entire_outline() {
+        let outline = [(0., 0.), (2., 0.), (0., 2.), (0., 0.)];
+        let pitch = 2. / MAX_BANDS as f64;
+        let unit = 2. / 65_536.;
+        let part = Profile::new(0, 0, &outline, pitch, unit, 0.).expect("both limits inclusive");
+        assert_eq!(part.width, 65_536);
+        assert_eq!(part.right.len(), 2 * MAX_BANDS);
+        assert!(Profile::new(0, 0, &outline, pitch / 2., unit, 0.).is_none());
+        assert!(Profile::new(0, 0, &outline, pitch, unit / 2., 0.).is_none());
+        // Missing the translation to the bottom wall leaves an empty band.
+        let shifted = outline.map(|(x, y)| (x, y + 1.));
+        assert!(Profile::new(0, 0, &shifted, 1., 1., 0.).is_none());
+        for height in [0, MAX_BANDS + 1] {
+            assert!(build(std::slice::from_ref(&part), &[2], height, 8, 4096).is_none());
+        }
+    }
+
+    #[test]
+    fn overflowing_interpolation_cannot_be_clamped_to_a_valid_profile() {
+        // The endpoints and grid scale can all be finite even when the
+        // difference of two opposing x coordinates overflows. Reversing
+        // the winding changes which side of the envelope overflows.
+        let x = 2_f64.powi(1023);
+        let unit = x / 32_768.;
+        let mut outline = [(-x, 0.), (x, 2.), (x, 0.), (-x, 0.)];
+        for _ in 0..2 {
+            assert!(Profile::new(0, 0, &outline, 1., unit, 0.).is_none());
+            // A single band needs only the original finite endpoints.
+            assert!(Profile::new(0, 0, &outline, 2., unit, 0.).is_some());
+            outline.reverse();
+        }
+    }
+
+    #[test]
     fn oversized_profile_declines_before_unsigned_subtraction() {
         let part = Profile::new(0, 0, &[(0., 0.), (1., 0.), (0., 2.), (0., 0.)], 1., 1., 0.)
             .expect("part");

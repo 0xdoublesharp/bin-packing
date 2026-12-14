@@ -382,6 +382,33 @@ mod tests {
     use crate::two_d::{RectDemand2D, Sheet2D};
 
     #[test]
+    fn every_rotation_failed_returns_the_stock_cost_error() {
+        let problem = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "stock".into(),
+                width: 3,
+                height: 3,
+                kerf: 0,
+                edge_kerf_relief: false,
+                cost: f64::MAX,
+                quantity: None,
+            }],
+            demands: vec![RectDemand2D {
+                name: "panel".into(),
+                width: 3,
+                height: 2,
+                can_rotate: true,
+                quantity: 2,
+            }],
+        };
+        let err = solve_rotation_search(&problem, &TwoDOptions::default())
+            .expect_err("two sheets overflow");
+        assert!(
+            matches!(err, crate::BinPackingError::Unsupported(reason) if reason.contains("cost"))
+        );
+    }
+
+    #[test]
     fn sampled_masks_force_fitting_orientation_across_words() {
         let problem = TwoDProblem {
             sheets: vec![Sheet2D {
@@ -592,5 +619,54 @@ mod tests {
             problem.sheets[0].cost = f64::MAX;
             assert!(maxrects::winning_mask(&problem, &bits, 0).is_none());
         }
+    }
+
+    #[test]
+    fn sampled_rotations_force_tall_stock_but_preserve_inventory_shortage() {
+        let mut p = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "a".into(),
+                width: 5,
+                height: 11,
+                kerf: 0,
+                edge_kerf_relief: false,
+                cost: 1.,
+                quantity: None,
+            }],
+            demands: [(6, 5), (5, 6)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (width, height))| RectDemand2D {
+                    name: i.to_string(),
+                    width,
+                    height,
+                    can_rotate: true,
+                    quantity: 1,
+                })
+                .collect(),
+        };
+        let opts = TwoDOptions {
+            auto_rotation_search_max_types: 0,
+            multistart_runs: 4,
+            seed: Some(7),
+            ..Default::default()
+        };
+        let best = solve_rotation_search_for_auto(&p, &opts, 3, 1).expect("two sheets beat three");
+        assert_eq!(best.sheet_count, 2);
+        assert_eq!(solve_rotation_search(&p, &opts).expect("sampled").layouts, best.layouts);
+        p.sheets[0].quantity = Some(1);
+        assert!(solve_rotation_search_for_auto(&p, &opts, 3, 1).is_none());
+        p.sheets.push(Sheet2D {
+            name: "b".into(),
+            width: 11,
+            height: 11,
+            quantity: None,
+            ..p.sheets[0].clone()
+        });
+        let full = solve_rotation_search(&p, &opts).expect("mixed sheets");
+        assert!(full.unplaced.is_empty());
+        assert!(
+            solve_rotation_search_for_auto(&p, &opts, 3, 1).expect("mixed").unplaced.is_empty()
+        );
     }
 }

@@ -418,4 +418,10 @@ mod tests {
         let waste_area = sheet_area - used_area;
         assert!(sum_sq <= waste_area * waste_area);
     }
+
+    #[test]
+    fn minimum_side_above_stock_short_side_rules_out_even_an_empty_drop() {
+        assert_eq!(usable_drop_metrics_rects(&sheet(3, 10), &[], 4), (0, 0));
+        assert_eq!(usable_drop_metrics_rects(&sheet(3, 10), &[], 3), (30, 900));
+    }
 }

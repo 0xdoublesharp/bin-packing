@@ -21,10 +21,10 @@
 
 use std::rc::Rc;
 
-use super::common::{FreeCuboid3D, build_solution, volume_u64};
+use super::common::{FreeCuboid3D, build_solution, check_bin_count_cap, volume_u64};
 use super::model::{
-    Bin3D, ItemInstance3D, MAX_BIN_COUNT_3D, Placement3D, Rotation3D, SolverMetrics3D,
-    ThreeDOptions, ThreeDProblem, ThreeDSolution,
+    Bin3D, ItemInstance3D, Placement3D, Rotation3D, SolverMetrics3D, ThreeDOptions, ThreeDProblem,
+    ThreeDSolution,
 };
 use crate::{BinPackingError, Result};
 
@@ -123,7 +123,7 @@ impl Proposals {
 /// # Errors
 ///
 /// Returns [`BinPackingError::Unsupported`] when the beam search would
-/// need to open more than [`MAX_BIN_COUNT_3D`] bins in any branch, and
+/// need to open more than [`MAX_BIN_COUNT_3D`](super::model::MAX_BIN_COUNT_3D) bins in any branch, and
 /// propagates the same from [`build_solution`] on assembly.
 pub(super) fn solve_guillotine_3d(
     problem: &ThreeDProblem,
@@ -322,33 +322,20 @@ fn run_variant(
     let iterations = items.len().saturating_add(1);
     explored_states = explored_states.saturating_add(leaves.len());
 
-    if leaves.is_empty() {
-        return Err(BinPackingError::Unsupported(
-            "guillotine_3d beam search produced no leaf nodes".to_string(),
-        ));
-    }
-
-    // Build each candidate solution and pick the best under `is_better_than`.
-    let mut best: Option<ThreeDSolution> = None;
+    // Keep the first leaf on an exact tie. Every expansion offered a
+    // placement or an unplaced child, and the beam retains at least one.
+    let mut leaves = leaves.into_iter();
+    let first = leaves.next().ok_or_else(|| {
+        BinPackingError::Unsupported("guillotine_3d beam search produced no leaf nodes".into())
+    })?;
+    let mut best = assemble_solution(problem, first, name, iterations, explored_states)?;
     for leaf in leaves {
         let candidate = assemble_solution(problem, leaf, name, iterations, explored_states)?;
-        best = match best {
-            None => Some(candidate),
-            Some(current) => {
-                if candidate.is_better_than(&current) {
-                    Some(candidate)
-                } else {
-                    Some(current)
-                }
-            }
-        };
+        if candidate.is_better_than(&best) {
+            best = candidate;
+        }
     }
-
-    best.ok_or_else(|| {
-        BinPackingError::Unsupported(
-            "guillotine_3d beam search produced no assembled solution".to_string(),
-        )
-    })
+    Ok(best)
 }
 
 fn root_cuboid(bin: &Bin3D) -> FreeCuboid3D {
@@ -410,12 +397,7 @@ fn expand_node(
         proposals.offer(parent, (node.score, node.secondary_score), None);
         return Ok(());
     };
-    if node.bins.len() >= MAX_BIN_COUNT_3D {
-        return Err(BinPackingError::Unsupported(format!(
-            "3D bin count cap exceeded: opened {} bins, MAX_BIN_COUNT_3D = {MAX_BIN_COUNT_3D}",
-            node.bins.len()
-        )));
-    }
+    check_bin_count_cap(node.bins.len())?;
     let found = propose(Slot::Fresh(bin_index), root_cuboid(bin));
     debug_assert!(found);
     Ok(())

@@ -151,11 +151,30 @@ fn construct(
             }
         }
     }
+    pack_basis(
+        &rows,
+        copies,
+        basis.iter().map(Vec::as_slice).zip(qty),
+        capacity,
+        *lower,
+        incumbent,
+        reverse,
+    )
+}
+
+fn pack_basis<'a>(
+    rows: &[&[Cut]],
+    mut remaining: Vec<usize>,
+    patterns: impl Iterator<Item = (&'a [usize], f64)>,
+    capacity: u32,
+    lower: usize,
+    incumbent: usize,
+    reverse: bool,
+) -> Option<Vec<Vec<Cut>>> {
     // Take whole pattern copies first. Residual cuts keep their original
     // identities, including equal lengths from different demand rows.
-    let mut remaining = copies;
     let mut plan = Vec::new();
-    for (counts, amount) in basis.iter().zip(qty) {
+    for (counts, amount) in patterns {
         let runs = (amount + 1e-7) as usize;
         if runs > incumbent.saturating_sub(plan.len()) {
             return None;
@@ -244,5 +263,45 @@ mod tests {
         let mut ids: Vec<_> = plan.iter().flatten().map(|c| c.id).collect();
         ids.sort_unstable();
         assert!(ids.into_iter().eq(0..cuts.len()));
+    }
+
+    #[test]
+    fn pricing_declines_sparse_orders_and_preserves_incumbent_certificates() {
+        let cuts = |n: usize, copies: usize| {
+            (0..n).map(|id| Cut { id, weight: 1 + (id / copies) as u32 }).collect::<Vec<_>>()
+        };
+        let mut lower = 1;
+        for order in [cuts(65, 1), cuts(64, 1)] {
+            assert!(improve(&order, 100, &mut lower, 64).is_none());
+            assert_eq!(lower, 1);
+        }
+        let order = cuts(64, 64);
+        assert!(improve(&order, 4, &mut lower, 16).is_none());
+        assert_eq!(lower, 16);
+        let plan = improve(&order, 4, &mut lower, 17).expect("all runs integral");
+        assert_eq!(plan.len(), 16);
+        assert!(plan.iter().all(|b| b.len() == 4));
+        assert!(improve(&[Cut { id: 0, weight: 5 }; 64], 4, &mut lower, 17).is_none());
+        assert_eq!(lower, 16);
+    }
+
+    #[test]
+    fn rounded_basis_checks_run_counts_and_falls_back_to_the_feasible_residual() {
+        let cuts: Vec<_> = [3, 4, 4, 5, 5, 5, 5, 6, 6, 6, 7, 8, 11, 11, 11, 11, 11, 11, 11]
+            .into_iter()
+            .enumerate()
+            .map(|(id, weight)| Cut { id, weight })
+            .collect();
+        let rows: Vec<_> = cuts.chunk_by(|a, b| a.weight == b.weight).collect();
+        let copies: Vec<_> = rows.iter().map(|r| r.len()).collect();
+        let excess = std::iter::once(([0, 0, 0, 0, 0, 0, 1].as_slice(), 7.));
+        assert!(pack_basis(&rows, copies.clone(), excess, 13, 11, 6, false).is_none());
+        // Seven 11s cannot take a partner. A volume-only target leaves
+        // room for just eleven bars, even though twelve are required.
+        let plan = pack_basis(&rows, copies, std::iter::empty(), 13, 11, 13, false)
+            .expect("residual packing");
+        assert_eq!(plan.len(), 12);
+        assert!(plan.iter().all(|bar| bar.iter().map(|c| c.weight).sum::<u32>() <= 13));
+        assert_eq!(plan.iter().map(Vec::len).sum::<usize>(), cuts.len());
     }
 }

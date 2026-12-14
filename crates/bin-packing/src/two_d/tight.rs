@@ -417,6 +417,169 @@ mod tests {
         }
     }
 
+    fn strip_order(length: u32, widths: &[u32]) -> TwoDProblem {
+        let mut problem = order(length, 1, 0);
+        problem.sheets[0].quantity = None;
+        problem.demands = widths
+            .iter()
+            .enumerate()
+            .map(|(i, &width)| RectDemand2D {
+                name: i.to_string(),
+                width,
+                height: 1,
+                quantity: 1,
+                can_rotate: true,
+            })
+            .collect();
+        problem
+    }
+
+    fn search_with_leaves(w: u32, h: u32, average_waste: u64, sizes: &[(u32, u32)]) -> Search {
+        let mut search = Search {
+            w,
+            h,
+            kerf: 0,
+            min_side: sizes.iter().map(|&(_, h)| h).min().expect("parts"),
+            average_waste,
+            patterns: Vec::new(),
+            last: HashMap::new(),
+            sheets: Vec::new(),
+            budget: PROBES,
+        };
+        for (i, &(w, h)) in sizes.iter().enumerate() {
+            search
+                .insert(Pattern {
+                    mask: 1 << i,
+                    w,
+                    h,
+                    material: area_u64(w, h),
+                    split: None,
+                    previous: None,
+                    steps: 0,
+                })
+                .expect("leaf");
+        }
+        search
+    }
+
+    #[test]
+    fn cover_needs_a_complement_and_a_probe_to_use_it() {
+        let mut search = search_with_leaves(8, 4, 8, &[(4, 3); 4]);
+        for i in 1..4 {
+            search.join(0, i, 40, 6).expect("pair");
+        }
+        // Every sheet uses part zero. Each part occurs, but no two
+        // patterns can cover all four parts without overlap.
+        assert!(search.cover(4, 2).is_none());
+        search.join(2, 3, 40, 6).expect("complement");
+        search.budget = 0;
+        assert!(search.cover(4, 2).is_none());
+        search.budget = 1;
+        let [first, second] = search.cover(4, 2).expect("one lookup suffices");
+        assert_eq!(first, [search.sheets[0], search.last[&0b1100]]);
+        assert!(second.is_empty());
+    }
+
+    #[test]
+    fn neither_the_wider_nor_the_taller_join_dominates_the_other() {
+        let mut search = search_with_leaves(8, 4, 8, &[(4, 3); 2]);
+        search.join(0, 1, 50, 6).expect("pair");
+        let count = search.patterns.len();
+        search.join(1, 0, 50, 6).expect("same two parts");
+        assert_eq!(search.patterns.len(), count);
+        let mut sizes: Vec<_> =
+            search.patterns.iter().filter(|p| p.mask == 3).map(|p| (p.w, p.h)).collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [(6, 4), (8, 3)]);
+    }
+
+    #[test]
+    fn an_almost_full_final_join_can_exceed_the_intermediate_loss_limit() {
+        // A 5% step loss exceeds 6/140, but the missing strip fits within
+        // one and a half times the average waste only at eight or above.
+        for waste in [7, 8] {
+            let mut search = search_with_leaves(22, 10, waste, &[(11, 10), (11, 9)]);
+            search.join(0, 1, 140, 6).expect("join");
+            assert_eq!(search.last.contains_key(&3), waste == 8);
+        }
+    }
+
+    #[test]
+    fn an_exhausted_pattern_search_defers_to_the_regular_strip_solver() {
+        // Even with no geometric waste, the subsets of 18 distinct copies
+        // outgrow the retained pattern budget before the nine-part level.
+        let problem = strip_order(9, &[1; 18]);
+        let options = TwoDOptions::default();
+        assert!(candidate(&problem, &options).is_none());
+        let result = crate::two_d::solve_2d(problem.clone(), options).expect("fallback");
+        assert_eq!(result.sheet_count, 2);
+        crate::two_d::bounded_search::validate_solution(&problem, &result).expect("all parts");
+    }
+
+    #[test]
+    fn a_unique_cover_needs_no_runner_up_even_with_a_full_sheet_leaf() {
+        for widths in [&[7, 3, 6, 4][..], &[10, 7, 3, 6, 4]] {
+            let problem = strip_order(10, widths);
+            let (best, second) = candidate(&problem, &TwoDOptions::default()).expect("exact cover");
+            assert_eq!(best.sheet_count, widths.len() - 2);
+            assert_eq!(best.total_waste_area, 0);
+            assert!(second.is_none());
+            crate::two_d::bounded_search::validate_solution(&problem, &best).expect("all strips");
+        }
+    }
+
+    #[test]
+    fn dense_joins_reject_sub_kerf_sibling_and_stock_margins() {
+        // Padded 8x10 parts can only pair along their short sides.
+        let mut problem = order(16, 10, 3);
+        problem.demands.truncate(2);
+        for part in &mut problem.demands {
+            part.width = 5;
+            part.height = 7;
+        }
+        let opts = TwoDOptions::default();
+        let (best, _) = candidate(&problem, &opts).expect("flush edges");
+        crate::two_d::bounded_search::validate_solution(&problem, &best).expect("kerfed pairs");
+        for (dx, dy) in [(1, 0), (0, 1)] {
+            let mut with_margin = problem.clone();
+            with_margin.sheets[0].width += dx;
+            with_margin.sheets[0].height += dy;
+            assert!(candidate(&with_margin, &opts).is_none());
+        }
+        // One shorter part forces a one-unit step between its edge and its sibling.
+        problem.demands[1].quantity = 1;
+        problem.demands[0].quantity = 3;
+        problem.demands[1].height -= 1;
+        assert!(candidate(&problem, &opts).is_none());
+    }
+
+    #[test]
+    fn a_large_number_of_equal_covers_still_yields_two_valid_choices() {
+        let problem = strip_order(5, &[1; 15]);
+        let (best, second) = candidate(&problem, &TwoDOptions::default()).expect("three sheets");
+        let second = second.expect("alternate partition");
+        assert_ne!(best.layouts, second.layouts);
+        for solution in [best, second] {
+            assert_eq!(solution.sheet_count, 3);
+            assert_eq!(solution.total_waste_area, 0);
+            crate::two_d::bounded_search::validate_solution(&problem, &solution)
+                .expect("partition");
+        }
+    }
+
+    #[test]
+    fn oversized_density_products_fall_back_before_search() {
+        let mut problem = order(1_000_000_000, 1_000_000_000, 0);
+        for demand in &mut problem.demands {
+            demand.width = 500_000_000;
+            demand.height = 500_000_000;
+        }
+        let options = TwoDOptions::default();
+        assert!(candidate(&problem, &options).is_none());
+        problem.sheets[0].width = u32::MAX / 2 + 1;
+        assert!(candidate(&problem, &options).is_none());
+    }
+
     #[test]
     fn dense_cover_replays_rotations_copies_and_trailing_kerf() {
         for k in 0..=3 {

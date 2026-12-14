@@ -2,7 +2,7 @@ use super::*;
 use crate::BinPackingError;
 use crate::three_d::{Bin3D, BoxDemand3D, RotationMask3D, ThreeDProblem};
 
-fn demand(width: u32, height: u32, depth: u32, quantity: usize) -> BoxDemand3D {
+pub(super) fn demand(width: u32, height: u32, depth: u32, quantity: usize) -> BoxDemand3D {
     BoxDemand3D {
         name: "item".into(),
         width,
@@ -13,7 +13,12 @@ fn demand(width: u32, height: u32, depth: u32, quantity: usize) -> BoxDemand3D {
     }
 }
 
-fn problem(width: u32, height: u32, depth: u32, demands: Vec<BoxDemand3D>) -> LoadingProblem3D {
+pub(super) fn problem(
+    width: u32,
+    height: u32,
+    depth: u32,
+    demands: Vec<BoxDemand3D>,
+) -> LoadingProblem3D {
     LoadingProblem3D {
         packing: ConstrainedProblem3D {
             problem: ThreeDProblem {
@@ -1063,4 +1068,36 @@ fn crowded_load_search_respects_the_move_limit_and_inventory() {
         assert_eq!(placed + result.unplaced.iter().map(|u| u.quantity).sum::<usize>(), 12);
         assert!(result.search_truncated && result.explored_states <= max_states);
     }
+}
+
+#[test]
+fn axle_tare_is_preserved_with_no_load_or_weightless_cargo() {
+    let mut p = problem(4, 2, 1, vec![demand(1, 1, 1, 2)]);
+    p.bin_rules = vec![LoadingBinRules3D {
+        axle_limits: Some(AxleLimits3D {
+            front_tare: 2,
+            rear_tare: 3,
+            ..axles(FloorAxis3D::X, 4, 5)
+        }),
+        ..Default::default()
+    }];
+    let loads = Some(AxleLoads3D { front: 2, rear: 3 });
+    assert_eq!(geometry::axle_loads(&p, 0, None, None), Some(loads));
+    let result = solve(p);
+    assert_eq!(result.bin_count, 1);
+    assert_eq!(result.layouts[0].axle_loads, loads);
+}
+
+#[test]
+fn axle_limit_can_reject_a_second_item_in_an_existing_stack() {
+    let mut p = problem(2, 2, 2, vec![demand(2, 1, 2, 2)]);
+    p.packing.item_weights = vec![2];
+    p.bin_rules = vec![LoadingBinRules3D {
+        axle_limits: Some(axles(FloorAxis3D::Z, 2, 1)),
+        ..Default::default()
+    }];
+    let s = solve(p.clone());
+    assert_eq!(s.bin_count, 2);
+    assert!(s.layouts.iter().all(|l| l.axle_loads == Some(AxleLoads3D { front: 1, rear: 1 })));
+    validate_loading_3d(&p, &s).expect("valid split");
 }

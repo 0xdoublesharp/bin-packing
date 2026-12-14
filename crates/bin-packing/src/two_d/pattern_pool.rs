@@ -111,18 +111,12 @@ pub fn solve_2d_recombined(problem: TwoDProblem, options: TwoDOptions) -> Result
         .map(|(s, _)| s)
         .or_else(|| super::patterns::challenger(&indexed, &options, best_candidate(&candidates)));
     candidates.extend(extra);
-    if let Some(seed) = super::adaptive_spaces::fast_slicing_seed(&indexed, &options)
-        && (!options.guillotine_required || seed.guillotine)
-    {
-        candidates.push(seed);
-    }
-    if candidates.is_empty() {
+    // A slicing tree supplies a guillotine witness by construction.
+    candidates.extend(super::adaptive_spaces::fast_slicing_seed(&indexed, &options));
+    let Some(mut solution) = select_patterns(&indexed, &candidates, &options) else {
         return Err(last_error.unwrap_or_else(|| {
             BinPackingError::Unsupported("pattern recombination: no candidate succeeded".into())
         }));
-    }
-    let Some(mut solution) = select_patterns(&indexed, &candidates, &options) else {
-        return Err(BinPackingError::Unsupported("pattern recombination: empty portfolio".into()));
     };
     for placement in solution.layouts.iter_mut().flat_map(|layout| &mut layout.placements) {
         restore_name(&mut placement.name, &problem)?;
@@ -536,6 +530,155 @@ mod tests {
         );
         assert!(checked_counts(&input, 0, &[placement("1", 0, 0, 5, 10)]).is_none());
         assert!(checked_counts(&input, 0, &[placement("missing", 0, 0, 5, 10)]).is_none());
+    }
+
+    #[test]
+    fn a_foreign_stock_or_stale_index_cannot_enter_the_pool() {
+        let input = problem();
+        let valid = candidate(&input, vec![vec![placement("0", 0, 0, 5, 10)]]);
+        let mut foreign = valid.clone();
+        foreign.layouts[0].sheet_name = "other".into();
+        let mut stale = valid.clone();
+        stale.layouts[0].placements[0].name = "2".into();
+        assert!(collect_patterns(&input, &[foreign, stale]).is_empty());
+        for mut name in [String::from("2"), String::from("part")] {
+            let original = name.clone();
+            assert!(matches!(
+                restore_name(&mut name, &input),
+                Err(BinPackingError::Unsupported(_))
+            ));
+            assert_eq!(name, original);
+        }
+    }
+
+    #[test]
+    fn edge_relief_allows_a_shift_but_never_an_oversized_piece() {
+        let mut input = problem();
+        input.sheets[0].kerf = 1;
+        input.sheets[0].edge_kerf_relief = true;
+        assert_eq!(checked_counts(&input, 0, &[placement("0", 0, 1, 5, 10)]), Some(vec![1, 0]));
+        assert_eq!(checked_counts(&input, 0, &[placement("1", 1, 0, 10, 5)]), Some(vec![0, 1]));
+        input.demands[0].height = 11;
+        input.demands[1].width = 11;
+        assert!(checked_counts(&input, 0, &[placement("0", 0, 0, 5, 11)]).is_none());
+        assert!(checked_counts(&input, 0, &[placement("1", 0, 0, 11, 5)]).is_none());
+    }
+
+    #[test]
+    fn kerf_clearance_is_independent_of_placement_order_on_both_axes() {
+        let mut input = problem();
+        input.sheets[0].kerf = 1;
+        input.sheets[0].edge_kerf_relief = true;
+        for (row, w, h, x, y) in [("0", 5, 10, 6, 0), ("1", 10, 5, 0, 6)] {
+            let mut pair = [placement(row, x, y, w, h), placement(row, 0, 0, w, h)];
+            let counts = checked_counts(&input, 0, &pair).expect("one kerf between parts");
+            pair.reverse();
+            assert_eq!(checked_counts(&input, 0, &pair), Some(counts));
+        }
+    }
+
+    #[test]
+    fn a_full_pool_can_upgrade_existing_patterns_without_admitting_new_keys() {
+        let mut input = problem();
+        input.sheets[0].width = 32;
+        for demand in &mut input.demands {
+            demand.width = 1;
+            demand.height = 1;
+            demand.quantity = 16;
+        }
+        // 16 x 16 distinct count vectors, then one new key and a
+        // guillotine-certified duplicate of an existing key.
+        let parent = |a: u32, b: u32| {
+            let placements = (0..a)
+                .map(|x| placement("0", x, 0, 1, 1))
+                .chain((a..a + b).map(|x| placement("1", x, 0, 1, 1)))
+                .collect();
+            candidate(&input, vec![placements])
+        };
+        let mut parents = Vec::new();
+        for a in 1..=16 {
+            for b in 1..=16 {
+                parents.push(parent(a, b));
+            }
+        }
+        parents.push(parent(1, 0));
+        let mut certified = parent(1, 1);
+        certified.guillotine = true;
+        parents.push(certified);
+        parents.push(parent(1, 1));
+        let patterns = collect_patterns(&input, &parents);
+        assert_eq!(patterns.len(), MAX_PATTERNS);
+        assert!(!patterns.iter().any(|p| p.counts == [1, 0]));
+        assert!(patterns.iter().any(|p| p.counts == [1, 1] && p.guillotine));
+    }
+
+    #[test]
+    fn portfolio_propagates_cost_overflow_and_ignores_overflowing_recombinations() {
+        let mut input = problem();
+        input.sheets[0].cost = f64::MAX;
+        let options = TwoDOptions { guillotine_required: true, ..Default::default() };
+        assert!(matches!(
+            solve_2d_recombined(input.clone(), options.clone()),
+            Err(BinPackingError::Unsupported(message)) if message.contains("total sheet cost")
+        ));
+
+        // Each partial parent fits one sheet. A complete cover would cost twice MAX.
+        let mut parent =
+            candidate(&input, vec![vec![placement("0", 0, 0, 5, 10), placement("0", 5, 0, 5, 10)]]);
+        parent.unplaced.push(input.demands[1].clone());
+        let mut other =
+            candidate(&input, vec![vec![placement("1", 0, 0, 10, 5), placement("1", 0, 5, 10, 5)]]);
+        other.unplaced.push(input.demands[0].clone());
+        let result = select_patterns(&input, &[parent.clone(), other], &options).expect("parent");
+        assert_eq!(result.layouts, parent.layouts);
+        assert_eq!(result.unplaced, parent.unplaced);
+        assert_eq!(result.total_cost, f64::MAX);
+        assert!(result.metrics.notes.iter().any(|note| note.contains("memo_enabled=false")));
+    }
+
+    #[test]
+    fn a_reusable_pattern_cannot_spend_the_same_stock_twice() {
+        let mut input = problem();
+        input.demands.truncate(1);
+        input.demands[0].quantity = 4;
+        let mut parent =
+            candidate(&input, vec![vec![placement("0", 0, 0, 5, 10), placement("0", 5, 0, 5, 10)]]);
+        parent.unplaced.push(RectDemand2D { quantity: 2, ..input.demands[0].clone() });
+        for cap in 1..=2 {
+            input.sheets[0].quantity = Some(cap);
+            let result =
+                select_patterns(&input, std::slice::from_ref(&parent), &TwoDOptions::default())
+                    .expect("parent");
+            assert_eq!(result.sheet_count, cap);
+            crate::two_d::bounded_search::validate_solution(&input, &result)
+                .expect("stock and quantity");
+        }
+    }
+
+    #[test]
+    fn exhausted_search_keeps_the_complete_cover_found_before_the_limit() {
+        let mut input = problem();
+        input.sheets[0].cost = 0.5;
+        input.demands.truncate(1);
+        input.demands[0].quantity = 18;
+        let single = vec![placement("0", 0, 0, 5, 10)];
+        let pair = vec![placement("0", 0, 0, 5, 10), placement("0", 5, 0, 5, 10)];
+        let mut layouts = vec![single; 16];
+        layouts.push(pair);
+        let options = TwoDOptions { beam_width: 1, ..Default::default() };
+        let result =
+            select_patterns(&input, &[candidate(&input, layouts)], &options).expect("cover");
+        assert_eq!(result.sheet_count, 9);
+        assert_eq!(result.total_waste_area, 0);
+        assert_eq!(result.total_cost, 4.5);
+        assert!(result.unplaced.is_empty());
+        assert!(
+            result
+                .metrics
+                .notes
+                .iter()
+                .any(|note| note.contains("512 states, budget_exhausted=true"))
+        );
     }
 
     #[test]

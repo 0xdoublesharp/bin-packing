@@ -83,7 +83,8 @@ pub(super) fn solve(
     {
         return Ok(None);
     }
-    let Some(shortest) = ordered.last() else { return Ok(None) };
+    // The size check above guarantees a nonempty, descending order.
+    let shortest = &ordered[ordered.len() - 1];
     let Some(Seed { plan: mut best, losses, slack }) = seed(problem, options, shortest.length)
     else {
         return Ok(None);
@@ -115,13 +116,9 @@ pub(super) fn solve(
                 ("local_search", strategy)
             }
         };
-        let Some((mut bins, unplaced)) = scan_with_slack(problem, pieces, strategy, Some(limit))?
-        else {
+        let Some((mut bins, _)) = scan_with_slack(problem, pieces, strategy, Some(limit))? else {
             return Ok(None);
         };
-        if !unplaced.is_empty() {
-            return Ok(None);
-        }
         if pass >= 2 {
             eliminate_bins(problem, &mut bins, options.improvement_rounds);
         }
@@ -276,5 +273,44 @@ mod tests {
             saved += unbounded.stock_count - result.stock_count;
         }
         assert!(saved > 0);
+    }
+
+    #[test]
+    fn mixed_reduction_respects_opt_outs_and_declines_incomparable_stock() {
+        let mut p = OneDProblem {
+            stock: vec![bar(10, 0), bar(11, 2)],
+            demands: vec![CutDemand1D { name: "cut".into(), length: 2, quantity: 32 }],
+        };
+        let pieces = p.expanded_pieces();
+        // The longest bar cannot take five twos once kerf is applied.
+        let opts = OneDOptions::default();
+        assert!(solve(&p, &opts, &pieces).expect("no dominance").is_none());
+        p.stock[1].kerf = 0;
+        for disabled in [
+            OneDOptions { auto_exact_max_types: 0, ..Default::default() },
+            OneDOptions { auto_exact_max_quantity: 0, ..Default::default() },
+            OneDOptions { exact_pattern_limit: 0, ..Default::default() },
+        ] {
+            assert!(solve(&p, &disabled, &pieces).expect("disabled").is_none());
+        }
+        p.stock[1].available = Some(1);
+        assert!(seed(&p, &opts, 2).is_none(), "a partial incumbent cannot seed a reduction");
+    }
+
+    #[test]
+    fn only_unbounded_scans_can_return_partial_orders() {
+        let mut stock = bar(10, 0);
+        stock.available = Some(1);
+        let p = OneDProblem {
+            stock: vec![stock],
+            demands: vec![CutDemand1D { name: "cut".into(), length: 6, quantity: 2 }],
+        };
+        let scan = |slack| {
+            scan_with_slack(&p, p.expanded_pieces(), PlacementStrategy::BestFit, slack)
+                .expect("valid scan")
+        };
+        let (placed, missing) = scan(None).expect("inventory shortfall");
+        assert_eq!((placed.len(), missing.len()), (1, 1));
+        assert!(scan(Some(Slack { losses: &[0], left: 0 })).is_none());
     }
 }

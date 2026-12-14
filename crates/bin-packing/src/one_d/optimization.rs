@@ -34,6 +34,28 @@ fn invalid(reason: &str) -> BinPackingError {
     BinPackingError::InvalidSolution { reason: reason.into() }
 }
 
+// The subset solver receives synthetic names. Verify each selected copy
+// against its source row before restoring the caller's possibly repeated name.
+fn restore_cut(
+    problem: &OneDProblem,
+    cut: &mut CutAssignment1D,
+    quantities: &[usize],
+    selected: &mut [usize],
+) -> Result<usize> {
+    let index = cut
+        .name
+        .strip_prefix("objective_")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&i| i < problem.demands.len())
+        .ok_or_else(|| invalid("unknown optimized demand"))?;
+    selected[index] += 1;
+    if selected[index] > quantities[index] || cut.length != problem.demands[index].length {
+        return Err(invalid("optimized source accounting"));
+    }
+    cut.name = problem.demands[index].name.clone();
+    Ok(index)
+}
+
 impl Model for OneDProblem {
     type Solution = OneDSolution;
     fn validate(&self) -> Result<()> {
@@ -156,17 +178,7 @@ impl Model for OneDProblem {
             stocks.push(stock);
             let mut indices = Vec::new();
             for cut in &mut layout.cuts {
-                let index = cut
-                    .name
-                    .strip_prefix("objective_")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .filter(|&i| i < self.demands.len())
-                    .ok_or_else(|| invalid("unknown optimized demand"))?;
-                selected[index] += 1;
-                if selected[index] > quantities[index] || cut.length != self.demands[index].length {
-                    return Err(invalid("optimized source accounting"));
-                }
-                cut.name = self.demands[index].name.clone();
+                let index = restore_cut(self, cut, quantities, &mut selected)?;
                 indices.push(index);
             }
             demands.push(indices);
@@ -308,5 +320,41 @@ mod tests {
         .expect("oversized optional demand");
         assert_eq!(result.report.selected_quantities, vec![0, 2]);
         assert_eq!(result.report.total_profit, 20.0);
+    }
+
+    #[test]
+    fn subset_reconstruction_rejects_wrong_rows_lengths_and_excess_copies() {
+        let p = problem().packing;
+        let check = |name: &str, length, selected| {
+            let mut cut = CutAssignment1D { name: name.into(), length };
+            restore_cut(&p, &mut cut, &[1, 2], &mut [selected, 0])
+        };
+        assert_eq!(check("objective_0", 10, 0).expect("valid copy"), 0);
+        for (name, length, placed) in
+            [("same", 10, 0), ("objective_2", 10, 0), ("objective_0", 5, 0), ("objective_0", 10, 1)]
+        {
+            assert!(matches!(
+                check(name, length, placed),
+                Err(BinPackingError::InvalidSolution { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn cost_and_open_length_checks_reject_overflow_and_empty_stock() {
+        let mut p = problem().packing;
+        p.stock[0].trim = 2;
+        let opts =
+            OptimizationOptions { objective: PackingObjective::TotalCost, ..Default::default() };
+        assert!(
+            matches!(p.evaluate(&[1,2],&[2],true,&opts),Err(BinPackingError::InvalidConstraint{field,..}) if field=="open_extent")
+        );
+        let partial = p.evaluate(&[1, 2], &[10], false, &opts).expect("one affordable cut");
+        assert!(!partial.solution.exact);
+        assert_eq!(partial.selected, [0, 1]);
+        p.stock[0].cost = f64::MAX;
+        assert!(
+            matches!(Model::validate(&p), Err(BinPackingError::InvalidConstraint{field,..}) if field=="stock.cost")
+        );
     }
 }

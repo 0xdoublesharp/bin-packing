@@ -375,10 +375,7 @@ pub(super) fn improve(
     // coordinate. With a 256 mm scale this is 1/1024 mm. Finer binary
     // ticks can turn an exact contact into a shortfall when the two
     // origins are independently printed as shortest JSON decimals.
-    let tick = 2f64.powi(scale.log2().ceil() as i32 - 18);
-    if !(tick.is_finite() && tick > 0.) {
-        return None;
-    }
+    let tick = super::strip_tick(scale, 18)?;
     let positions = transverse_positions(pieces, path, pitch, height, gap, limit);
     let mut graph = Graph {
         pieces,
@@ -480,6 +477,51 @@ mod tests {
     }
 
     #[test]
+    fn complementary_triangles_need_normal_clearance_and_room_between_shelves() {
+        let mut pieces = Vec::new();
+        for (row, scale) in [(0, 1.), (2, 2.)] {
+            let (w, h) = (3. * scale, 4. * scale);
+            pieces.push(Piece::new(row, &[(0., 0.), (w, 0.), (0., h), (0., 0.)], 1.));
+            pieces.push(Piece::new(row + 1, &[(w, 0.), (w, h), (0., h), (w, 0.)], 1.));
+        }
+        let rows = |height| paired_rows(&pieces, &[6., 6., 24., 24.], &[1; 4], height, 1.);
+        assert!(rows(12.).is_none(), "the two shelves need a gap too");
+        let packed = rows(13.).expect("two shelves with clearance");
+        assert_eq!(packed.len(), 4);
+        for ([left, right], y) in packed.as_chunks::<2>().0.iter().zip([0., 5.]) {
+            assert_eq!((left.y, right.y), (y, y));
+            // Horizontal separation along a 3:4 slope projects to 4/5
+            // of its length in the normal direction.
+            assert!((right.x - left.x - 1.25).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn a_nearly_horizontal_bevel_cannot_certify_a_nonfinite_contact() {
+        // The two edges coincide at zero clearance. With a positive gap
+        // the contact moves inside a bevel whose dx/dy overflows.
+        let rise = 1e-310;
+        let gap = rise / 2.;
+        let left = [(0., 0.), (3., 0.), (2., rise), (2., 4.), (0., 4.), (0., 0.)];
+        let right = [(1., 0.), (0., rise), (0., 4.), (2., 4.), (2., 0.), (1., 0.)];
+        let pieces = [Piece::new(0, &left, gap), Piece::new(1, &right, gap)];
+        assert_eq!(flush_contacts(&pieces[0], &pieces[1], 0.), 2.);
+        assert!(paired_rows(&pieces, &[8., 8.], &[1, 1], 4., gap).is_none());
+        let mut graph = Graph {
+            pieces: &pieces,
+            poses: vec![Pose { variant: 0, y: 0., width: 3 }, Pose { variant: 1, y: 0., width: 2 }],
+            by_row: vec![vec![0], vec![1]],
+            cache: vec![EMPTY; 4],
+            tick: 1.,
+            gap,
+        };
+        // Conservative fallback separates the two bounding boxes by at
+        // least one tick even though the requested clearance is tiny.
+        assert_eq!(graph.distance(0, 1), 4);
+        assert_eq!(graph.bounds(&[0, 1]).width, 6);
+    }
+
+    #[test]
     fn wall_and_stack_contacts_survive_non_grid_heights() {
         let piece = |h| Piece::new(0, &[(0., 0.), (4., 0.), (4., h), (0., h), (0., 0.)], 0.);
         let pieces = [piece(100.3), piece(50.15)];
@@ -505,6 +547,30 @@ mod tests {
         assert!(poses[31].starts_with(&[0., 58., 3.75]));
         let total = poses.iter().map(Vec::len).sum::<usize>();
         assert!(total <= MAX_POSES && 4 * total <= MAX_VERTICES);
+    }
+
+    #[test]
+    fn chamfered_parts_run_out_of_edges_before_pose_slots() {
+        let pieces = (1..=32)
+            .map(|i| {
+                let h = f64::from(i) + 2.;
+                let outline = [
+                    (1., 0.),
+                    (3., 0.),
+                    (4., 1.),
+                    (4., h - 1.),
+                    (3., h),
+                    (1., h),
+                    (0., h - 1.),
+                    (0., 1.),
+                    (1., 0.),
+                ];
+                Piece::new(0, &outline, 0.)
+            })
+            .collect::<Vec<_>>();
+        let poses = transverse_positions(&pieces, &[], 1., 100., 0., 16);
+        assert_eq!(poses.iter().map(Vec::len).sum::<usize>(), MAX_VERTICES / 8);
+        assert!(poses.iter().all(|ys| (4..=5).contains(&ys.len())));
     }
 
     #[test]
@@ -566,7 +632,10 @@ mod tests {
         let square = [(0., 0.), (1., 0.), (1., 1.), (0., 1.), (0., 0.)];
         let pieces = [Piece::new(0, &square, 0.)];
         let path = [Step { variant: 0, band: 0, x: 0 }; 2];
+        assert!(improve(&pieces, &path, 1., 2., 0., 2, 0).is_none());
         assert!(improve(&pieces, &path, 1., 2., 0., 1, 1).is_none());
+        let long_order = [path[0]; MAX_PIECES + 1];
+        assert!(improve(&pieces, &long_order, 1., 2., 0., long_order.len(), 2).is_none());
         let one = improve(&pieces, &path, 1., 2., 0., 2, 1).expect("one pose");
         assert_eq!(one.len(), 2);
         assert!(one.iter().all(|p| p.y == 0.));

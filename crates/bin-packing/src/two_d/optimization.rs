@@ -311,4 +311,23 @@ mod tests {
         assert_eq!(result.report.selected_quantities, vec![0, 2]);
         assert_eq!(result.report.total_profit, 20.0);
     }
+
+    #[test]
+    fn crop_requires_usable_height_and_rotation_must_fit_both_axes() {
+        let mut p = problem().packing;
+        p.constraints = vec![super::super::constrained::SheetConstraints2D {
+            trim_bottom: 2,
+            ..Default::default()
+        }];
+        assert!(
+            matches!(cropped(&p, &[10,2], true), Err(BinPackingError::InvalidConstraint {field,..}) if field=="open_extent")
+        );
+        for (w, h, expected) in [(5, 9, true), (6, 9, false), (5, 11, false)] {
+            let d = &mut p.problem.demands[0];
+            d.can_rotate = true;
+            d.width = w;
+            d.height = h;
+            assert_eq!(fits_stock(&p, 0), expected);
+        }
+    }
 }

@@ -343,4 +343,32 @@ mod tests {
             assert!(prepare(&base, &options).is_ok());
         }
     }
+
+    #[test]
+    fn relief_never_makes_an_individually_oversized_panel_legal() {
+        for (width, height) in [(13, 2), (3, 11)] {
+            let (mut p, mut result) = fixture();
+            p.sheets[0].edge_kerf_relief = true;
+            p.demands[0].width = width;
+            p.demands[0].height = height;
+            p.demands[0].quantity = 1;
+            result.layouts[0].placements.truncate(1);
+            let panel = &mut result.layouts[0].placements[0];
+            panel.width = width;
+            panel.height = height;
+            rejected(&p, &result);
+        }
+    }
+
+    #[test]
+    fn partial_restore_recovers_both_names() {
+        let (indexed, mut result) = fixture();
+        result.layouts[0].placements.pop();
+        result.unplaced.push(RectDemand2D { quantity: 1, ..indexed.demands[0].clone() });
+        let mut original = indexed.clone();
+        original.demands[0].name = "panel".into();
+        let result = restore(&original, &indexed, result).expect("partial");
+        assert_eq!(result.unplaced[0].name, "panel");
+        assert_eq!(result.layouts[0].placements[0].name, "panel");
+    }
 }

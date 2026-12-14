@@ -1147,4 +1147,20 @@ mod tests {
         // Identical solutions are not "better than" each other.
         assert!(!base.is_better_than(&base));
     }
+
+    #[test]
+    fn refitting_ignores_capped_bargains_and_uses_length_to_break_price_ties() {
+        let mut p = sample_problem();
+        p.stock[0].cost = -1.;
+        assert!(p.validate().is_err());
+        p.stock[0].cost = 1.;
+        let mut plan = crate::one_d::solve_1d(p.clone(), OneDOptions::default()).expect("packing");
+        let short = Stock1D { name: "short".into(), length: 8, trim: 0, ..p.stock[0].clone() };
+        let limited =
+            Stock1D { name: "limited".into(), cost: 0., available: Some(1), ..short.clone() };
+        plan.refit_unlimited(&[limited, p.stock[0].clone(), short])
+            .expect("unlimited alternatives");
+        assert!(plan.layouts.iter().all(|layout| layout.stock_name == "short"));
+        assert_eq!(plan.total_cost, plan.stock_count as f64);
+    }
 }

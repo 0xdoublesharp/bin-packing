@@ -528,8 +528,8 @@ mod tests {
     use crate::two_d::{RectDemand2D, Sheet2D, TwoDOptions, TwoDProblem};
 
     use super::{
-        Placement2D, SheetState, Shelf, sheet_shelves_are_guillotine, solve_bfdh, solve_ffdh,
-        solve_nfdh,
+        ItemInstance2D, Placement2D, SheetState, Shelf, ShelfStrategy, choose_existing_shelf,
+        choose_new_shelf, sheet_shelves_are_guillotine, solve_bfdh, solve_ffdh, solve_nfdh,
     };
 
     #[test]
@@ -726,5 +726,40 @@ mod tests {
         let sol = solve_ffdh(&problem, &TwoDOptions::default()).expect("4096-row shelf");
         assert!(sol.guillotine && sol.unplaced.is_empty());
         assert_eq!((sol.sheet_count, sol.layouts[0].placements.len()), (1, 4096));
+    }
+
+    #[test]
+    fn short_shelves_with_enough_width_cannot_take_taller_squares() {
+        let problem = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "s".into(),
+                width: 8,
+                height: 5,
+                quantity: None,
+                cost: 1.,
+                kerf: 0,
+                edge_kerf_relief: false,
+            }],
+            demands: vec![],
+        };
+        let sheets = [SheetState {
+            stock_index: 0,
+            shelves: vec![Shelf { y: 0, height: 1, used_width: 3 }],
+            placements: vec![],
+            max_rem_w: 5,
+            max_shelf_h: 1,
+            rem_h: 4,
+        }];
+        let item = ItemInstance2D {
+            name: "part".into(),
+            width: 2,
+            height: 2,
+            can_rotate: false,
+            fixed_rotation: None,
+        };
+        for strategy in [ShelfStrategy::NextFit, ShelfStrategy::FirstFit, ShelfStrategy::BestFit] {
+            assert!(choose_existing_shelf(&problem, &sheets, 0, &item, strategy).is_none());
+            assert!(choose_new_shelf(&problem, &sheets, 0, &item, strategy).is_some());
+        }
     }
 }

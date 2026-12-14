@@ -152,10 +152,9 @@ impl Rays3D {
                 let st = step[a];
                 let mask_lim = lim[a];
                 for &v in &per_axis[a][..n_axis[a]] {
+                    // The step is the GCD of these positive sides, so s >= 1.
+                    // A side beyond the mask contributes zero copies.
                     let s = v / st;
-                    if s == 0 || s > mask_lim {
-                        continue;
-                    }
                     let mut rem = cnt.min((mask_lim / s) as usize);
                     let mut k = 1usize;
                     while rem > 0 {
@@ -723,31 +722,28 @@ fn recreate_k_guillotine(
     Some((out, left))
 }
 
-fn materialize_bins(
-    problem: &ThreeDProblem,
-    bins: Vec<Vec<Placed>>,
-) -> Vec<(usize, Vec<Placement3D>)> {
-    bins.into_iter()
-        .map(|bin| {
-            let placements = bin
-                .into_iter()
-                .map(|p| {
-                    let Space { lo: [x, y, z], hi, .. } = p.occupied;
-                    Placement3D {
-                        name: problem.demands[p.row].name.clone(),
-                        x,
-                        y,
-                        z,
-                        width: hi[0] - x,
-                        height: hi[1] - y,
-                        depth: hi[2] - z,
-                        rotation: p.rotation,
-                    }
-                })
-                .collect();
-            (0, placements)
+fn materialize_bin(problem: &ThreeDProblem, bin: Vec<Placed>) -> (usize, Vec<Placement3D>) {
+    let placements = bin
+        .into_iter()
+        .map(|p| {
+            let Space { lo: [x, y, z], hi, .. } = p.occupied;
+            Placement3D {
+                name: problem.demands[p.row].name.clone(),
+                x,
+                y,
+                z,
+                width: hi[0] - x,
+                height: hi[1] - y,
+                depth: hi[2] - z,
+                rotation: p.rotation,
+            }
         })
-        .collect()
+        .collect();
+    (0, placements)
+}
+
+fn materialize_bins(problem: &ThreeDProblem, bins: Vec<Vec<Placed>>) -> MaterializedBins {
+    bins.into_iter().map(|bin| materialize_bin(problem, bin)).collect()
 }
 
 fn extract_bin_rows(problem: &ThreeDProblem, solution: &ThreeDSolution) -> Option<Vec<Vec<usize>>> {
@@ -786,14 +782,20 @@ struct RrBin {
     used: u64,
 }
 
+/// Both the initial seed and each successful rebuild have at least two
+/// bins before we try to remove another one.
+fn dissolve_emptiest(bins: &mut Vec<RrBin>) -> (Vec<usize>, u128) {
+    let index =
+        (1..bins.len()).fold(0, |best, i| if bins[i].used < bins[best].used { i } else { best });
+    let bin = bins.swap_remove(index);
+    (bin.rows, u128::from(bin.used))
+}
+
 fn finalize_bins(problem: &ThreeDProblem, bins: Vec<BinData>) -> MaterializedBins {
     bins.into_iter()
         .map(|data| match data {
             BinData::Seed(placements) => (0usize, placements),
-            BinData::Packed(placed) => {
-                let mut mat = materialize_bins(problem, vec![placed]);
-                mat.pop().unwrap_or_else(|| (0usize, Vec::new()))
-            }
+            BinData::Packed(placed) => materialize_bin(problem, placed),
         })
         .collect()
 }
@@ -820,10 +822,7 @@ fn goal_driven_rr_3d(
     seed_rows: Vec<Vec<usize>>,
 ) -> (Option<MaterializedBins>, usize, usize) {
     let Rr3DConfig { bin_dims, step, min_side, shapes, lower, guillotine, probe_budget } = *cfg;
-    let start_bins = seed_layouts.len();
-    if start_bins <= lower || start_bins < 2 {
-        return (None, 0, 0);
-    }
+    let lower = lower.max(1);
     let mut cur: Vec<RrBin> = seed_layouts
         .into_iter()
         .zip(seed_rows)
@@ -833,15 +832,14 @@ fn goal_driven_rr_3d(
         })
         .collect();
 
+    let start_bins = cur.len();
+    if start_bins <= lower {
+        return (None, 0, 0);
+    }
     let mut best_bins: Option<Vec<BinData>> = None;
-    let mut best_count = start_bins;
 
     // Dissolve the emptiest bin into the initial pool to target `start_bins - 1`.
-    let Some(emptiest) = cur.iter().enumerate().min_by_key(|&(_, b)| b.used).map(|(i, _)| i) else {
-        return (None, 0, 0);
-    };
-    let mut pool = cur.swap_remove(emptiest).rows;
-    let mut pool_vol: u128 = pool.iter().map(|&r| u128::from(shapes[r].volume)).sum();
+    let (mut pool, mut pool_vol) = dissolve_emptiest(&mut cur);
     let mut best_pool_vol = pool_vol;
     let mut since_improve = 0usize;
 
@@ -861,19 +859,13 @@ fn goal_driven_rr_3d(
             break;
         }
         if pool.is_empty() {
-            if cur.len() < best_count {
-                best_count = cur.len();
-                best_bins = Some(cur.iter().map(|b| b.data.clone()).collect());
-            }
-            if best_count <= lower || cur.len() <= 1 {
+            if cur.len() <= lower {
                 break;
             }
-            let Some(m) = cur.iter().enumerate().min_by_key(|&(_, b)| b.used).map(|(i, _)| i)
-            else {
-                break;
-            };
-            pool = cur.swap_remove(m).rows;
-            pool_vol = pool.iter().map(|&r| u128::from(shapes[r].volume)).sum();
+            // Each attempt removes one bin. Rebuilding only replaces or
+            // removes bins, so every completed layout strictly improves.
+            best_bins = Some(cur.iter().map(|b| b.data.clone()).collect());
+            (pool, pool_vol) = dissolve_emptiest(&mut cur);
             best_pool_vol = pool_vol;
             since_improve = 0;
             continue;
@@ -959,7 +951,8 @@ fn goal_driven_rr_3d(
     }
 
     cur.retain(|b| !b.rows.is_empty());
-    if pool.is_empty() && cur.len() < best_count {
+    // Also retain a successful last move when the probe or iteration cap hit.
+    if pool.is_empty() {
         best_bins = Some(cur.into_iter().map(|b| b.data).collect());
     }
     let best_layouts = best_bins.map(|bins| finalize_bins(problem, bins));
@@ -1086,9 +1079,7 @@ pub(super) fn candidate(
             bins.iter().map(|b| b.iter().map(|p| p.row).collect()).collect();
         let mats = materialize_bins(problem, bins);
         (Some(mats), Some(rows), true)
-    } else if incumbent.unplaced.is_empty()
-        && let Some(rows) = extract_bin_rows(problem, incumbent)
-    {
+    } else if let Some(rows) = extract_bin_rows(problem, incumbent) {
         let mats: Vec<(usize, Vec<Placement3D>)> =
             incumbent.layouts.iter().map(|b| (0, b.placements.clone())).collect();
         (Some(mats), Some(rows), false)
@@ -1113,9 +1104,8 @@ pub(super) fn candidate(
             goal_driven_rr_3d(problem, options, &cfg, cur_layouts.clone(), cur_rows);
         iterations += rr_iters;
         explored += rr_probes;
-        if let Some(better) = rr_best
-            && better.len() < cur_layouts.len()
-        {
+        if let Some(better) = rr_best {
+            debug_assert!(better.len() < cur_layouts.len());
             layouts = Some(better);
         } else if !already_better {
             layouts = None;
@@ -1355,6 +1345,209 @@ mod tests {
                 assert_eq!(rays.deficit(axis, 128 * unit), 0, "beyond the ray, charge no loss");
             }
         }
+    }
+
+    #[test]
+    fn subtract_coalesces_equal_fragments_without_losing_both_copies() {
+        let mut search = Search::new([4; 3], [1; 3], &[], 32);
+        let mut spaces = vec![search.stock; 2];
+        search.subtract(&mut spaces, Space::new([1; 3], [3; 3]), [1; 3]).expect("split");
+        assert_eq!(spaces.len(), 6);
+        for axis in 0..3 {
+            let mut hi = [4; 3];
+            hi[axis] = 1;
+            let mut lo = [0; 3];
+            lo[axis] = 3;
+            assert!(spaces.contains(&Space::new([0; 3], hi)));
+            assert!(spaces.contains(&Space::new(lo, [4; 3])));
+        }
+    }
+
+    #[test]
+    fn seed_rows_distinguish_identical_labels_by_allowed_rotation_and_quantity() {
+        let mut p = mixed();
+        p.demands.truncate(2);
+        for d in &mut p.demands {
+            d.name = "cube".into();
+            (d.width, d.height, d.depth) = (2, 2, 2);
+        }
+        p.demands[1].allowed_rotations = RotationMask3D::ZYX;
+        let mut seed = solve_extreme_points(&p, &ThreeDOptions::default()).expect("two cubes");
+        let placements = &mut seed.layouts[0].placements;
+        placements.sort_by_key(|item| Reverse(item.rotation.bit()));
+        assert_eq!(extract_bin_rows(&p, &seed), Some(vec![vec![1, 0]]));
+        seed.layouts[0].placements[0].rotation = Rotation3D::Xyz;
+        assert!(extract_bin_rows(&p, &seed).is_none(), "identity copy exhausted");
+        seed.layouts[0].placements.truncate(1);
+        assert!(extract_bin_rows(&p, &seed).is_none(), "one copy absent");
+        seed.unplaced.push(p.demands[1].clone());
+        assert!(extract_bin_rows(&p, &seed).is_none(), "incomplete seed");
+    }
+
+    #[test]
+    fn construction_aborts_when_a_remaining_box_has_no_fitting_orientation() {
+        let mut p = mixed();
+        p.demands.truncate(2);
+        p.demands[0].width = 11;
+        p.bins[0].quantity = None;
+        let bin = [10, 9, 8];
+        let (shapes, mut order, step, _) = prepare_shapes(&p, bin);
+        let mut search = Search::new(bin, step, &shapes, MAX_PROBES);
+        assert!(search.pack_bin_at_a_time(&mut order, 2, PlaceMode::Spectral, false).is_none());
+        let opts = ThreeDOptions::default();
+        let seed = solve_extreme_points(&p, &opts).expect("partial solution");
+        assert!(!seed.unplaced.is_empty());
+        assert!(candidate(&p, &opts, &seed, 1).is_none());
+    }
+
+    #[test]
+    fn clearing_a_slicing_tree_leaves_no_stale_placements_or_room() {
+        let mut tree = SlicingTree3D::new();
+        let mut out = Vec::new();
+        tree.insert(NO_NODE, 0, 0, Rotation3D::Xyz, [1; 3], [2; 3]);
+        tree.insert(0, 0, 1, Rotation3D::Xyz, [1; 3], [2; 3]);
+        tree.clear();
+        tree.push_room([4; 3]);
+        tree.emit(&mut out);
+        assert!(out.is_empty());
+        tree.insert(NO_NODE, 0, 2, Rotation3D::Xyz, [3; 3], [4; 3]);
+        tree.emit(&mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].row, out[0].occupied.hi), (2, [3; 3]));
+        assert_eq!(tree.nodes[tree.root].room, [4; 3]);
+    }
+
+    #[test]
+    fn exhausting_probes_partway_through_a_slicing_move_discards_the_partial_tree() {
+        let mut p = mixed();
+        p.demands.truncate(1);
+        let d = &mut p.demands[0];
+        (d.width, d.height, d.depth, d.quantity) = (1, 1, 1, 18);
+        let bin_dims = [18, 1, 1];
+        let bin = &mut p.bins[0];
+        (bin.width, bin.height, bin.depth, bin.quantity) = (18, 1, 1, Some(2));
+        let (shapes, _, step, min_side) = prepare_shapes(&p, bin_dims);
+        let cfg = Rr3DConfig {
+            bin_dims,
+            step,
+            min_side,
+            shapes: &shapes,
+            lower: 1,
+            guillotine: true,
+            probe_budget: 256,
+        };
+        let half = (0..9)
+            .map(|x| Placed {
+                row: 0,
+                rotation: Rotation3D::Xyz,
+                occupied: Space::new([x, 0, 0], [x + 1, 1, 1]),
+            })
+            .collect::<Vec<_>>();
+        let seed = materialize_bins(&p, vec![half; 2]);
+        let opts = ThreeDOptions { guillotine_required: true, ..Default::default() };
+        let (best, iters, probes) = goal_driven_rr_3d(&p, &opts, &cfg, seed, vec![vec![0; 9]; 2]);
+        // Successive insertions cost 1, 3, ..., 31 probes. The last box needs 33 more.
+        assert!(best.is_none());
+        assert_eq!((iters, probes), (1, 256));
+    }
+
+    #[test]
+    fn slicing_rebuild_keeps_the_last_complete_pair_at_the_probe_limit() {
+        let mut p = mixed();
+        p.demands.truncate(2);
+        p.bins[0].quantity = None;
+        let bin_dims = [10, 9, 8];
+        let (shapes, _, step, min_side) = prepare_shapes(&p, bin_dims);
+        let opts = ThreeDOptions { guillotine_required: true, ..Default::default() };
+        let seed = materialize_bins(
+            &p,
+            (0..2)
+                .map(|row| {
+                    vec![Placed {
+                        row,
+                        rotation: Rotation3D::Xyz,
+                        occupied: Space::new([0; 3], shapes[row].rotations[0].1),
+                    }]
+                })
+                .collect(),
+        );
+        let rows = vec![vec![0], vec![1]];
+        let mut cfg = Rr3DConfig {
+            bin_dims,
+            step,
+            min_side,
+            shapes: &shapes,
+            lower: 1,
+            guillotine: true,
+            probe_budget: 255,
+        };
+        let (best, iters, probes) = goal_driven_rr_3d(&p, &opts, &cfg, seed.clone(), rows.clone());
+        assert!(best.is_none());
+        assert_eq!((iters, probes), (0, 0));
+
+        cfg.probe_budget = 256;
+        cfg.lower = 2;
+        let (best, iters, probes) = goal_driven_rr_3d(&p, &opts, &cfg, seed.clone(), rows.clone());
+        assert!(best.is_none());
+        assert_eq!((iters, probes), (0, 0), "the seed is already at the lower bound");
+        cfg.lower = 1;
+        let (best, iters, probes) = goal_driven_rr_3d(&p, &opts, &cfg, seed, rows);
+        let bins = best.expect("the last permitted move joins both boxes");
+        assert_eq!((iters, probes), (1, shapes[1].rotations.len()));
+        assert_eq!(bins.len(), 1);
+        let placed = &bins[0].1;
+        assert_eq!(placed.len(), 2);
+        assert!(!placements_overlap(&placed[0], &placed[1]));
+    }
+
+    #[test]
+    fn slicing_rebuild_repeatedly_dissolves_bins_and_respects_stock() {
+        let mut p = mixed();
+        p.bins[0].quantity = None;
+        p.demands.truncate(4);
+        for d in &mut p.demands {
+            (d.width, d.height, d.depth) = (5, 9, 8);
+            d.allowed_rotations = RotationMask3D::XYZ;
+        }
+        let singles = (0..4)
+            .map(|row| {
+                vec![Placed {
+                    row,
+                    rotation: Rotation3D::Xyz,
+                    occupied: Space::new([0; 3], [5, 9, 8]),
+                }]
+            })
+            .collect();
+        let seed = build_solution(
+            "singles",
+            &p.bins,
+            materialize_bins(&p, singles),
+            vec![],
+            SolverMetrics3D::default(),
+            true,
+        )
+        .expect("one box per bin");
+        let opts = ThreeDOptions { guillotine_required: true, ..Default::default() };
+        let pairs = guillotine_candidate(&p, &opts, &seed, 2).expect("two exact pairs");
+        assert_eq!(pairs.bin_count, 2);
+        assert!(pairs.guillotine);
+        let mut rows = extract_bin_rows(&p, &pairs).expect("all copies").concat();
+        rows.sort_unstable();
+        assert_eq!(rows, [0, 1, 2, 3]);
+        for layout in &pairs.layouts {
+            assert_eq!(layout.waste_volume, 0);
+            assert!(!placements_overlap(&layout.placements[0], &layout.placements[1]));
+        }
+        assert!(guillotine_candidate(&p, &opts, &pairs, 2).is_none());
+        p.bins[0].quantity = Some(1);
+        assert!(guillotine_candidate(&p, &opts, &seed, 2).is_none());
+        p.bins[0].quantity = None;
+        p.demands[0].quantity = MAX_BOXES;
+        assert!(guillotine_candidate(&p, &opts, &seed, 2).is_none());
+        p.demands.truncate(1);
+        p.demands[0].quantity = 4;
+        assert!(guillotine_candidate(&p, &opts, &seed, 2).is_none());
+        assert!(candidate(&p, &ThreeDOptions::default(), &seed, 2).is_none());
     }
 
     #[test]

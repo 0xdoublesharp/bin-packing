@@ -660,4 +660,32 @@ mod tests {
         p.sheets[0].edge_kerf_relief = true;
         assert!(candidate(&p, &Default::default()).is_none());
     }
+
+    #[test]
+    fn a_full_contour_cannot_cover_another_piece_or_discard_a_zero_height_gap() {
+        let mut builder = Builder {
+            pieces: vec![Piece { demand: 0, tiles: [Tile { w: 1, h: 1, rotated: false }; 2] }],
+            path: vec![],
+            height: 1,
+            probes: 0,
+        };
+        for runs in [&[][..], &[Run { x: 0, w: 1, h: 0 }][..]] {
+            let sweep = Sweep { project: project::<true>, limit: 5, prefer_low_loss: false };
+            assert!(!builder.fill::<true>(runs, 1, 0, sweep));
+            assert!(builder.path.is_empty());
+        }
+        assert_eq!(builder.probes, 2);
+    }
+
+    #[test]
+    fn an_exact_pair_of_bands_is_a_valid_through_cut_candidate() {
+        let mut p = ring(2, 0);
+        p.demands[0].width = 5;
+        p.demands[0].height = 10;
+        p.demands[0].quantity = 2;
+        let opts = TwoDOptions { guillotine_required: true, ..Default::default() };
+        let (s, optimal) = candidate(&p, &opts).expect("two halves");
+        assert!(optimal && s.guillotine);
+        crate::two_d::geometry::assert_slicing(&s);
+    }
 }

@@ -102,17 +102,8 @@ pub(super) fn solve(problem: &OneDProblem, k: usize) -> Option<OneDSolution> {
     let full = cuts.len().saturating_sub((k - 1) * bars);
     let (reserved, rest) = cuts.split_at(k * full);
     let (groups, swaps) = balance(reserved, k, cap)?;
-    let mut bins = Vec::with_capacity(bars);
-    for row in groups.iter().map(|g| g.cuts.as_slice()).chain(rest.chunks(k - 1)) {
-        let mut bin = PackedBin::new(0);
-        for cut in row {
-            add(problem, &mut bin, cut.id)?;
-        }
-        bins.push(bin);
-    }
-    if bins.len() != bars {
-        return None;
-    }
+    let rows = groups.iter().map(|g| g.cuts.as_slice()).chain(rest.chunks(k - 1));
+    let bins = replay(problem, rows, bars)?;
     Some(OneDSolution::from_bins(
         "cardinality_balance",
         true,
@@ -128,4 +119,52 @@ pub(super) fn solve(problem: &OneDProblem, k: usize) -> Option<OneDSolution> {
             notes: vec!["balanced groups meet the cardinality and length bound".into()],
         },
     ))
+}
+
+// A successful grouping is a count certificate only when the physical
+// replay attains the independently computed lower bound.
+fn replay<'a>(
+    problem: &OneDProblem,
+    rows: impl Iterator<Item = &'a [Cut]>,
+    bars: usize,
+) -> Option<Vec<PackedBin>> {
+    let mut bins = Vec::with_capacity(bars);
+    for row in rows {
+        let mut bin = PackedBin::new(0);
+        for cut in row {
+            add(problem, &mut bin, cut.id)?;
+        }
+        bins.push(bin);
+    }
+    if bins.len() != bars {
+        return None;
+    }
+    Some(bins)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::one_d::{CutDemand1D, Stock1D};
+
+    #[test]
+    fn replay_cannot_certify_a_feasible_but_wasteful_grouping() {
+        let p = OneDProblem {
+            stock: vec![Stock1D {
+                name: "bar".into(),
+                length: 11,
+                trim: 0,
+                kerf: 1,
+                cost: 1.,
+                available: None,
+            }],
+            demands: vec![CutDemand1D { name: "cut".into(), length: 2, quantity: 4 }],
+        };
+        let cuts = [Cut { id: 0, weight: 3 }; 4];
+        let lower = minimum(&cuts, 12, 4);
+        assert_eq!(lower, 1);
+        assert!(replay(&p, cuts.chunks(2), lower).is_none());
+        let bars = replay(&p, cuts.chunks(4), lower).expect("one full bar");
+        assert_eq!(bars[0].used_length(), 11);
+    }
 }

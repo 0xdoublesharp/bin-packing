@@ -23,15 +23,10 @@ fn run_candidates(
     problem: &ThreeDProblem,
     options: &ThreeDOptions,
     best: Option<&ThreeDSolution>,
-) -> Vec<Result<ThreeDSolution>> {
-    let run = |solver: &Constructor| solver.run(problem, options, best);
-    #[cfg(feature = "parallel")]
-    if crate::parallel::use_parallel() {
-        use rayon::prelude::*;
-        return candidates.par_iter().map(run).collect();
-    }
-
-    candidates.iter().map(run).collect()
+) -> Vec<Result<Option<ThreeDSolution>>> {
+    crate::parallel::par_map_indexed(candidates.len(), |i| {
+        candidates[i].run(problem, options, best)
+    })
 }
 
 /// Solve a 3D bin-packing problem by trying several algorithms and returning
@@ -69,11 +64,13 @@ impl Constructor {
         problem: &ThreeDProblem,
         options: &ThreeDOptions,
         best: Option<&ThreeDSolution>,
-    ) -> Result<ThreeDSolution> {
-        match self {
+    ) -> Result<Option<ThreeDSolution>> {
+        let solution = match self {
             Self::Ordinary(solve) => solve(problem, options),
             Self::Layers => super::layer::challenge(problem, options, best),
-        }
+        }?;
+        // Check compatibility once for every portfolio execution mode.
+        Ok((!options.guillotine_required || solution.guillotine).then_some(solution))
     }
 }
 
@@ -128,12 +125,14 @@ fn run_portfolio<const HYBRID: bool>(
     };
     // With one stock type, a complete packing at the bound also settles
     // waste and cost. Keep the original first winner even on exact ties.
-    let eligible = |s: &ThreeDSolution| !options.guillotine_required || s.guillotine;
     // Compute the stronger bound at most once. If the first constructor
     // leaves items behind, defer it until we have a complete packing.
     let mut stronger = None;
     let mut certify = |s: &mut ThreeDSolution| {
+        // The portfolio can certify only a complete packing against
+        // an independent, positive count bound.
         if lower == 0 || !s.unplaced.is_empty() {
+            s.exact = false;
             return lower;
         }
         let count = s.bin_count as u64;
@@ -153,9 +152,9 @@ fn run_portfolio<const HYBRID: bool>(
     if lower > 0 {
         remaining = &candidates[1..];
         match candidates[0].run(problem, options, None) {
-            Ok(mut s) if eligible(&s) => {
+            Ok(Some(mut s)) => {
                 certify(&mut s);
-                if s.exact && s.unplaced.is_empty() {
+                if s.exact {
                     s.metrics.notes.push(format!(
                         "auto: tried 1 algorithm, {} reached the bin count bound {}",
                         s.algorithm, s.bin_count
@@ -207,12 +206,10 @@ fn run_portfolio<const HYBRID: bool>(
         for &solver in remaining {
             ran += 1;
             match solver.run(problem, options, best.as_ref()) {
-                Ok(mut sol) if eligible(&sol) => {
+                Ok(Some(mut sol)) => {
                     if best.as_ref().is_none_or(|b| sol.is_better_than(b)) {
-                        if sol.unplaced.is_empty() {
-                            certify(&mut sol);
-                        }
-                        let done = sol.exact && sol.unplaced.is_empty();
+                        certify(&mut sol);
+                        let done = sol.exact;
                         best = Some(sol);
                         if done {
                             tried = ran;
@@ -227,9 +224,7 @@ fn run_portfolio<const HYBRID: bool>(
     } else {
         for result in run_candidates(remaining, problem, options, best.as_ref()) {
             match result {
-                Ok(sol)
-                    if eligible(&sol) && best.as_ref().is_none_or(|b| sol.is_better_than(b)) =>
-                {
+                Ok(Some(sol)) if best.as_ref().is_none_or(|b| sol.is_better_than(b)) => {
                     best = Some(sol);
                 }
                 Ok(_) => {}
@@ -623,6 +618,54 @@ mod tests {
         assert_eq!(first.total_waste_volume, second.total_waste_volume);
         assert_eq!(first.total_cost, second.total_cost);
         assert_eq!(first.unplaced.len(), second.unplaced.len());
+    }
+
+    #[test]
+    fn failed_portfolios_surface_the_construction_error() {
+        let mut p = simple_problem();
+        p.bins[0].cost = f64::MAX;
+        p.demands[0].quantity = 9;
+        let options = ThreeDOptions { multistart_runs: 2, ..Default::default() };
+        for serial in [true, false] {
+            let err = run_portfolio::<true>(&p, &options, 2, serial)
+                .expect_err("every construction must open two bins");
+            assert!(err.to_string().contains("total 3D bin cost"), "{err}");
+        }
+    }
+
+    #[test]
+    fn repeated_grid_declines_when_no_orientation_fits() {
+        let mut p = simple_problem();
+        p.demands[0].quantity = 2;
+        p.demands[0].height = p.bins[0].height + 1;
+        assert_eq!(regular_grid(&p).expect("inapplicable grid"), (None, 0));
+    }
+
+    #[test]
+    fn incompatible_candidates_are_skipped_before_ranking() {
+        let p = simple_problem();
+        let opts = ThreeDOptions { guillotine_required: true, ..Default::default() };
+        let candidate = Constructor::Ordinary(super::super::extreme_points::solve_extreme_points);
+        assert!(candidate.run(&p, &opts, None).expect("ordinary").is_none());
+        assert!(Constructor::Layers.run(&p, &opts, None).expect("layers").is_some());
+    }
+
+    #[test]
+    fn complete_face_blocks_without_a_bound_do_not_certify_optimality() {
+        let mut p = simple_problem();
+        p.demands = (0..16)
+            .map(|i| BoxDemand3D {
+                name: i.to_string(),
+                allowed_rotations: RotationMask3D::XYZ,
+                ..p.demands[0].clone()
+            })
+            .collect();
+        let opts = ThreeDOptions { multistart_runs: 0, ..Default::default() };
+        let s = run_portfolio::<false>(&p, &opts, 0, false).expect("unbounded portfolio");
+        assert_eq!(s.algorithm, "face_blocks");
+        assert_eq!((s.bin_count, s.total_waste_volume), (2, 0));
+        assert!(!s.exact);
+        assert_eq!(s.lower_bound, None);
     }
 }
 

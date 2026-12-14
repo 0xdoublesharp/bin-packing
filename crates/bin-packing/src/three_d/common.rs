@@ -32,20 +32,9 @@ impl FreeCuboid3D {
 ///
 /// Edge-touching (`==` boundary) is allowed; the check uses strict `<`
 /// like `crate::two_d::Rect::intersects`.
+#[cfg(test)]
 pub(crate) fn placements_overlap(a: &Placement3D, b: &Placement3D) -> bool {
-    let a_x_end = a.x.saturating_add(a.width);
-    let a_y_end = a.y.saturating_add(a.height);
-    let a_z_end = a.z.saturating_add(a.depth);
-    let b_x_end = b.x.saturating_add(b.width);
-    let b_y_end = b.y.saturating_add(b.height);
-    let b_z_end = b.z.saturating_add(b.depth);
-
-    a.x < b_x_end
-        && a_x_end > b.x
-        && a.y < b_y_end
-        && a_y_end > b.y
-        && a.z < b_z_end
-        && a_z_end > b.z
+    candidate_overlaps_placement(a.x, a.y, a.z, a.width, a.height, a.depth, b)
 }
 
 /// Whether a candidate placement at `(x, y, z)` with the given extents fits
@@ -320,5 +309,19 @@ mod tests {
             message.contains("3D bin count cap exceeded"),
             "stable error message contract: {message}"
         );
+    }
+
+    #[test]
+    fn solution_rejects_excess_bins_before_building_layouts() {
+        let error = build_solution(
+            "fixture",
+            &[],
+            vec![(0, vec![]); MAX_BIN_COUNT_3D + 1],
+            vec![],
+            SolverMetrics3D::default(),
+            false,
+        )
+        .expect_err("too many bins");
+        assert!(error.to_string().contains("3D bin count cap exceeded"));
     }
 }

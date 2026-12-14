@@ -236,6 +236,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inactive_projections_and_overlong_chains_cannot_strengthen_a_bound() {
+        assert_eq!(improve((&[0; 3], 96), (&[1; 3], 1), 1), 1);
+        assert!(optimize((&[5], 4), &[1], 1, 1).is_none());
+        let scale = optimize((&[1; 6], 6), &[1; 6], 1, 1).expect("a chain of six copies");
+        assert_eq!(scale.load, u64::from(scale.limit));
+    }
+
+    #[test]
+    fn pivot_with_no_finite_leaving_ratio_preserves_the_basis() {
+        let mut basis = Basis::new(&[1], 2, &[2]);
+        basis.quantities[0] = f64::INFINITY;
+        assert!(!basis.pivot(3, &[0, 0]));
+        assert_eq!(basis.prices, [1.]);
+        assert_eq!(basis.inverse, [1.]);
+    }
+
+    #[test]
     fn integer_prices_charge_each_copy_once_and_preserve_every_chain() {
         for code in 0..256 {
             let sides = [0, 2, 4, 6].map(|shift| 1 + ((code >> shift) & 3));

@@ -139,15 +139,16 @@ fn sorted3(mut s: [u32; 3]) -> [u32; 3] {
 }
 
 /// Maximum third dimension `t` such that `sorted([t, u, v]) <= bs` (with `u <= v` and `bs` sorted).
-fn max_thick_s3(u: u32, v: u32, bs: [u32; 3]) -> Option<u32> {
+/// A face that cannot fit in any orientation has zero available thickness.
+fn max_thick_s3(u: u32, v: u32, bs: [u32; 3]) -> u32 {
     if u > bs[1] || v > bs[2] {
-        None
+        0
     } else if u <= bs[0] && v <= bs[1] {
-        Some(bs[2])
+        bs[2]
     } else if u <= bs[0] {
-        Some(bs[1])
+        bs[1]
     } else {
-        Some(bs[0])
+        bs[0]
     }
 }
 
@@ -161,6 +162,19 @@ fn orient_face_s3(size: [u32; 3], ax: usize) -> (u32, u32, u32, Rotation3D) {
     } else {
         (size[ax], size[a2], size[a1], from_perm([ax, a2, a1]))
     }
+}
+
+/// With all permutations allowed, equal thicknesses leave the same two
+/// face dimensions. Keep the first orientation of each distinct thickness.
+fn joinable_faces_s3(
+    size: [u32; 3],
+    bs: [u32; 3],
+) -> impl Iterator<Item = (u32, u32, u32, u32, Rotation3D)> {
+    (0..3).filter_map(move |axis| {
+        let (thick, u, v, rotation) = orient_face_s3(size, axis);
+        let limit = max_thick_s3(u, v, bs);
+        (thick < limit && !size[..axis].contains(&thick)).then_some((u, v, thick, limit, rotation))
+    })
 }
 
 fn face(size: [u32; 3], axis: usize) -> (usize, u32, u32) {
@@ -205,16 +219,7 @@ fn face_match_count(
     };
     for (si, sh) in shapes.iter().enumerate() {
         if s3_mode {
-            let mut seen_f = [(0u32, 0u32, 0u32); 3];
-            let mut nf = 0usize;
-            for ax in 0..3 {
-                let (thick, u, v, _) = orient_face_s3(sh.size, ax);
-                let Some(max_t) = max_thick_s3(u, v, bs) else { continue };
-                if thick >= max_t || seen_f[..nf].contains(&(u, v, thick)) {
-                    continue;
-                }
-                seen_f[nf] = (u, v, thick);
-                nf += 1;
+            for (u, v, thick, max_t, _) in joinable_faces_s3(sh.size, bs) {
                 record((0, u, v), thick, max_t, si);
             }
         } else {
@@ -283,6 +288,15 @@ struct Block {
     volume: u64,
     leaves: u16,
     source: Source,
+}
+
+impl Block {
+    /// Every candidate list uses the same preferred fitting orientation.
+    fn append_candidate(&self, id: usize, bin: [u32; 3], out: &mut Vec<(usize, Rotation3D)>) {
+        if let Some(rotation) = fitting_rotation(self.size, self.allowed, bin) {
+            out.push((id, rotation));
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -476,6 +490,10 @@ struct MultisetForest {
 }
 
 impl MultisetForest {
+    fn can_join(&self) -> bool {
+        self.budget > 0 && self.blocks.len() < MAX_NODES
+    }
+
     fn new(shapes: &[ShapeInfo], budget: usize, s3_mode: bool) -> Self {
         let mut blocks = Vec::with_capacity(shapes.len() * 4);
         let supply: Vec<_> = shapes.iter().map(|sh| sh.items.len() as u16).collect();
@@ -509,7 +527,7 @@ impl MultisetForest {
         allow_existing: bool,
     ) -> Option<(usize, Rotation3D)> {
         let JoinPair { left, g_left, right, g_right, axis } = pair;
-        if self.budget == 0 || self.blocks.len() >= MAX_NODES {
+        if !self.can_join() {
             return None;
         }
         self.budget -= 1;
@@ -604,10 +622,8 @@ impl MultisetForest {
             if block.volume != bin_volume {
                 return false;
             }
-            if exact_seen.insert(id)
-                && let Some(rot) = fitting_rotation(block.size, block.allowed, bin)
-            {
-                exact_roots.push((id, rot));
+            if exact_seen.insert(id) {
+                block.append_candidate(id, bin, &mut exact_roots);
             }
             true
         };
@@ -621,7 +637,7 @@ impl MultisetForest {
         };
 
         while let Some(id) = queue.pop_front() {
-            if self.budget == 0 || self.blocks.len() >= MAX_NODES {
+            if !self.can_join() {
                 break;
             }
             let b_size = self.blocks[id].size;
@@ -632,18 +648,8 @@ impl MultisetForest {
 
             let mut my_faces: Vec<(usize, u32, u32, u32, u32, Rotation3D)> = Vec::new();
             if self.s3_mode {
-                for ax in 0..3 {
-                    let (thick, u, v, g) = orient_face_s3(b_size, ax);
-                    let Some(max_t) = max_thick_s3(u, v, bs) else { continue };
-                    if thick >= max_t {
-                        continue;
-                    }
-                    if !my_faces
-                        .iter()
-                        .any(|&(_, fu, fv, ft, _, _)| fu == u && fv == v && ft == thick)
-                    {
-                        my_faces.push((0, u, v, thick, max_t, g));
-                    }
+                for (u, v, thick, max_t, g) in joinable_faces_s3(b_size, bs) {
+                    my_faces.push((0, u, v, thick, max_t, g));
                 }
             } else {
                 let rots: Vec<Rotation3D> =
@@ -668,7 +674,7 @@ impl MultisetForest {
             }
 
             for (axis, u, v, thick, max_t, g) in my_faces {
-                if self.budget == 0 || self.blocks.len() >= MAX_NODES {
+                if !self.can_join() {
                     break;
                 }
                 let key = (axis, u, v);
@@ -743,12 +749,12 @@ impl MultisetForest {
         slab_buckets.sort_unstable_by_key(|&(not_full, area, k, _)| (not_full, Reverse(area), k));
 
         for (_, _, (axis, u, v), bucket) in slab_buckets.into_iter().take(32) {
-            if self.budget == 0 || self.blocks.len() >= MAX_NODES {
+            if !self.can_join() {
                 break;
             }
             let cap = if self.s3_mode {
-                let Some(c) = max_thick_s3(u, v, bs) else { continue };
-                c
+                // Only faces with a positive thickness limit enter a bucket.
+                max_thick_s3(u, v, bs)
             } else {
                 bin[axis]
             };
@@ -874,11 +880,8 @@ impl MultisetForest {
         // The probe budget can expire with exact fills still in the BFS queue.
         let mut maximal = Vec::new();
         for (id, b) in self.blocks.iter().enumerate() {
-            if !extended[id]
-                && !record_exact(id, b)
-                && let Some(rot) = fitting_rotation(b.size, b.allowed, bin)
-            {
-                maximal.push((id, rot));
+            if !extended[id] && !record_exact(id, b) {
+                b.append_candidate(id, bin, &mut maximal);
             }
         }
         let mut candidates = exact_roots;
@@ -937,9 +940,9 @@ impl MultisetForest {
                 }
             }
         }
-        let Some((_, pivot)) = best_shape else {
-            return true;
-        };
+        // A nonzero remaining volume needs at least one copy. Every such
+        // shape either supplied a pivot or caused an early failure above.
+        let Some((_, pivot)) = best_shape else { return false };
 
         for &ci in &ctx.by_shape[pivot] {
             if self.budget == 0 {
@@ -1086,11 +1089,8 @@ fn search_multiset_cover(
     let existing: BTreeSet<usize> = candidates.iter().map(|&(id, _)| id).collect();
     let mut extra_high: Vec<(usize, Rotation3D)> = Vec::new();
     for (id, b) in forest.blocks.iter().enumerate() {
-        if !existing.contains(&id)
-            && b.volume >= high_thresh
-            && let Some(rot) = fitting_rotation(b.size, b.allowed, bin)
-        {
-            extra_high.push((id, rot));
+        if !existing.contains(&id) && b.volume >= high_thresh {
+            b.append_candidate(id, bin, &mut extra_high);
         }
     }
     extra_high.sort_unstable_by_key(|&(id, _)| (Reverse(forest.blocks[id].volume), id));
@@ -1203,12 +1203,30 @@ fn recover_multiset(
         s3_mode,
         probe_budget,
     )?;
+    let note = if use_rotations {
+        "exact cover of S3-rotatable slicing blocks"
+    } else {
+        "exact cover of slicing blocks"
+    };
+    replay_roots(problem, shapes, &blocks, roots, explored, note)
+}
+
+/// Both the cover search and the direct one-root-per-bin path must consume
+/// every demand copy exactly once, including copies sharing a shape class.
+fn replay_roots(
+    problem: &ThreeDProblem,
+    shapes: &[ShapeInfo],
+    blocks: &[Block],
+    roots: Vec<(usize, Rotation3D)>,
+    explored: usize,
+    note: &str,
+) -> Option<ThreeDSolution> {
     let mut queues: Vec<Vec<(usize, Rotation3D)>> =
         shapes.iter().map(|s| s.items.clone()).collect();
     let mut layouts = Vec::with_capacity(roots.len());
     for (root, rot) in roots {
         let mut output = Vec::new();
-        expand_multiset(problem, &blocks, &mut queues, root, [0; 3], rot, &mut output)?;
+        expand_multiset(problem, blocks, &mut queues, root, [0; 3], rot, &mut output)?;
         layouts.push((0, output));
     }
     if queues.iter().any(|q| !q.is_empty()) {
@@ -1217,11 +1235,7 @@ fn recover_multiset(
     let metrics = SolverMetrics3D {
         iterations: 1,
         explored_states: explored,
-        notes: vec![if use_rotations {
-            "exact cover of S3-rotatable slicing blocks".into()
-        } else {
-            "exact cover of slicing blocks".into()
-        }],
+        notes: vec![note.into()],
         ..Default::default()
     };
     build_solution("face_blocks", &problem.bins, layouts, Vec::new(), metrics, true).ok()
@@ -1252,7 +1266,8 @@ fn recover_on_compressed(
     for &r in roots {
         let b = &leaf_blocks[r];
         let is_exact = if s3_mode { sorted3(b.size) == bs } else { b.size == bin };
-        if is_exact && let Some(rot) = fitting_rotation(b.size, b.allowed, bin) {
+        if is_exact {
+            let rot = fitting_rotation(b.size, b.allowed, bin)?;
             done_bins.push((r, rot));
         } else {
             rem_roots.push(r);
@@ -1334,7 +1349,7 @@ fn recover_on_compressed(
         }
         layouts.push((0, output));
     }
-    if leaf_queues.iter().any(|q| !q.is_empty()) || meta_queues.iter().any(|q| !q.is_empty()) {
+    if leaf_queues.iter().chain(&meta_queues).any(|q| !q.is_empty()) {
         return None;
     }
     let metrics = SolverMetrics3D {
@@ -1401,16 +1416,7 @@ fn compress(
                 if sorted3(size) == bs {
                     continue;
                 }
-                let mut seen_f = [(0u32, 0u32, 0u32); 3];
-                let mut nf = 0usize;
-                for ax in 0..3 {
-                    let (thick, u, v, g) = orient_face_s3(size, ax);
-                    let Some(max_t) = max_thick_s3(u, v, bs) else { continue };
-                    if thick >= max_t || seen_f[..nf].contains(&(u, v, thick)) {
-                        continue;
-                    }
-                    seen_f[nf] = (u, v, thick);
-                    nf += 1;
+                for (u, v, thick, _, g) in joinable_faces_s3(size, bs) {
                     faces.entry((0, u, v)).or_default().push((i, thick, g));
                 }
             } else if use_rotations {
@@ -1456,12 +1462,7 @@ fn compress(
             if ids.len() < 2 || (conservative && ids.len() > 2) {
                 continue;
             }
-            let max_t = if s3_mode {
-                let Some(m) = max_thick_s3(u, v, bs) else { continue };
-                m
-            } else {
-                bin[axis]
-            };
+            let max_t = if s3_mode { max_thick_s3(u, v, bs) } else { bin[axis] };
             // Bound pair inspection for crowded identical-face buckets so repeated shapes stay O(n log n).
             let mut sorted_ids = ids.clone();
             if sorted_ids.len() > 32 {
@@ -1472,9 +1473,9 @@ fn compress(
                 let (i, ti, gi) = sorted_ids[a];
                 let end = (a + 1 + window).min(sorted_ids.len());
                 for &(j, tj, gj) in &sorted_ids[(a + 1)..end] {
-                    if i == j {
-                        continue;
-                    }
+                    // A face fixes the remaining dimension of a given root.
+                    // Equal orientations were deduplicated when indexing it.
+                    debug_assert_ne!(i, j);
                     if *budget == 0 {
                         return None;
                     }
@@ -1495,7 +1496,7 @@ fn compress(
                         (0..3).any(|ax| {
                             let (mt, mu, mv, _) = orient_face_s3(merged, ax);
                             (mu, mv) != (u, v)
-                                && max_thick_s3(mu, mv, bs).is_some_and(|lim| mt < lim)
+                                && mt < max_thick_s3(mu, mv, bs)
                                 && faces.contains_key(&(0, mu, mv))
                         })
                     } else {
@@ -1523,9 +1524,6 @@ fn compress(
                     });
                 }
             }
-        }
-        if joins.is_empty() {
-            break;
         }
         joins.sort_unstable_by_key(|j| {
             (
@@ -1626,24 +1624,41 @@ fn direct_roots_solution(
         let rot = fitting_rotation(blocks[r].size, blocks[r].allowed, bin)?;
         root_rots.push((r, rot));
     }
+    replay_roots(problem, shapes, blocks, root_rots, explored, note)
+}
+
+/// The extreme-points solver labels each compressed root by its index.
+/// Verify that mapping before returning the original demand identities.
+fn replay_compressed_layouts(
+    problem: &ThreeDProblem,
+    shapes: &[ShapeInfo],
+    blocks: &[Block],
+    roots: &[usize],
+    mut solution: ThreeDSolution,
+) -> Option<ThreeDSolution> {
     let mut queues: Vec<Vec<(usize, Rotation3D)>> =
         shapes.iter().map(|s| s.items.clone()).collect();
-    let mut layouts = Vec::with_capacity(roots.len());
-    for (r, rot) in root_rots {
+    let mut seen = vec![false; roots.len()];
+    for layout in &mut solution.layouts {
         let mut output = Vec::new();
-        expand_multiset(problem, blocks, &mut queues, r, [0; 3], rot, &mut output)?;
-        layouts.push((0, output));
+        for p in &layout.placements {
+            let id = p.name.parse::<usize>().ok()?;
+            if std::mem::replace(seen.get_mut(id)?, true) {
+                return None;
+            }
+            expand_multiset(
+                problem,
+                blocks,
+                &mut queues,
+                roots[id],
+                [p.x, p.y, p.z],
+                p.rotation,
+                &mut output,
+            )?;
+        }
+        layout.placements = output;
     }
-    if queues.iter().any(|q| !q.is_empty()) {
-        return None;
-    }
-    let metrics = SolverMetrics3D {
-        iterations: 1,
-        explored_states: explored,
-        notes: vec![note.into()],
-        ..Default::default()
-    };
-    build_solution("face_blocks", &problem.bins, layouts, Vec::new(), metrics, true).ok()
+    (seen.into_iter().all(|placed| placed) && queues.iter().all(Vec::is_empty)).then_some(solution)
 }
 
 /// Return only a complete challenger that strictly improves the incumbent.
@@ -1819,30 +1834,7 @@ pub(super) fn candidate(
         }
         solution.guillotine = solution.layouts.iter().all(|layout| layout.placements.len() == 1);
         solution.metrics.explored_states = explored;
-        let mut queues: Vec<Vec<(usize, Rotation3D)>> =
-            shapes.iter().map(|s| s.items.clone()).collect();
-        let mut seen = vec![false; roots.len()];
-        for layout in &mut solution.layouts {
-            let mut output = Vec::new();
-            for p in &layout.placements {
-                let id = p.name.parse::<usize>().ok()?;
-                if std::mem::replace(seen.get_mut(id)?, true) {
-                    return None;
-                }
-                expand_multiset(
-                    problem,
-                    leaf_blocks,
-                    &mut queues,
-                    roots[id],
-                    [p.x, p.y, p.z],
-                    p.rotation,
-                    &mut output,
-                )?;
-            }
-            layout.placements = output;
-        }
-        (seen.into_iter().all(|placed| placed) && queues.iter().all(Vec::is_empty))
-            .then_some(solution)
+        replay_compressed_layouts(problem, &shapes, leaf_blocks, roots, solution)
     };
 
     let mut ep_best: Option<ThreeDSolution> = None;
@@ -2176,6 +2168,55 @@ mod tests {
     }
 
     #[test]
+    fn full_rotation_face_capacity_matches_enumerating_all_orientations() {
+        for bin in [[2, 4, 6], [4, 2, 2], [3; 3]] {
+            for u in 1..=7 {
+                for v in u..=7 {
+                    let max_thickness = (1..=7).rev().find(|&t| {
+                        ALL_ROTATIONS.into_iter().any(|r| fits_bin(apply_size(r, [t, u, v]), bin))
+                    });
+                    assert_eq!(
+                        max_thick_s3(u, v, sorted3(bin)),
+                        max_thickness.unwrap_or(0),
+                        "face {u} by {v} in {bin:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn identical_join_geometry_can_admit_more_rotations() {
+        use Rotation3D::{Xyz, Yzx};
+        let mut p = problem(&[[1; 3]]);
+        p.demands[0].quantity = 2;
+        p.demands[0].allowed_rotations =
+            RotationMask3D::from_bits((1 << Xyz.bit()) | (1 << Yzx.bit()));
+        let bin = [2; 3];
+        let (shapes, _) = build_shapes(&p, bin).expect("two cubes");
+        let mut forest = MultisetForest::new(&shapes, 3, false);
+        let mixed = forest.try_join(0, Xyz, 0, Yzx, 0, bin).expect("different bases");
+        let aligned = forest.try_join(0, Xyz, 0, Xyz, 0, bin).expect("aligned bases");
+        assert_eq!(forest.blocks[mixed].size, forest.blocks[aligned].size);
+        assert!(!forest.blocks[mixed].allowed.contains(Yzx));
+        assert!(forest.blocks[aligned].allowed.contains(Yzx));
+        assert!(forest.try_join(0, Xyz, 0, Yzx, 0, bin).is_none(), "now dominated");
+        let mut candidates = Vec::new();
+        for id in [mixed, aligned] {
+            forest.blocks[id].append_candidate(id, [1, 1, 2], &mut candidates);
+        }
+        assert_eq!(candidates, [(aligned, Yzx)], "only the aligned pair fits standing up");
+
+        let mut queues = vec![shapes[0].items.clone()];
+        let mut output = Vec::new();
+        assert!(
+            expand_multiset(&p, &forest.blocks, &mut queues, mixed, [0; 3], Yzx, &mut output)
+                .is_none(),
+            "the second leaf would need a forbidden second turn"
+        );
+    }
+
+    #[test]
     fn sparse_and_packed_joins_enforce_the_same_inventory_and_face_constraints() {
         use Rotation3D::Xyz;
         let bin = [130, 2, 1];
@@ -2186,6 +2227,7 @@ mod tests {
             let mut f = MultisetForest::new(&shapes, 5, false);
             let last = shapes.len() - 1;
             assert!(f.try_join(0, Xyz, last, Xyz, 1, bin).is_none());
+            assert!(f.try_join(0, Xyz, last, Xyz, 2, bin).is_none());
             let root = f.try_join(0, Xyz, last, Xyz, 0, bin).expect("end to end");
             assert_eq!(f.blocks[root].size, [kinds + 1, 1, 1]);
             assert_eq!(f.blocks[root].counts, [(0, 1), (last as u16, 1)]);
@@ -2194,6 +2236,194 @@ mod tests {
             assert!(f.try_join(last, Xyz, 0, Xyz, 0, bin).is_none());
             assert_eq!(f.blocks.len(), shapes.len() + 1);
         }
+    }
+
+    #[test]
+    fn crowded_face_keeps_the_tightest_partners_for_a_late_thin_box() {
+        // All thick boxes are mutually incompatible. The last box can pair with
+        // every one, including the exact complement at the end of the bucket.
+        let bin = [800, 2, 1];
+        let mut sizes: Vec<_> = (500..=755).map(|w| [w, 1, 1]).collect();
+        sizes.push([45, 1, 1]);
+        let p = problem(&sizes);
+        let (shapes, _) = build_shapes(&p, bin).expect("257 distinct widths");
+        // The first 256 boxes each attempt one self-join along Y. Stop after
+        // the late box's X partners, before exploring the resulting blocks.
+        let mut f = MultisetForest::new(&shapes, 256 + MAX_FACE_PARTNERS_FIXED, false);
+        let candidates = f.explore(bin, false);
+        let pairs = &f.blocks[shapes.len()..];
+        assert_eq!(pairs.len(), MAX_FACE_PARTNERS_FIXED);
+        assert_eq!(pairs[0].size, [800, 1, 1]);
+        assert_eq!(pairs[0].counts, [(255, 1), (256, 1)]);
+        assert_eq!(candidates[0], (shapes.len(), Rotation3D::Xyz));
+        assert!(pairs.windows(2).all(|p| p[0].size[0] > p[1].size[0]));
+    }
+
+    #[test]
+    fn hierarchical_search_finishes_a_chain_beyond_the_greedy_round_limit() {
+        // Each successive strip matches only the previous composite. Alternate
+        // axes and keep strip thicknesses distinct from all composite spans.
+        let mut size = [100, 200, 1];
+        let mut pieces = vec![size];
+        for i in 0..=MAX_ROUNDS {
+            let axis = i % 2;
+            let mut strip = size;
+            strip[axis] = i as u32 + 1;
+            size[axis] += strip[axis];
+            pieces.push(strip);
+        }
+        let opts = ThreeDOptions { guillotine_required: true, ..Default::default() };
+        for depth in [1, 2] {
+            if depth == 2 {
+                // This extra piece cannot join a strip. The volume bound is
+                // still one, so recovery must retain a two-bin improvement.
+                pieces.push([1, 1, 2]);
+            }
+            let mut p = problem(&pieces);
+            let b = &mut p.bins[0];
+            (b.width, b.height, b.depth, b.quantity) =
+                (size[0], size[1], depth, Some(depth as usize));
+            let solution = candidate(&p, &opts, None).expect("finish the last join");
+            assert_eq!(solution.bin_count, depth as usize);
+            assert_eq!(solution.metrics.notes, ["hierarchical compressed-block exact cover"]);
+            verify_layout(&p, &solution);
+        }
+    }
+
+    #[test]
+    fn unique_faces_keep_a_slack_cover_that_greedy_pairing_loses() {
+        // Greedy width pairs form 9, 7 and 4. Keeping the ambiguous strips
+        // separate permits (6+2+2) and (5+3+2) instead. The short pair has a
+        // unique face and needs its own bin despite the two-bin volume bound.
+        let mut pieces = [6, 5, 3, 2, 2, 2].map(|w| [w, 6, 9]).to_vec();
+        pieces.extend([[1, 4, 3], [3, 4, 3]]);
+        let mut p = problem(&pieces);
+        p.bins[0].quantity = Some(3);
+        let opts = ThreeDOptions { guillotine_required: true, ..Default::default() };
+        let plan = candidate(&p, &opts, None).expect("conservative compression");
+        assert_eq!(plan.bin_count, 3);
+        assert_eq!(plan.metrics.notes, ["hierarchical compressed-block exact cover"]);
+        verify_layout(&p, &plan);
+    }
+
+    #[test]
+    fn oversized_compression_falls_back_to_a_complete_multiset_cover() {
+        let mut p = problem(&[[1; 3], [1; 3]]);
+        let opts = ThreeDOptions { guillotine_required: true, ..Default::default() };
+        let b = &mut p.bins[0];
+        (b.width, b.height, b.depth) = (2, 2, 2);
+        for d in &mut p.demands {
+            d.quantity = MAX_BOXES / 2;
+        }
+        let solution = candidate(&p, &opts, None).expect("one shape class fills 64 bins");
+        assert_eq!(solution.bin_count, MAX_BOXES / 8);
+        verify_layout(&p, &solution);
+        p.demands.truncate(1);
+        assert!(candidate(&p, &opts, None).is_none());
+    }
+
+    #[test]
+    fn sparse_and_fragmented_orders_do_not_exceed_a_single_stock_bin() {
+        let opts = ThreeDOptions { guillotine_required: true, ..Default::default() };
+        // A single matched pair leaves too many unrelated roots to reach
+        // the stock target. Even the rotation pass has very few matches.
+        let mut sparse: Vec<_> = (2..=24).map(|i| [i, 1000 + i, 1]).collect();
+        sparse.push([302, 1002, 1]);
+        // Every pair can join, but the 130 resulting roots are incompatible.
+        let fragmented: Vec<_> =
+            (2..=131).flat_map(|i| [[i, 1000 + i, 1], [300 + i, 1000 + i, 1]]).collect();
+        for sizes in [sparse, fragmented] {
+            let mut p = problem(&sizes);
+            let b = &mut p.bins[0];
+            (b.width, b.height, b.depth, b.quantity) = (20_000, 20_000, 1, Some(1));
+            for d in &mut p.demands {
+                d.allowed_rotations = RotationMask3D::UPRIGHT;
+            }
+            assert!(candidate(&p, &opts, None).is_none());
+        }
+        // Greedy pairing can merge all identical strips. The unique-face
+        // pass can only join the two little pieces.
+        let mut p = problem(&[[5, 9, 9], [1, 2, 1], [3, 2, 1]]);
+        p.demands[0].quantity = 20;
+        p.bins[0].width = 100;
+        p.bins[0].quantity = Some(1);
+        assert!(candidate(&p, &opts, None).is_none());
+    }
+
+    #[test]
+    fn full_face_search_stops_at_the_node_cap_and_keeps_unindexed_leaves() {
+        let bin = [258, 1, 1];
+        let sizes: Vec<_> = (1..=257).map(|w| [w, 1, 1]).collect();
+        let p = problem(&sizes);
+        let (shapes, _) = build_shapes(&p, bin).expect("distinct widths");
+        let mut f = MultisetForest::new(&shapes, MAX_PROBES, false);
+        let candidates = f.explore(bin, false);
+        assert_eq!(f.blocks.len(), MAX_NODES);
+        assert!(f.budget > 0, "the node cap should bind first");
+        assert_eq!(f.blocks[candidates[0].0].size, bin, "retain exact fills");
+        // The 257th width is beyond the bucket limit. It must remain a
+        // standalone candidate, never a copy inside a composite block.
+        assert!(candidates.contains(&(256, Rotation3D::Xyz)));
+        assert!(f.blocks[shapes.len()..].iter().all(|b| b.counts.iter().all(|&(id, _)| id < 256)));
+    }
+
+    #[test]
+    fn compressed_layout_replay_requires_a_bijection_even_for_identical_roots() {
+        let p = problem(&[[5, 10, 9], [5, 10, 9]]);
+        let seed = solve_extreme_points(&p, &ThreeDOptions::default()).expect("two halves");
+        assert_eq!(seed.layouts.len(), 1);
+        let (shapes, n) = build_shapes(&p, [10, 10, 9]).expect("shared shape");
+        let blocks = build_leaf_blocks(&shapes, n);
+        let replay = |solution| replay_compressed_layouts(&p, &shapes, &blocks, &[0, 1], solution);
+        verify_layout(&p, &replay(seed.clone()).expect("distinct roots"));
+        let mut invalid = seed;
+        let items = &mut invalid.layouts[0].placements;
+        items[1].name = items[0].name.clone();
+        assert!(replay(invalid.clone()).is_none(), "the same root cannot be placed twice");
+        invalid.layouts[0].placements.truncate(1);
+        assert!(replay(invalid).is_none(), "a missing root leaves a partial layout");
+    }
+
+    #[test]
+    fn compressed_replay_rejects_incomplete_or_reused_leaf_sets() {
+        let bin = [10, 10, 9];
+        let p = problem(&[bin, [5, 10, 9], [5, 10, 9]]);
+        let (shapes, n) = build_shapes(&p, bin).expect("one whole and two halves");
+        let blocks = build_leaf_blocks(&shapes, n);
+        let direct = |roots| {
+            direct_roots_solution(
+                &p,
+                &shapes,
+                DirectRoots {
+                    blocks: &blocks,
+                    roots,
+                    bin,
+                    max_bins: 3,
+                    explored: 0,
+                    note: "test replay",
+                },
+            )
+        };
+        assert!(direct(&[]).is_none());
+        assert!(direct(&[0, 1]).is_none(), "one half is missing");
+        assert!(direct(&[0, 0, 2]).is_none(), "only one whole bin exists");
+        verify_layout(&p, &direct(&[0, 1, 2]).expect("all leaves"));
+
+        let mode =
+            RecoveryMode { bin, min_bins: 2, max_bins: 2, use_rotations: false, s3_mode: false };
+        let recover =
+            |roots: &[usize], mode| recover_on_compressed(&p, &shapes, &blocks, roots, mode);
+        assert!(recover(&[0, 1, 2], RecoveryMode { max_bins: 1, ..mode }).is_none());
+        assert!(recover(&[0, 1], mode).is_none(), "peeling must still account for both halves");
+        let solution = recover(&[0, 1, 2], mode).expect("peel then join the halves");
+        assert_eq!(solution.bin_count, 2);
+        verify_layout(&p, &solution);
+        let mut compressed = blocks.clone();
+        let exact = compress(&mut compressed, bin, false, false, false, &mut 1).expect("one pair");
+        let peeled = recover_on_compressed(&p, &shapes, &compressed, &exact, mode)
+            .expect("both roots fill their own bins");
+        assert_eq!(peeled.bin_count, 2);
+        verify_layout(&p, &peeled);
     }
 
     #[test]
@@ -2238,15 +2468,21 @@ mod tests {
         let mut p = problem(&[[5, 10, 9], [5, 10, 9]]);
         let size = [10, 10, 9];
         let (shapes, _) = build_shapes(&p, size).expect("two halves");
-        for (min, max, budget) in [(2, 1, 10), (1, 1, 0), (MAX_COVER_BINS + 1, 100, 100)] {
+        for (min, max, budget) in
+            [(0, 0, 10), (2, 1, 10), (1, 1, 0), (MAX_COVER_BINS + 1, 100, 100)]
+        {
             assert!(search_multiset_cover(&shapes, size, min, max, false, false, budget).is_none());
         }
+        assert!(search_multiset_cover(&[], size, 1, 1, false, false, 10).is_none());
         let (_, roots, used) =
             search_multiset_cover(&shapes, size, 1, 1, false, false, 100).expect("exact join");
         assert_eq!(roots.len(), 1);
         assert!(used <= 100);
         let mut single = shapes;
         single[0].items.truncate(1);
+        // The only probe goes to the first target's pivot scan. A looser
+        // target must not be attempted with a fresh budget.
+        assert!(search_multiset_cover(&single, size, 1, 2, false, false, 1).is_none());
         let (blocks, roots, _) =
             search_multiset_cover(&single, size, 1, 1, false, false, 100).expect("single half");
         assert_eq!(blocks[roots[0].0].leaves, 1);

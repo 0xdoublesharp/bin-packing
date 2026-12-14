@@ -10,7 +10,7 @@
 /// on the current host (i.e. more than one hardware thread is available).
 #[cfg(feature = "parallel")]
 pub(crate) fn use_parallel() -> bool {
-    cfg!(feature = "parallel") && core_count() > 1
+    core_count() > 1
 }
 
 /// Number of hardware threads available to the process (cached after first call).
@@ -40,7 +40,7 @@ where
     F: Fn(usize) -> T + Send + Sync,
 {
     #[cfg(feature = "parallel")]
-    if use_parallel() {
+    if count > 1 && use_parallel() {
         use rayon::prelude::*;
         return (0..count).into_par_iter().map(&f).collect();
     }
@@ -81,6 +81,12 @@ mod tests {
     fn par_map_indexed_empty_range_returns_empty() {
         let results: Vec<usize> = par_map_indexed(0, |i| i);
         assert!(results.is_empty());
+    }
+
+    #[test]
+    fn single_run_stays_on_the_caller_thread() {
+        let caller = std::thread::current().id();
+        assert_eq!(par_map_indexed(1, |_| std::thread::current().id()), [caller]);
     }
 
     #[test]

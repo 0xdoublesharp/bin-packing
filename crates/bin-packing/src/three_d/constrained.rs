@@ -337,7 +337,7 @@ pub fn validate_3d_constrained(
             return Err(invalid("reported payload or payload limit violated"));
         }
         let volume = volume_u64(stock.width, stock.height, stock.depth);
-        if used > volume || layout.used_volume != used || layout.waste_volume != volume - used {
+        if layout.used_volume != used || volume.checked_sub(used) != Some(layout.waste_volume) {
             return Err(invalid("layout volume totals are inconsistent"));
         }
         total_waste += layout.waste_volume;
@@ -1511,5 +1511,45 @@ mod tests {
             "a complete one-bin incumbent needs no beam improvement"
         );
         validate_3d_constrained(&problem, &result).expect("independently valid one-bin packing");
+    }
+
+    #[test]
+    fn narrow_beam_reports_truncation_even_with_spare_state_budget() {
+        let mut p = weighted_problem();
+        p.problem.bins.push(Bin3D { name: "second".into(), ..p.problem.bins[0].clone() });
+        p.bin_max_weights.push(Some(10));
+        let opts = ConstrainedOptions3D {
+            beam_width: 1,
+            objective: PackingObjective3D::TotalCost,
+            ..Default::default()
+        };
+        let s = solve_3d_constrained(p.clone(), opts).expect("narrow beam");
+        assert!(s.search_truncated);
+        assert_eq!(s.bin_weights, [6, 6]);
+        validate_3d_constrained(&p, &s).expect("valid");
+    }
+
+    #[test]
+    fn zero_budget_and_payload_overflow_are_independently_checked() {
+        let mut p = weighted_problem();
+        p.bin_max_weights.clear();
+        let opts = ConstrainedOptions3D { max_states: 0, ..Default::default() };
+        let s = solve_3d_constrained(p.clone(), opts).expect("one bin");
+        assert_eq!(s.solution.bin_count, 1);
+        assert!(s.search_truncated);
+        p.item_weights[0] = u64::MAX;
+        let err = validate_3d_constrained(&p, &s).expect_err("forged weights");
+        assert!(err.to_string().contains("payload overflows"));
+    }
+
+    #[test]
+    fn free_space_limit_retains_the_largest_disjoint_spaces() {
+        let base = FreeCuboid3D { x: 0, y: 0, z: 0, width: 1, height: 1, depth: 1 };
+        let mut spaces: Vec<_> = (1..=MAX_FREE_SPACES as u32 + 1)
+            .map(|x| FreeCuboid3D { x, height: x, ..base })
+            .collect();
+        assert!(subtract_space(&mut spaces, base));
+        assert_eq!(spaces.len(), MAX_FREE_SPACES);
+        assert!(spaces.iter().all(|space| space.height > 1));
     }
 }

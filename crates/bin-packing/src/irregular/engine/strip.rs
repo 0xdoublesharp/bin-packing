@@ -111,13 +111,7 @@ pub(super) fn solve(
     let pitch = (usable + gap) / bands as f64;
     // Keep a short binary fraction so neighboring contacts in typical
     // millimetre layouts survive serialization as decimal coordinates.
-    if widest <= 0.0 {
-        return None;
-    }
-    let unit = 2f64.powi(widest.log2().ceil() as i32 - 16);
-    if !(unit > 0. && unit.is_finite()) {
-        return None;
-    }
+    let unit = super::strip_tick(widest, 16)?;
     // Skip the contact cache entirely for detailed contours and large jobs.
     let compact = insertion::eligible(
         prepared.total_quantity,

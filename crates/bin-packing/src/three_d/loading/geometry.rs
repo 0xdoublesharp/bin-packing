@@ -252,7 +252,7 @@ pub(super) fn unloading_pair(
     b: FloorRect,
     group_b: u32,
 ) -> bool {
-    if group_a == group_b || mode == UnloadingConstraint3D::None {
+    if group_a == group_b {
         return true;
     }
     let (early, late) = if group_a < group_b { (a, b) } else { (b, a) };
@@ -408,12 +408,9 @@ pub(super) fn anchors(
             let lower = lower.max(i128::from(start));
             let upper = upper.min(i128::from(end));
             if lower <= upper {
-                if let Ok(value) = u32::try_from(lower) {
-                    coordinates.push(value);
-                }
-                if let Ok(value) = u32::try_from(upper) {
-                    coordinates.push(value);
-                }
+                // Both endpoints now lie in the closed u32 interval
+                // [start, end], even when reaction limits began outside it.
+                coordinates.extend([lower as u32, upper as u32]);
             }
         }
     }

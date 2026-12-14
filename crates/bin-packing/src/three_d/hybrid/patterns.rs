@@ -244,4 +244,51 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn fixed_orientation_cover_reaches_target_and_rejects_an_impossible_row() {
+        let mut p = order([4; 3], &[([4, 2, 4], 1), ([4, 2, 4], 1)]);
+        for row in &mut p.demands {
+            row.allowed_rotations = RotationMask3D::XYZ;
+        }
+        assert_eq!(bound(Table::new(&p).expect("valid rows"), 1), Some(1));
+        p.demands[1].width = 5;
+        assert!(Table::new(&p).is_none());
+    }
+
+    #[test]
+    fn tiny_coefficients_cannot_create_a_spurious_projection_bound() {
+        // The largest scale of a unit cube in maximum stock is below
+        // the simplex pivot tolerance. The safe result is no inequality.
+        let p = order([crate::three_d::MAX_DIMENSION_3D; 3], &[([1; 3], 1)]);
+        let table = Table::new(&p).expect("fits");
+        assert_eq!(projection::project(&table, &[1]), (vec![0], 0));
+    }
+
+    #[test]
+    fn axis_envelopes_can_overcharge_a_perfect_partition() {
+        // Adjacent lengths 6 and 4 tile a length of 10. Independently
+        // maximizing each piece's scale across all breakpoints charges
+        // more than the available length. Such an envelope can guide
+        // pruning, but must never certify a second bin.
+        for axis in 0..3 {
+            let mut left = [10; 3];
+            let mut right = [10; 3];
+            left[axis] = 6;
+            right[axis] = 4;
+            let mut p = order([10; 3], &[(left, 1), (right, 1)]);
+            for row in &mut p.demands {
+                row.allowed_rotations = RotationMask3D::XYZ;
+            }
+            let table = Table::new(&p).expect("partition");
+            assert_eq!(table.load(0, 0, 0), table.capacity);
+            let mut direction = [0; 3];
+            direction[axis] = ENVELOPE;
+            let [i, j, k] = direction;
+            assert!(table.load(i, j, k) > table.capacity);
+            assert_eq!(super::super::strengthen::<true>(&p, 1, 2), 1);
+            #[cfg(debug_assertions)]
+            assert!(std::panic::catch_unwind(|| table.improve(i, j, k, &mut 1)).is_err());
+        }
+    }
 }

@@ -267,4 +267,34 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn impossible_orientations_do_not_consume_the_attempt_budget() {
+        for (width, height) in [(3, 2), (2, 3)] {
+            let items = [IndexedItem {
+                demand_index: 0,
+                instance_index: 0,
+                item: ItemInstance2D {
+                    name: String::new(),
+                    width,
+                    height,
+                    can_rotate: true,
+                    fixed_rotation: None,
+                },
+            }];
+            let mut attempts = 0;
+            let mut state = SearchState {
+                items: &items,
+                width: 2,
+                height: 2,
+                scale: 1,
+                rows: vec![vec![0; 2]],
+                placements: vec![],
+                attempts: &mut attempts,
+                max_attempts: 1,
+            };
+            assert!(matches!(state.visit(0), SearchResult::Infeasible));
+            assert_eq!(attempts, 0);
+        }
+    }
 }

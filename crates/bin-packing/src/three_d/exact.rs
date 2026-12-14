@@ -542,4 +542,40 @@ mod tests {
         );
         assert_eq!(solution.lower_bound, Some(1.0));
     }
+
+    #[test]
+    fn infeasible_box_cannot_be_lost_at_the_greedy_fallback() {
+        let p = ThreeDProblem {
+            bins: vec![bin("bin", 2, 2, 2)],
+            demands: vec![demand("too wide", 3, 1, 1, 1)],
+        };
+        let err = solve_at_bound(&p, &default_options(), 1).expect_err("infeasible box");
+        assert!(err.to_string().contains("too wide"));
+    }
+
+    #[test]
+    fn greedy_fallback_opens_another_bin_when_the_first_is_full() {
+        let mut p = ThreeDProblem {
+            bins: vec![bin("bin", 2, 2, 2)],
+            demands: vec![demand("full", 2, 2, 2, 2)],
+        };
+        let opts = ThreeDOptions { branch_and_bound_node_limit: 0, ..default_options() };
+        let solution = solve_branch_and_bound(&p, &opts).expect("fallback");
+        assert_eq!(solution.bin_count, 2);
+        assert_bound_geometry(&p, &solution);
+        p.bins.clear();
+        assert!(solve_branch_and_bound(&p, &opts).is_err());
+    }
+
+    #[test]
+    fn exhaustive_search_keeps_the_best_leaf_when_the_bound_is_loose() {
+        let p = ThreeDProblem {
+            bins: vec![bin("bin", 10, 1, 1)],
+            demands: vec![demand("rod", 6, 1, 1, 2), demand("short", 4, 1, 1, 1)],
+        };
+        let solution = solve_at_bound(&p, &default_options(), 1).expect("full search");
+        assert_eq!(solution.bin_count, 2);
+        assert!(!solution.exact);
+        assert_bound_geometry(&p, &solution);
+    }
 }

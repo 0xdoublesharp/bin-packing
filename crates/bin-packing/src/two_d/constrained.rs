@@ -168,14 +168,8 @@ pub fn solve_2d_constrained(
             for (parent, state) in beam.iter().enumerate() {
                 let candidates = moves(&problem, &initial_free, state, demand, options.objective);
                 search_truncated |= candidates.len() > per_state;
-                let mut choices = if candidates.is_empty() {
-                    vec![None]
-                } else {
-                    candidates.into_iter().take(per_state).map(Some).collect()
-                };
-                if choices.first().is_some_and(Option::is_some) {
-                    choices.push(None);
-                }
+                // A skip is always the last successor, even when no part fits.
+                let choices = candidates.into_iter().take(per_state).map(Some).chain([None]);
                 for choice in choices {
                     if explored_states == beam_budget {
                         search_truncated = true;
@@ -1114,9 +1108,9 @@ fn canonical_seeds(
             if bw > u64::from(source.width) || bh > u64::from(source.height) {
                 continue;
             }
-            let (Ok(bw), Ok(bh)) = (u32::try_from(bw), u32::try_from(bh)) else {
-                continue;
-            };
+            // The grid fits the source's u32 dimensions. Every cell
+            // origin, including on a far edge, lies inside that grid.
+            let (bw, bh) = (bw as u32, bh as u32);
             for vacant in 0..if cells == count { 1 } else { cells } {
                 for x in [0, source.width - bw] {
                     for y in [0, source.height - bh] {
@@ -1125,11 +1119,8 @@ fn canonical_seeds(
                             if cells > count && cell == vacant {
                                 continue;
                             }
-                            let px = u64::from(x) + (cell % columns) as u64 * u64::from(width);
-                            let py = u64::from(y) + (cell / columns) as u64 * u64::from(height);
-                            let (Ok(px), Ok(py)) = (u32::try_from(px), u32::try_from(py)) else {
-                                continue;
-                            };
+                            let px = x + (cell % columns) as u32 * width;
+                            let py = y + (cell / columns) as u32 * height;
                             seed.push(Packed {
                                 demand,
                                 rect: Rect { x: px, y: py, width, height },
@@ -1140,7 +1131,7 @@ fn canonical_seeds(
                             .iter()
                             .map(|p| (p.rect.x, p.rect.y, p.rect.width, p.rect.height))
                             .collect();
-                        if seed.len() == count && seen.insert(key) {
+                        if seen.insert(key) {
                             seeds.push(seed);
                         }
                         if seeds.len() == 64 {
@@ -1157,7 +1148,8 @@ fn canonical_seeds(
 struct CanonicalBudget<'a> {
     explored: &'a mut usize,
     limit: usize,
-    nodes: usize,
+    // Every pushed frame consumes a node. This also bounds stack depth.
+    nodes: u8,
     diagnostics: &'a mut RepairDiagnostics,
 }
 
@@ -1356,10 +1348,6 @@ fn canonical_pattern(
         if child.remaining.iter().all(|&q| q == 0) {
             return child.bins.into_iter().next();
         }
-        if stack.len() == 256 {
-            budget.diagnostics.truncated = true;
-            continue;
-        }
         if let Some(frame) = canonical_frame(problem, child, quantum, &mut seen, budget.diagnostics)
         {
             stack.push(frame);
@@ -1442,7 +1430,8 @@ fn projected_bounding_waste(state: &State, movement: Move) -> u64 {
                 .placed
                 .iter()
                 .map(|packed| packed.rect)
-                .chain((movement.bin == index && !movement.new_bin).then_some(movement.rect));
+                // A new bin has index state.bins.len(), outside this scan.
+                .chain((movement.bin == index).then_some(movement.rect));
             for rect in rectangles {
                 min_x = min_x.min(rect.x);
                 min_y = min_y.min(rect.y);
@@ -2785,5 +2774,170 @@ mod tests {
             let min_y = seed.iter().map(|p| p.rect.y).min().expect("three cells");
             max_x - min_x == 1 && max_y - min_y == 1
         }));
+    }
+
+    #[test]
+    fn canonical_search_accounts_for_each_seed_root_and_successor() {
+        let problem = simple_problem();
+        let free = initial_free_rectangles(&problem);
+        let seed = &canonical_seeds(&problem, 0, &[4])[0];
+        for (prefix, limit, nodes, expected, charged) in [
+            (4, 2, 8, false, 2),
+            (4, 4, 8, false, 4),
+            (4, 5, 8, true, 5),
+            (0, 3, 8, false, 3),
+            (0, 8, 3, false, 3),
+            (0, 8, 5, true, 5),
+        ] {
+            let mut explored = 0;
+            let mut diagnostics = RepairDiagnostics::default();
+            let mut budget = CanonicalBudget {
+                explored: &mut explored,
+                limit,
+                nodes,
+                diagnostics: &mut diagnostics,
+            };
+            let bin = canonical_pattern(&problem, &free, &[4], 0, &seed[..prefix], &mut budget);
+            assert_eq!(explored, charged);
+            assert_eq!(diagnostics.canonical_calls, 1);
+            assert_eq!(bin.map(|b| b.placed.len()), expected.then_some(4));
+        }
+    }
+
+    #[test]
+    fn allocation_checks_respect_empty_inventory_and_prior_work() {
+        let mut problem = simple_problem();
+        problem.problem.sheets[0].quantity = Some(0);
+        problem.problem.sheets.push(Sheet2D { kerf: 1, ..sheet("kerfed", 10, 10, 2.0) });
+        let free = initial_free_rectangles(&problem);
+        let options = ConstrainedOptions2D { max_states: 256, ..Default::default() };
+        let mut best = State::new(&problem);
+        for _ in 0..4 {
+            best.skip(0);
+        }
+        for checks in [0, options.max_states * 16] {
+            let mut diagnostics =
+                RepairDiagnostics { allocation_checks: checks, ..Default::default() };
+            let mut explored = 0;
+            assert!(!repair_allocations(
+                &problem,
+                &free,
+                &options,
+                &mut best,
+                &mut explored,
+                &mut diagnostics
+            ));
+            assert!(best.bins.is_empty());
+            assert_eq!(explored > 0, checks == 0);
+            assert_eq!(diagnostics.canonical_calls > 0, checks == 0);
+        }
+    }
+
+    #[test]
+    fn aggregate_cost_can_overflow_by_repeated_addition_after_a_finite_product() {
+        let mut problem = simple_problem();
+        problem.problem.sheets[0].cost = f64::MAX / 11.0;
+        problem.problem.demands = vec![demand("whole", 10, 10, 11)];
+        validate_problem(&problem).expect("finite cost times quantity");
+        let options = ConstrainedOptions2D { max_states: 0, ..Default::default() };
+        assert!(matches!(solve_2d_constrained(problem, options),
+            Err(BinPackingError::InvalidSolution { reason })
+            if reason == "incomplete demand accounting or incorrect solution totals"));
+    }
+
+    #[test]
+    fn repeated_grid_seeds_are_capped_and_distinct() {
+        let mut p = simple_problem();
+        p.problem.sheets[0] = sheet("large", 30, 30, 1.0);
+        p.problem.demands[0] = demand("small", 1, 1, 11);
+        let seeds = canonical_seeds(&p, 0, &[11]);
+        assert_eq!(seeds.len(), 64);
+        for seed in seeds {
+            assert_eq!(seed.len(), 11);
+            assert_eq!(
+                seed.iter().map(|x| (x.rect.x, x.rect.y)).collect::<BTreeSet<_>>().len(),
+                11
+            );
+        }
+    }
+    #[test]
+    fn repair_uses_other_stock_only_when_inventory_allows_it() {
+        let mut p = simple_problem();
+        p.problem.sheets = vec![
+            Sheet2D { quantity: Some(1), ..sheet("large", 6, 5, 1.) },
+            Sheet2D { quantity: Some(1), ..sheet("small", 5, 5, 1.) },
+        ];
+        p.problem.demands[0].quantity = 2;
+        let free = initial_free_rectangles(&p);
+        let mut best = State::new(&p);
+        assert!(!repair_capacity_insufficient(&p, &best, 2));
+        let sorted = moves(&p, &free, &best, 0, PackingObjective2D::TotalCost);
+        assert_eq!(sorted[0].stock, 1);
+        best.skip(0);
+        best.skip(0);
+        let options = ConstrainedOptions2D { max_states: 100, ..Default::default() };
+        let mut run = |explored: &mut usize| {
+            repair_allocations(
+                &p,
+                &free,
+                &options,
+                &mut best,
+                explored,
+                &mut RepairDiagnostics::default(),
+            )
+        };
+        assert!(run(&mut 0));
+        assert!(!run(&mut 0));
+        assert_eq!(best.used, [1, 1]);
+    }
+    #[test]
+    fn charged_profiles_can_exhaust_all_remaining_effort_before_the_first_seed() {
+        let p = simple_problem();
+        let mut best = State::new(&p);
+        let mut explored = 3;
+        let mut diagnostics = RepairDiagnostics::default();
+        let options = ConstrainedOptions2D { max_states: 4, ..Default::default() };
+        assert!(!repair_allocations(
+            &p,
+            &initial_free_rectangles(&p),
+            &options,
+            &mut best,
+            &mut explored,
+            &mut diagnostics
+        ));
+        assert_eq!((explored, diagnostics.profiles, diagnostics.canonical_calls), (4, 1, 1));
+    }
+
+    #[test]
+    fn subtract_keeps_one_copy_of_identical_residual_spaces() {
+        let mut free = vec![Rect { x: 0, y: 0, width: 5, height: 2 }; 2];
+        subtract(&mut free, Rect { x: 3, y: 0, width: 2, height: 2 });
+        assert_eq!(free, [Rect { x: 0, y: 0, width: 3, height: 2 }]);
+    }
+
+    #[test]
+    fn unsuccessful_repair_keeps_the_complete_incumbent() {
+        for copies in [2, 3] {
+            let mut p = simple_problem();
+            p.problem.sheets = vec![sheet("small", 5, 5, 1.0), sheet("double", 10, 5, 5.0)];
+            p.problem.demands[0].quantity = copies;
+            let free = initial_free_rectangles(&p);
+            let mut best = State::new(&p);
+            let options = ConstrainedOptions2D {
+                objective: PackingObjective2D::TotalCost,
+                ..Default::default()
+            };
+            for _ in 0..copies {
+                let choice = moves(&p, &free, &best, 0, options.objective)[0];
+                apply_move(&p, &free, &mut best, 0, choice);
+            }
+            assert_eq!(best.bins.len(), copies);
+            let mut explored = 0;
+            let mut stats = RepairDiagnostics::default();
+            repair_bins(&p, &free, &options, &mut best, &mut explored, &mut stats);
+            assert!(explored > 0);
+            assert_eq!(best.used, [copies, 0]);
+            assert_eq!(best.cost, copies as f64);
+        }
     }
 }

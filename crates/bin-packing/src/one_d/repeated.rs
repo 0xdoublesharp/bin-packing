@@ -61,7 +61,10 @@ type Row = [i32; TYPES + 1];
 fn pivot(table: &mut [Row], leaving: usize, col: usize, divisor: i32, n: usize) -> Option<i32> {
     let source = table[leaving];
     let next = source[col];
-    debug_assert!(divisor > 0 && next > 0);
+    // An invalid basis cannot normalize the next dictionary.
+    if divisor <= 0 || next <= 0 {
+        return None;
+    }
     let objective = table.len() - 1;
     for (i, row) in table.iter_mut().enumerate() {
         if i == leaving {
@@ -152,6 +155,30 @@ struct Residual<'a> {
 }
 
 impl Residual<'_> {
+    /// Subtract the whole runs before searching for a bounded completion.
+    fn complete(
+        &mut self,
+        mut left: Counts,
+        target: usize,
+        n: usize,
+        runs: &mut Vec<(usize, usize)>,
+    ) -> Option<()> {
+        let mut bars = target;
+        for &(id, copies) in runs.iter() {
+            bars = bars.checked_sub(copies)?;
+            for (q, &count) in left.iter_mut().zip(&self.patterns[id]) {
+                *q = q.saturating_sub(count.saturating_mul(copies as u32));
+            }
+        }
+        // At most n fractional pattern multiplicities remain. Enforce the
+        // depth bound independently of the dictionary and its arithmetic.
+        if bars > n || !self.finish(left, bars, runs) {
+            return None;
+        }
+
+        Some(())
+    }
+
     /// Anchor the longest outstanding cut. Use a bounded search solely to
     /// obtain a witness. Failure says nothing about the global optimum.
     fn finish(&mut self, left: Counts, bars: usize, runs: &mut Vec<(usize, usize)>) -> bool {
@@ -211,25 +238,39 @@ pub(super) fn certified_cover(problem: &OneDProblem, limit: usize) -> Option<One
     if stock.available.is_some_and(|available| target > available) {
         return None;
     }
-    let mut left = demand;
-    let mut bars = target;
-    for &(id, copies) in &runs {
-        bars = bars.checked_sub(copies)?;
-        for (q, &count) in left.iter_mut().zip(&patterns[id]) {
-            *q = q.saturating_sub(count.saturating_mul(copies as u32));
-        }
-    }
-    // At most n fractional pattern multiplicities remain. Enforce the
-    // depth bound independently of the dictionary and its arithmetic.
     let mut search = Residual { patterns: &patterns, prices, per_bar, probes: 0 };
-    if bars > n || !search.finish(left, bars, &mut runs) {
-        return None;
-    }
+    search.complete(demand, target, n, &mut runs)?;
+    let bins = replay(problem, &order, &patterns, &runs, demand, target)?;
+    Some(OneDSolution::from_bins(
+        "repeated_patterns",
+        true,
+        Some(target as f64),
+        &problem.stock,
+        &bins,
+        &[],
+        SolverMetrics1D {
+            iterations: pivots,
+            generated_patterns: 0,
+            enumerated_patterns: patterns.len(),
+            explored_states: search.probes,
+            notes: vec!["repeated patterns meet the integer price bound".into()],
+        },
+    ))
+}
 
+fn replay(
+    problem: &OneDProblem,
+    order: &[usize],
+    patterns: &[Counts],
+    runs: &[(usize, usize)],
+    mut demand: Counts,
+    target: usize,
+) -> Option<Vec<PackedBin>> {
+    let stock = &problem.stock[0];
     // Replay with the real stock rules. Discard extra copies, never
     // substitute between rows, even when names or lengths coincide.
     let mut bins = Vec::with_capacity(target);
-    for (id, copies) in runs {
+    for &(id, copies) in runs {
         for _ in 0..copies {
             let mut bin = PackedBin::new(0);
             for (j, &i) in order.iter().enumerate() {
@@ -256,21 +297,7 @@ pub(super) fn certified_cover(problem: &OneDProblem, limit: usize) -> Option<One
     if bins.len() != target || demand != [0; TYPES] {
         return None;
     }
-    Some(OneDSolution::from_bins(
-        "repeated_patterns",
-        true,
-        Some(target as f64),
-        &problem.stock,
-        &bins,
-        &[],
-        SolverMetrics1D {
-            iterations: pivots,
-            generated_patterns: 0,
-            enumerated_patterns: patterns.len(),
-            explored_states: search.probes,
-            notes: vec!["repeated patterns meet the integer price bound".into()],
-        },
-    ))
+    Some(bins)
 }
 
 #[cfg(test)]
@@ -377,5 +404,55 @@ mod tests {
         rows[1][1] = i32::MAX;
         rows[0][0] = i32::MAX;
         assert_eq!(pivot(&mut rows, 0, 0, 1, 1), None);
+    }
+
+    fn counts(a: u32, b: u32) -> Counts {
+        let mut v = [0; TYPES];
+        v[..2].copy_from_slice(&[a, b]);
+        v
+    }
+
+    #[test]
+    fn replay_rejects_bad_certificates_even_when_prices_are_ignored() {
+        let p = order(12, &[(6, 1), (4, 1)]);
+        // The raw cuts fit the usable length of 10 but their kerf does not.
+        let patterns = [counts(1, 0), counts(0, 1), counts(1, 1)];
+        let check = |runs: &[(usize, usize)], bars| {
+            replay(&p, &[0, 1], &patterns, runs, counts(1, 1), bars)
+        };
+        assert!(check(&[(2, 1)], 1).is_none());
+        assert!(check(&[(0, 2)], 2).is_none()); // empty second bar
+        assert!(check(&[(0, 1)], 1).is_none()); // missing shorter cut
+        assert!(check(&[(0, 1), (1, 1)], 1).is_none()); // too many bars
+        assert_eq!(check(&[(0, 1), (1, 1)], 2).expect("two valid bars").len(), 2);
+    }
+
+    #[test]
+    fn residual_enforces_price_depth_and_probe_limits_without_partial_runs() {
+        let patterns = [counts(1, 0), counts(0, 1)];
+        let mut search =
+            Residual { patterns: &patterns, prices: counts(1, 1), per_bar: 1, probes: 0 };
+        let mut runs = Vec::new();
+        assert!(search.complete(counts(2, 1), 3, 2, &mut runs).is_none());
+        assert!(search.complete(counts(1, 1), 1, 2, &mut runs).is_none());
+        assert_eq!(search.probes, 0);
+        // One probe opens the first bar. Stop before the recursive call can finish.
+        search.probes = MAX_PROBES - 1;
+        assert!(search.complete(counts(1, 1), 2, 2, &mut runs).is_none());
+        assert_eq!(search.probes, MAX_PROBES);
+        assert!(runs.is_empty());
+        search.probes = 0;
+        search.complete(counts(1, 1), 2, 2, &mut runs).expect("both cuts fit");
+        assert_eq!(runs, [(1, 1), (0, 1)]);
+    }
+
+    #[test]
+    fn pivot_rejects_invalid_divisors_and_non_integral_cross_products() {
+        let mut rows = [[0; TYPES + 1]; 3];
+        assert_eq!(pivot(&mut rows, 0, 0, 1, 1), None);
+        rows[0][0] = 1;
+        assert_eq!(pivot(&mut rows, 0, 0, 0, 1), None);
+        rows[1][1] = 1;
+        assert_eq!(pivot(&mut rows, 0, 0, 2, 1), None);
     }
 }

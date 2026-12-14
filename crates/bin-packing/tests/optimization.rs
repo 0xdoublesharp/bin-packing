@@ -306,6 +306,26 @@ fn truncated_knapsack_search_keeps_an_accounted_incumbent() {
 }
 
 #[test]
+fn reversing_open_axes_reuses_both_feasible_and_infeasible_crops() {
+    let mut problem = rectangular_problem(&linear_problem());
+    let demand = &mut problem.packing.problem.demands[0];
+    demand.width = 10;
+    demand.quantity = 1;
+    let options =
+        OptimizationOptions { objective: PackingObjective::OpenDimensionXy, ..Default::default() };
+    // Width 5, 8 and 9 all fail. The second axis order revisits height
+    // trials at the same width, so it should not pay for them twice.
+    for (height, evaluations) in [(2, 5), (4, 9)] {
+        problem.packing.problem.sheets[0].height = height;
+        let solution =
+            solve_2d_optimized(problem.clone(), options.clone()).expect("valid open crop");
+        assert_eq!(solution.report.open_extents, [10, 2]);
+        assert!(solution.report.primary_optimal);
+        assert_eq!(solution.report.evaluations, evaluations);
+    }
+}
+
+#[test]
 fn open_area_search_checks_both_extent_orders_and_retains_a_valid_incumbent() {
     let problem = OptimizationProblem2D {
         packing: ConstrainedProblem2D {
@@ -580,6 +600,16 @@ fn finite_inventory_shortfalls_remain_partial_in_every_regular_model() {
         assert_eq!(report.primary_value, 2.0);
         assert_eq!(report.primary_bound, Some(0.0));
         assert!(!report.bound_is_upper);
+        assert!(!report.complete);
+        assert!(!report.primary_optimal);
+    }
+    for objective in
+        [PackingObjective::BinCount, PackingObjective::TotalCost, PackingObjective::OpenDimensionX]
+    {
+        let options = OptimizationOptions { objective, ..Default::default() };
+        let report =
+            solve_2d_optimized(rectangular_problem(&one), options).expect("partial witness").report;
+        assert_eq!(report.selected_quantities, [1]);
         assert!(!report.complete);
         assert!(!report.primary_optimal);
     }

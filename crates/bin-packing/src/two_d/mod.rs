@@ -157,13 +157,7 @@ fn run_candidates_2d(
     problem: &TwoDProblem,
     options: &TwoDOptions,
 ) -> Vec<Result<TwoDSolution>> {
-    #[cfg(feature = "parallel")]
-    if crate::parallel::use_parallel() {
-        use rayon::prelude::*;
-        return candidates.par_iter().map(|solver| solver(problem, options)).collect();
-    }
-
-    candidates.iter().map(|solver| solver(problem, options)).collect()
+    crate::parallel::par_map_indexed(candidates.len(), |i| candidates[i](problem, options))
 }
 
 fn is_fast_single_stock(problem: &TwoDProblem) -> bool {
@@ -345,14 +339,7 @@ fn solve_auto_guillotine_fast(
     options: &TwoDOptions,
     lower: usize,
 ) -> Result<TwoDSolution> {
-    let mut best: Option<TwoDSolution> =
-        adaptive_spaces::fast_slicing_seed(problem, options).filter(|s| s.guillotine);
-    if let Some(ref b) = best
-        && b.unplaced.is_empty()
-        && b.sheet_count <= lower
-    {
-        return Ok(b.clone());
-    }
+    let seed = adaptive_spaces::fast_slicing_seed(problem, options);
     let fast_candidates: [SolverFn2D; 5] = [
         shelf::solve_bfdh,
         shelf::solve_ffdh,
@@ -360,16 +347,34 @@ fn solve_auto_guillotine_fast(
         guillotine::solve_guillotine_fast_max_area,
         guillotine::solve_guillotine_fast_bssf,
     ];
+    // Keep these constructors lazy so a complete seed at the bound skips
+    // the remaining work, just like a later winning candidate.
+    let results = seed
+        .into_iter()
+        .map(Ok)
+        .chain(fast_candidates.into_iter().map(|solver| solver(problem, options)));
+    select_auto_candidate(results, true, Some(lower))
+}
+
+// Preserve solver order for ties. Only the fast slicing portfolio stops
+// early, since the other portfolios still compare offcuts at the bound.
+fn select_auto_candidate(
+    results: impl IntoIterator<Item = Result<TwoDSolution>>,
+    guillotine_required: bool,
+    stop_at: Option<usize>,
+) -> Result<TwoDSolution> {
+    let mut best: Option<TwoDSolution> = None;
     let mut last_error = None;
-    for solver in fast_candidates {
-        match solver(problem, options) {
-            Ok(sol) if sol.guillotine => {
+    for result in results {
+        match result {
+            Ok(sol) if !guillotine_required || sol.guillotine => {
                 if best.as_ref().is_none_or(|b| sol.is_better_than(b)) {
-                    let hit = sol.unplaced.is_empty() && sol.sheet_count <= lower;
-                    best = Some(sol);
-                    if hit {
-                        break;
+                    if stop_at.is_some_and(|lower| sol.sheet_count <= lower)
+                        && sol.unplaced.is_empty()
+                    {
+                        return Ok(sol);
                     }
+                    best = Some(sol);
                 }
             }
             Ok(_) => {}
@@ -379,9 +384,12 @@ fn solve_auto_guillotine_fast(
     match best {
         Some(sol) => Ok(sol),
         None => Err(last_error.unwrap_or_else(|| {
-            crate::BinPackingError::Unsupported(
-                "auto: no guillotine-compatible candidate succeeded".to_string(),
-            )
+            let reason = if guillotine_required {
+                "auto: no guillotine-compatible candidate succeeded"
+            } else {
+                "auto: no candidate algorithms were run"
+            };
+            crate::BinPackingError::Unsupported(reason.to_string())
         })),
     }
 }
@@ -425,27 +433,7 @@ fn solve_auto_unrestricted(problem: &TwoDProblem, options: &TwoDOptions) -> Resu
         candidates.push(rotation_search::solve_rotation_search);
     }
 
-    let results = run_candidates_2d(&candidates, problem, options);
-    let mut best: Option<TwoDSolution> = None;
-    let mut last_error: Option<crate::BinPackingError> = None;
-    for result in results {
-        match result {
-            Ok(sol) => {
-                if best.as_ref().is_none_or(|b| sol.is_better_than(b)) {
-                    best = Some(sol);
-                }
-            }
-            Err(e) => last_error = Some(e),
-        }
-    }
-    match best {
-        Some(sol) => Ok(sol),
-        None => Err(last_error.unwrap_or_else(|| {
-            crate::BinPackingError::Unsupported(
-                "auto: no candidate algorithms were run".to_string(),
-            )
-        })),
-    }
+    select_auto_candidate(run_candidates_2d(&candidates, problem, options), false, None)
 }
 
 fn solve_auto_guillotine(problem: &TwoDProblem, options: &TwoDOptions) -> Result<TwoDSolution> {
@@ -461,28 +449,7 @@ fn solve_auto_guillotine(problem: &TwoDProblem, options: &TwoDOptions) -> Result
         shelf::solve_ffdh,
     ];
 
-    let results = run_candidates_2d(&candidates, problem, options);
-    let mut best: Option<TwoDSolution> = None;
-    let mut last_error: Option<crate::BinPackingError> = None;
-    for result in results {
-        match result {
-            Ok(sol) if sol.guillotine => {
-                if best.as_ref().is_none_or(|b| sol.is_better_than(b)) {
-                    best = Some(sol);
-                }
-            }
-            Ok(_) => {} // skip non-guillotine solutions
-            Err(e) => last_error = Some(e),
-        }
-    }
-    match best {
-        Some(sol) => Ok(sol),
-        None => Err(last_error.unwrap_or_else(|| {
-            crate::BinPackingError::Unsupported(
-                "auto: no guillotine-compatible candidate succeeded".to_string(),
-            )
-        })),
-    }
+    select_auto_candidate(run_candidates_2d(&candidates, problem, options), true, None)
 }
 
 pub(crate) use model::ItemInstance2D;
@@ -572,6 +539,165 @@ pub(crate) fn place_into_sheet(
 mod tests {
     use super::*;
 
+    fn fixed_order(width: u32, height: u32, sizes: &[(u32, u32, usize)]) -> TwoDProblem {
+        TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "stock".into(),
+                width,
+                height,
+                cost: 1.,
+                quantity: None,
+                edge_kerf_relief: false,
+                kerf: 0,
+            }],
+            demands: sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &(width, height, quantity))| RectDemand2D {
+                    name: i.to_string(),
+                    width,
+                    height,
+                    quantity,
+                    can_rotate: false,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn auto_rejects_portfolios_without_a_compatible_layout() {
+        let problem = fixed_order(8, 8, &[(4, 4, 4)]);
+        let candidate = maxrects::solve_maxrects(&problem, &TwoDOptions::default());
+        assert!(matches!(
+            select_auto_candidate([candidate], true, Some(1)),
+            Err(crate::BinPackingError::Unsupported(message)) if message.contains("guillotine")
+        ));
+        assert!(matches!(
+            select_auto_candidate([], false, None),
+            Err(crate::BinPackingError::Unsupported(message)) if message.contains("no candidate")
+        ));
+    }
+
+    #[test]
+    fn auto_skips_a_second_slicing_search_for_large_orders() {
+        let problem = fixed_order(8, 8, &[(8, 8, 129)]);
+        let result = solve_auto(problem, TwoDOptions::default()).expect("full sheets");
+        assert_eq!(result.sheet_count, 129);
+        assert_eq!(result.total_waste_area, 0);
+        assert!(result.unplaced.is_empty());
+    }
+
+    #[test]
+    fn auto_keeps_a_complete_layout_when_neither_search_can_reach_the_area_bound() {
+        // The last four pieces have area 57 but the three largest are
+        // pairwise too wide to share a row and need nine rows in total.
+        let problem = fixed_order(8, 8, &[(8, 8, 15), (8, 3, 1), (7, 4, 1), (2, 2, 1), (1, 1, 1)]);
+        assert_eq!(lower_bound_2d(&problem).expect("area bound"), 16);
+        let result = solve_auto(problem.clone(), TwoDOptions::default()).expect("packing");
+        assert_eq!(result.sheet_count, 17);
+        assert!(result.unplaced.is_empty());
+        bounded_search::validate_solution(&problem, &result).expect("all 19 parts");
+    }
+
+    #[test]
+    fn repeated_pinwheels_settle_the_bound_before_the_strip_search() {
+        let mut p = fixed_order(10, 10, &[(4, 6, 12), (6, 4, 12)]);
+        p.sheets[0].quantity = Some(6);
+        let opts = TwoDOptions::default();
+        let start = start_auto(&p, &opts, None);
+        let solution = start.initial.expect("six interlocked pinwheels");
+        assert_eq!(solution.sheet_count, 6);
+        assert!(solution.unplaced.is_empty());
+        assert!(start.guide.is_none());
+        bounded_search::validate_solution(&p, &solution).expect("pinwheel placements");
+    }
+
+    #[test]
+    fn optional_slicing_cost_overflow_cannot_displace_a_valid_layout() {
+        // A through-cut can leave room for at most three large pieces per
+        // sheet. Seven sheets are affordable, but an eighth overflows.
+        let mut p = fixed_order(10, 10, &[(4, 6, 12), (6, 4, 12), (3, 3, 1)]);
+        p.sheets[0].cost = f64::MAX / 7.5;
+        let opts = TwoDOptions::default();
+        let lower = lower_bound_2d(&p).expect("lower bound");
+        assert_eq!(lower, 6);
+        let slicing = TwoDOptions { guillotine_required: true, ..opts.clone() };
+        assert!(matches!(solve_auto_guillotine_fast(&p, &slicing, lower),
+            Err(crate::BinPackingError::Unsupported(reason)) if reason.contains("cost")));
+        let solution = solve_auto(p.clone(), opts).expect("unrestricted winner");
+        assert_eq!(solution.sheet_count, 7);
+        assert!(solution.total_cost.is_finite());
+        bounded_search::validate_solution(&p, &solution).expect("interlocked layout");
+    }
+
+    #[test]
+    fn auto_keeps_the_strip_knapsack_improvement() {
+        // The first 18 pieces each consume a sheet. Greedily grouping
+        // 6+3 and 5+2+2 strands a 2. The two exact strips are 6+2+2 and 5+3+2.
+        let p = fixed_order(
+            10,
+            1,
+            &[
+                (10, 1, 16),
+                (10, 1, 1),
+                (9, 1, 1),
+                (6, 1, 1),
+                (5, 1, 1),
+                (3, 1, 1),
+                (2, 1, 1),
+                (2, 1, 1),
+                (2, 1, 1),
+            ],
+        );
+        let opts = TwoDOptions::default();
+        let lower = lower_bound_2d(&p).expect("bound");
+        assert_eq!(lower, 20);
+        let initial = solve_auto_unrestricted_fast(&p, &opts, lower).expect("seed");
+        assert_eq!(initial.sheet_count, 21);
+        let solution = solve_2d(p.clone(), opts).expect("optimized strips");
+        assert_eq!(solution.sheet_count, lower);
+        assert_eq!(solution.algorithm, "strip_knapsack");
+        bounded_search::validate_solution(&p, &solution).expect("strip placements");
+
+        // With one fewer full sheet this order falls below the strip
+        // threshold. Adaptive repair can still reach the same density.
+        let mut smaller = p;
+        smaller.demands[0].quantity -= 1;
+        let solution = solve_auto(smaller.clone(), TwoDOptions::default()).expect("repair");
+        assert_eq!(solution.sheet_count, lower - 1);
+        bounded_search::validate_solution(&smaller, &solution).expect("repaired placements");
+    }
+
+    #[test]
+    fn shelf_can_close_the_gap_after_both_geometric_seeds() {
+        let p = fixed_order(6, 6, &[(3, 2, 5), (2, 3, 5), (2, 4, 2), (6, 3, 2), (3, 2, 4)]);
+        let opts = TwoDOptions::default();
+        let lower = lower_bound_2d(&p).expect("bound");
+        assert_eq!(lower, 4);
+        assert_eq!(maxrects::solve_fast_maxrects_ensemble(&p, &opts).expect("seed").sheet_count, 5);
+        assert_eq!(adaptive_spaces::fast_slicing_seed(&p, &opts).expect("seed").sheet_count, 5);
+        let result = solve_auto_unrestricted_fast(&p, &opts, lower).expect("shelf improvement");
+        assert_eq!(result.sheet_count, lower);
+        assert!(result.unplaced.is_empty());
+        bounded_search::validate_solution(&p, &result).expect("shelf placements");
+    }
+
+    #[test]
+    fn a_shelf_price_overflow_preserves_the_maxrects_incumbent() {
+        let mut p = fixed_order(6, 6, &[(3, 2, 5), (2, 3, 5), (4, 2, 4), (4, 5, 2), (4, 5, 3)]);
+        p.demands[2].can_rotate = true;
+        p.sheets[0].cost = f64::MAX / 7.5;
+        let opts = TwoDOptions { seed: Some(7), multistart_runs: 4, ..Default::default() };
+        assert!(matches!(shelf::solve_bfdh(&p, &opts),
+            Err(crate::BinPackingError::Unsupported(reason)) if reason.contains("cost")));
+        let lower = lower_bound_2d(&p).expect("bound");
+        assert_eq!(lower, 6);
+        let result = solve_auto_unrestricted_fast(&p, &opts, lower).expect("affordable layout");
+        assert_eq!(result.sheet_count, 7);
+        assert!(result.total_cost.is_finite());
+        bounded_search::validate_solution(&p, &result).expect("seven sheets");
+    }
+
     #[test]
     fn relief_never_uses_a_part_wider_than_its_stock() {
         let small = Sheet2D {
@@ -653,8 +779,22 @@ mod tests {
         let result = solve_2d(problem.clone(), options.clone()).expect("large exact fills");
         assert_eq!((result.sheet_count, result.total_waste_area), (22, 0));
         problem.sheets[0].cost = f64::MAX;
-        assert!(matches!(solve_2d(problem, options),
+        assert!(matches!(solve_2d(problem.clone(), options),
             Err(crate::BinPackingError::Unsupported(reason)) if reason.contains("cost")));
+        // Both the small and fast portfolios must propagate the cost error
+        // when every constructor needs at least two sheets.
+        for count in [2, 17] {
+            problem.demands[0].quantity = count;
+            for guillotine_required in [false, true] {
+                let options = TwoDOptions {
+                    algorithm: TwoDAlgorithm::Auto,
+                    guillotine_required,
+                    ..Default::default()
+                };
+                assert!(matches!(solve_2d(problem.clone(), options),
+                    Err(crate::BinPackingError::Unsupported(reason)) if reason.contains("cost")));
+            }
+        }
     }
 
     #[test]
@@ -859,6 +999,12 @@ mod tests {
         assert_eq!(s.sheet_count, 4);
         assert!(s.unplaced.is_empty());
         bounded_search::validate_solution(&p, &s).expect("replay");
+        // With only a trivial bound the rotation sweep still runs after
+        // multistart. It must retain the better reordered incumbent.
+        let weak = solve_auto_unrestricted_fast(&p, &opts, 1).expect("weak bound");
+        assert_eq!(weak.sheet_count, 4);
+        assert!(weak.unplaced.is_empty());
+        bounded_search::validate_solution(&p, &weak).expect("retained incumbent");
     }
 
     #[test]

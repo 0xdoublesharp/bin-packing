@@ -156,6 +156,53 @@ fn add_copy(dp: &mut [u16], length: usize, weight: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::two_d::{RectDemand2D, Sheet2D};
+
+    #[test]
+    fn lift_respects_stock_assumptions_copy_limits_and_sheet_density() {
+        let mut problem = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "sheet".into(),
+                width: 5,
+                height: 5,
+                cost: 1.,
+                kerf: 0,
+                quantity: None,
+                edge_kerf_relief: false,
+            }],
+            demands: vec![RectDemand2D {
+                name: "tile".into(),
+                width: 1,
+                height: 1,
+                quantity: 25,
+                can_rotate: false,
+            }],
+        };
+        let lift =
+            |p: &TwoDProblem| strengthen(p, 26, 1, (AxisScale::Identity, AxisScale::Identity));
+        assert_eq!(lift(&problem), 1); // 25 tiles fill one sheet.
+        problem.demands[0].height = 5;
+        assert_eq!(lift(&problem), 5); // 25 strips, five per sheet.
+        problem.sheets[0].edge_kerf_relief = true;
+        assert_eq!(lift(&problem), 1);
+        problem.sheets[0].edge_kerf_relief = false;
+        problem.sheets.push(problem.sheets[0].clone());
+        assert_eq!(lift(&problem), 1);
+        problem.sheets.pop();
+        problem.demands[0].quantity = MAX_PARTS + 1;
+        assert_eq!(lift(&problem), 1);
+        problem.demands[0].quantity = 1;
+        problem.demands.resize(MAX_PARTS + 1, problem.demands[0].clone());
+        assert_eq!(lift(&problem), 1);
+        problem.demands.truncate(25);
+        problem.sheets[0].height = 500;
+        problem.demands.iter_mut().for_each(|d| d.height = 500);
+        assert_eq!(lift(&problem), 1); // Large sides cap the number of rows at 24.
+        problem.demands.pop();
+        assert_eq!(lift(&problem), 5); // Only height needs grid projection.
+        problem.demands.clear();
+        assert_eq!(lift(&problem), 1);
+    }
 
     #[test]
     fn projected_axis_preserves_all_chains_even_with_subcell_pieces() {

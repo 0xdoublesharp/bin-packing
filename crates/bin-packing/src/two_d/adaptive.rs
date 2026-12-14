@@ -333,8 +333,9 @@ fn select(
     }
     let mut solution = best
         .ok_or_else(|| last_error.unwrap_or_else(|| invalid("solver", "no candidate succeeded")))?;
+    // Only a complete incumbent enables the guide. Missing copies
+    // rank first, so no partial layout can replace it.
     if let Some(guide) = guide
-        && solution.unplaced.is_empty()
         && solution.sheet_count > lower_bound
     {
         let mut work =
@@ -701,5 +702,65 @@ mod tests {
         .expect("shortage");
         assert!(!r.count_optimal && !r.stopped_on_bound);
         assert_eq!(r.candidates_run, 2);
+    }
+
+    #[test]
+    fn refinement_uses_standard_restarts_when_single_sheet_repairs_are_ineligible() {
+        let mut p = squares();
+        p.sheets.push(Sheet2D { name: "alternative".into(), ..p.sheets[0].clone() });
+        let mut opts = AdaptiveOptions2D {
+            max_candidates: 2,
+            stop_on_count_bound: false,
+            ..Default::default()
+        };
+        for required in [false, true] {
+            opts.solver.guillotine_required = required;
+            let r = solve_2d_refined(p.clone(), opts.clone()).expect("two stocks");
+            assert_eq!(r.candidates_run, 2);
+            assert!(r.solution.unplaced.is_empty());
+        }
+        opts.max_candidates = 11;
+        let all = solve_2d_adaptive(p, opts).expect("all slicing algorithms");
+        assert!(!all.candidate_limit_reached);
+    }
+
+    #[test]
+    fn cached_through_cut_pass_keeps_a_repaired_three_sheet_layout() {
+        let mut p = squares();
+        p.sheets[0].width = 14;
+        p.sheets[0].height = 14;
+        p.demands = [
+            (6, 6),
+            (6, 4),
+            (9, 6),
+            (8, 9),
+            (6, 5),
+            (5, 6),
+            (8, 6),
+            (8, 6),
+            (5, 7),
+            (9, 9),
+            (7, 4),
+            (5, 4),
+            (8, 7),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (width, height))| RectDemand2D {
+            name: i.to_string(),
+            width,
+            height,
+            quantity: 1,
+            can_rotate: i % 3 != 1,
+        })
+        .collect();
+        let opts = AdaptiveOptions2D {
+            solver: TwoDOptions { guillotine_required: true, seed: Some(4), ..Default::default() },
+            max_candidates: 1,
+            ..Default::default()
+        };
+        let improved = solve_2d_refined(p.clone(), opts).expect("refined");
+        assert_eq!(improved.solution.sheet_count, 3);
+        super::super::bounded_search::validate_solution(&p, &improved.solution).expect("replay");
     }
 }

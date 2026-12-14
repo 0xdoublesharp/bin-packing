@@ -61,18 +61,25 @@ fn replacement(
             let Some(mask) = subset(&weights[1..pieces.len()], lo, hi, work) else {
                 continue;
             };
-            let mut bars = [PackedBin::new(0), PackedBin::new(0)];
-            for (bit, p) in pieces.iter().enumerate() {
-                let side = (((mask << 1) | 1) >> bit) & 1;
-                if !bars[side as usize].add_piece((*p).clone(), stock) {
-                    return None;
-                }
-            }
-            let [left, right] = bars;
+            let [left, right] = replay(stock, &pieces, mask)?;
             return Some((i, j, left, right));
         }
     }
     None
+}
+
+// The leading (largest) cut is fixed on bar 1. Replay the mask against
+// the physical stock, including the gap between neighboring cuts.
+fn replay(stock: &Stock1D, pieces: &[&PieceInstance], mask: u32) -> Option<[PackedBin; 2]> {
+    let mut bars = [PackedBin::new(0), PackedBin::new(0)];
+    let assignment = (mask << 1) | 1;
+    for (bit, p) in pieces.iter().enumerate() {
+        let side = (assignment >> bit) & 1;
+        if !bars[side as usize].add_piece((*p).clone(), stock) {
+            return None;
+        }
+    }
+    Some(bars)
 }
 
 /// Try unplaced cuts first when inventory is capped. Each later success
@@ -93,8 +100,9 @@ pub(super) fn repair(
             if bins.len() <= lower {
                 break;
             }
-            let Some((last, prior)) = bins.split_last() else { break };
-            (prior, last.pieces.as_slice())
+            // At least one bar remains above the lower bound.
+            let last = bins.len() - 1;
+            (&bins[..last], bins[last].pieces.as_slice())
         } else {
             if bins.len() < lower {
                 break;
@@ -235,5 +243,43 @@ mod tests {
         }
         let mut empty = 0;
         assert!(subset(&[2, 2], 2, 2, &mut empty).is_none());
+    }
+
+    #[test]
+    fn repair_declines_oversized_tails_and_combined_partitions_without_changes() {
+        let stock = Stock1D {
+            name: "bar".into(),
+            length: 100,
+            trim: 0,
+            kerf: 0,
+            cost: 1.0,
+            available: Some(2),
+        };
+        let cut = PieceInstance { demand_index: 0, name: "cut".into(), length: 1 };
+        for count in [MAX_CUTS + 1, MAX_CUTS - 1] {
+            let mut bins = vec![PackedBin::new(0); 2];
+            for bin in &mut bins {
+                assert!(bin.add_piece(cut.clone(), &stock));
+            }
+            let mut tail = vec![cut.clone(); count];
+            let original = (bins.clone(), tail.clone());
+            assert!(!repair(&stock, &mut bins, &mut tail, 1, 1));
+            assert_eq!((bins, tail), original);
+        }
+    }
+
+    #[test]
+    fn exchange_replay_rejects_a_partition_that_ignores_kerf() {
+        let stock =
+            Stock1D { name: "bar".into(), length: 12, kerf: 1, trim: 2, cost: 1., available: None };
+        let cuts = [6, 4, 3].map(|length| PieceInstance {
+            length,
+            name: length.to_string(),
+            demand_index: 0,
+        });
+        let pieces = cuts.each_ref();
+        assert!(replay(&stock, &pieces, 0b01).is_none()); // 6 + 1 + 4 exceeds 10
+        let [left, right] = replay(&stock, &pieces, 0b10).expect("6 and 3 fit with one kerf");
+        assert_eq!((left.used_length(), right.used_length()), (4, 10));
     }
 }

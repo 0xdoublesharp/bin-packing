@@ -112,23 +112,18 @@ pub(super) fn solve_maxrects_contact_point(
 /// Returns `true` iff `solve_multistart` has at least one geometric tie between
 /// distinct oriented shapes/permissions that randomized restarts could vary.
 pub(super) fn has_multistart_geometric_ties(problem: &TwoDProblem) -> bool {
-    let mut keys: Vec<(u64, u32, u32, u32, bool)> = problem
+    // Given positive dimensions, area and width already determine the height.
+    let mut keys: Vec<(u64, u32, u32, bool)> = problem
         .demands
         .iter()
         .map(|d| {
-            (
-                u64::from(d.width) * u64::from(d.height),
-                d.width.max(d.height),
-                d.width,
-                d.height,
-                d.can_rotate,
-            )
+            (u64::from(d.width) * u64::from(d.height), d.width.max(d.height), d.width, d.can_rotate)
         })
         .collect();
     keys.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     keys.windows(2).any(|pair| {
         let (a, b) = (pair[0], pair[1]);
-        a.0 == b.0 && a.1 == b.1 && (a.2 != b.2 || a.3 != b.3 || a.4 != b.4)
+        a.0 == b.0 && a.1 == b.1 && (a.2 != b.2 || a.3 != b.3)
     })
 }
 
@@ -195,13 +190,10 @@ fn solve_with_strategy(
 }
 
 fn multistart_ordered_items(items: &[ItemInstance2D], rng: &mut SmallRng) -> Vec<ItemInstance2D> {
-    let mut keyed_items = items
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(index, item)| (item, rng.next_u64(), index))
-        .collect::<Vec<_>>();
+    let mut keyed_items =
+        items.iter().cloned().map(|item| (item, rng.next_u64())).collect::<Vec<_>>();
 
+    // Stable sorting preserves the input order even on random-key collisions.
     keyed_items.sort_by(|left, right| {
         // Widen to u64 — u32 * u32 can overflow at MAX_DIMENSION = 1 << 30.
         let left_area = u64::from(left.0.width) * u64::from(left.0.height);
@@ -211,10 +203,9 @@ fn multistart_ordered_items(items: &[ItemInstance2D], rng: &mut SmallRng) -> Vec
             .cmp(&left_area)
             .then_with(|| right.0.width.max(right.0.height).cmp(&left.0.width.max(left.0.height)))
             .then_with(|| left.1.cmp(&right.1))
-            .then_with(|| left.2.cmp(&right.2))
     });
 
-    keyed_items.into_iter().map(|(item, _, _)| item).collect()
+    keyed_items.into_iter().map(|(item, _)| item).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -485,7 +476,8 @@ fn choose_existing_fast(
                 };
                 if best.as_ref().is_none_or(|b| compare_candidates(strategy, &cand, b).is_lt()) {
                     best = Some(cand);
-                    if early_exact && area_waste == 0 && short_side_fit == 0 && long_side_fit == 0 {
+                    // Both clearances are nonnegative, so a zero maximum is exact.
+                    if early_exact && long_side_fit == 0 {
                         return best;
                     }
                 }
@@ -711,12 +703,10 @@ pub(super) fn solve_fast_maxrects_ensemble(
         (MaxRectsStrategy::BestLongSideFit, "max_rects_best_long_side_fit"),
         (MaxRectsStrategy::ContactPoint, "max_rects_contact_point"),
     ];
-    let mut raws: Vec<FastPackResult> = Vec::with_capacity(specs.len());
-    for (strategy, name) in specs {
-        if let Some(raw) = pack_fast_raw(problem, &items, name, 1, strategy, None) {
-            raws.push(raw);
-        }
-    }
+    let raws: Vec<_> = specs
+        .into_iter()
+        .filter_map(|(strategy, name)| pack_fast_raw(problem, &items, name, 1, strategy, None))
+        .collect();
     let best_key = raws.iter().map(FastPackResult::primary_key).min();
     let mut best: Option<TwoDSolution> = None;
     let mut last_err = None;
@@ -1477,6 +1467,37 @@ mod tests {
     }
 
     #[test]
+    fn multistart_distinguishes_tied_orientations_and_permissions() {
+        let a =
+            RectDemand2D { name: "a".into(), width: 6, height: 2, quantity: 1, can_rotate: false };
+        for (width, height, can_rotate, tied) in [
+            (6, 2, false, false),
+            (6, 2, true, true),
+            (2, 6, false, true),
+            (4, 3, true, false),
+            (6, 3, true, false),
+        ] {
+            let b = RectDemand2D { name: "b".into(), width, height, quantity: 1, can_rotate };
+            let p = TwoDProblem {
+                sheets: vec![Sheet2D {
+                    name: "sheet".into(),
+                    width: 6,
+                    height: 6,
+                    cost: 1.,
+                    quantity: None,
+                    edge_kerf_relief: false,
+                    kerf: 0,
+                }],
+                demands: vec![a.clone(), b],
+            };
+            assert_eq!(super::has_multistart_geometric_ties(&p), tied);
+            let options = TwoDOptions { multistart_runs: 1, ..Default::default() };
+            let s = solve_multistart(&p, &options).expect("multistart");
+            assert_eq!(s.metrics.notes.iter().any(|n| n.starts_with("no geometric ties")), !tied);
+        }
+    }
+
+    #[test]
     fn capped_multistart_matches_all_six_tie_orders() {
         use super::{pack_with_order, solve_multistart_for_auto};
         use crate::two_d::bounded_search::validate_solution;
@@ -1613,6 +1634,47 @@ mod tests {
         let solution = solve_maxrects(&problem, &TwoDOptions::default()).expect("pack");
         assert_eq!(solution.sheet_count, 1);
         assert_eq!(solution.unplaced.len(), 1);
+        // A one-sheet partial layout must never beat a two-sheet incumbent.
+        let options = TwoDOptions { multistart_runs: 1, ..Default::default() };
+        assert!(super::solve_multistart_for_auto(&problem, &options, 2, 1).is_none());
+        assert!(super::pack_count_only(&problem, &problem.expanded_items(), 2).is_none());
+    }
+
+    #[test]
+    fn existing_relief_cavity_cannot_accept_a_wider_stock_type() {
+        let small = Sheet2D {
+            name: "small".into(),
+            width: 10,
+            height: 10,
+            cost: 1.,
+            quantity: None,
+            kerf: 1,
+            edge_kerf_relief: true,
+        };
+        let wide = Sheet2D {
+            name: "wide".into(),
+            width: 11,
+            height: 2,
+            kerf: 0,
+            edge_kerf_relief: false,
+            ..small.clone()
+        };
+        let panel = RectDemand2D {
+            name: "panel".into(),
+            width: 9,
+            height: 4,
+            quantity: 1,
+            can_rotate: false,
+        };
+        let strip = RectDemand2D { name: "strip".into(), width: 11, height: 2, ..panel.clone() };
+        let p = TwoDProblem { sheets: vec![small, wide], demands: vec![panel, strip] };
+        // The 11x6 free rectangle below the first placement includes a
+        // trailing kerf. Its physical sheet is only ten units wide.
+        let result = solve_maxrects(&p, &TwoDOptions::default()).expect("mixed stock");
+        assert!(result.unplaced.is_empty());
+        assert_eq!(result.sheet_count, 2);
+        let layout = result.layouts.iter().find(|l| l.sheet_name == "wide").expect("wide stock");
+        assert_eq!(layout.placements[0].name, "strip");
     }
 
     #[test]
@@ -2028,6 +2090,11 @@ mod demand_space_tests {
         assert_eq!(cavity_capacity(&spaces, &item, &stock), 2);
         let kerfed = Sheet2D { kerf: 1, ..stock };
         assert_eq!(cavity_capacity(&spaces, &item, &kerfed), 1);
+        // Filling a cavity loses the last opportunity for all copies of
+        // the small part, but none for a part that never fit this cavity.
+        let large = ItemInstance2D { name: "large".into(), width: 7, height: 7, ..item.clone() };
+        let remaining = [item.clone(), item.clone(), large];
+        assert_eq!(opportunity_loss(&spaces, &[], &remaining, &kerfed), (2, 1));
         // A single remaining piece does not gain capacity from unused extra slots.
         assert_eq!(
             opportunity_loss(

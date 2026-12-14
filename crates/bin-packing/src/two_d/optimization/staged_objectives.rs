@@ -280,4 +280,16 @@ mod tests {
         validate_2d_staged(&result.effective_problem, &result.solution)
             .expect("group order remains enforced");
     }
+
+    #[test]
+    fn ungrouped_and_unrelated_demands_do_not_block_later_parts() {
+        for group in [None, Some(2)] {
+            let mut p = problem().packing;
+            p.groups = vec![Some(1), group];
+            let result = p
+                .evaluate(&[0, 2], &[10, 5], true, &OptimizationOptions::default())
+                .expect("independent");
+            assert_eq!(result.selected, [0, 2]);
+        }
+    }
 }

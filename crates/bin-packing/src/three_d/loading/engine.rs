@@ -596,3 +596,61 @@ fn state_key(state: &State) -> StateKey {
     bins.sort_unstable();
     (bins, state.remaining.clone(), state.unplaced.clone())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        StackItemRules3D,
+        tests::{demand, problem},
+    };
+    use super::*;
+
+    fn column(x: u32) -> StackColumn3D {
+        StackColumn3D {
+            x,
+            z: 0,
+            width: 1,
+            depth: 1,
+            height: 1,
+            weight: 0,
+            items: vec![StackedItem3D { demand_index: 0, y: 0, rotation: Rotation3D::Xyz }],
+        }
+    }
+
+    #[test]
+    fn append_requires_a_base_and_rejects_overflow_even_with_stale_totals() {
+        let mut p = problem(1, 2, 1, vec![demand(1, 1, 1, 2)]);
+        p.packing.item_weights = vec![u64::MAX];
+        let mut stack = column(0);
+        stack.weight = u64::MAX;
+        assert!(!can_append(&p, 0, &stack, 0));
+        stack.weight = 0;
+        assert!(!can_append(&p, 0, &stack, 0));
+        stack.items.clear();
+        assert!(!can_append(&p, 0, &stack, 0));
+    }
+
+    #[test]
+    fn early_delivery_can_only_extend_the_stack_by_the_exit() {
+        let mut p = problem(2, 2, 1, vec![demand(1, 1, 1, 2), demand(1, 1, 1, 1)]);
+        p.packing.problem.bins[0].quantity = Some(1);
+        p.item_rules = vec![
+            StackItemRules3D { group_id: 1, ..Default::default() },
+            StackItemRules3D::default(),
+        ];
+        p.unloading = UnloadingConstraint3D::OnlyXMovements;
+        let mut state = State::new(&p);
+        state.remaining[0] = 0;
+        state.layouts.push(LoadingBinLayout3D {
+            bin_index: 0,
+            payload: 0,
+            stacks: vec![column(0), column(1)],
+            axle_loads: None,
+        });
+        let (moves, omitted) =
+            candidate_moves(&p, &state, &demand_priorities(&p), PackingObjective3D::BinCount);
+        assert!(!omitted);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].stack, Some(1));
+    }
+}

@@ -479,6 +479,86 @@ mod tests {
     }
 
     #[test]
+    fn uneven_splits_keep_the_complementary_edges_of_an_outlier() {
+        // The large tile needs a 1x10 strip at its side and three pieces
+        // across the top. Neither cut would pass a quarter-side threshold.
+        let input = order(10, 11, 0, &[(9, 10, 1), (1, 10, 1), (2, 1, 1), (3, 1, 1), (5, 1, 1)]);
+        check(&input, 1);
+    }
+
+    #[test]
+    fn only_nontrivial_batches_that_fit_the_bit_mask_enter_the_grid() {
+        let options = TwoDOptions::default();
+        for input in [
+            order(1, 1, 0, &[]),
+            order(1, 1, 0, &[(1, 1, 5)]), // reduces to a single part
+            order(129, 1, 0, &[(1, 1, 129)]),
+            order(129, 1, 0, &[(1, 1, 1); MAX_PARTS + 1]),
+        ] {
+            assert!(candidate(&input, &options).is_none());
+        }
+    }
+
+    #[test]
+    fn dense_grid_stops_at_the_split_limit_before_expanding_subsets() {
+        // Duplicate unit tiles make every cut attainable on both axes.
+        // 64 * 2 * sum(floor(k / 2), k=1..64) is exactly MAX_SPLITS.
+        let square = |side| Grid::build(side, side, (1, 1), &[side + 2; 2]);
+        let grid = square(64).expect("inclusive split budget");
+        assert_eq!(grid.cuts.len(), MAX_SPLITS);
+        assert!(square(65).is_none());
+    }
+
+    #[test]
+    fn expansion_bounds_duplicate_witnesses_and_rejected_pairs() {
+        let strip = |width, copies| {
+            Grid::build(width, 1, (1, 1), &vec![3; copies]).expect("unit strip").expand()
+        };
+        // Each triple occurs three times before deduplication.
+        let (blocks, start, _) = strip(3, 51).expect("below the temporary block limit");
+        assert_eq!(blocks.len() - start, 51 * 50 * 49 / 6);
+        assert!(strip(3, 52).is_none());
+
+        // With twelve units, seven-wide strips exceed the Cartesian product
+        // budget even though very few pairs have disjoint part masks.
+        assert!(strip(6, 12).is_some());
+        assert!(strip(7, 12).is_none());
+    }
+
+    #[test]
+    fn expansion_counts_retained_children_against_the_block_limit() {
+        // The only slicing tree joins 7x5 and 4x5, stacks 11x3, then
+        // adds 6x8. Each independent choice of copies gives a distinct root.
+        let expand = |copies| {
+            let leaves: Vec<_> = [(7, 5), (4, 5), (11, 3), (6, 8)]
+                .into_iter()
+                .flat_map(|(w, h)| std::iter::repeat_n(w * 9 + h, copies))
+                .collect();
+            Grid::build(17, 8, (1, 1), &leaves).expect("slicing tree").expand()
+        };
+        let (blocks, start, _) = expand(15).expect("room for children and roots");
+        assert_eq!(blocks.len() - start, 15usize.pow(4));
+        // 16^4 roots fit on their own, but the children are still needed.
+        assert!(expand(16).is_none());
+    }
+
+    #[test]
+    fn exact_cover_backtracks_before_taking_the_bridge_between_odd_groups() {
+        // Joining 0 to 2 strands 1. The only cover uses the 2-3 bridge.
+        let masks = [0b000101, 0b000011, 0b000110, 0b001100, 0b011000, 0b101000, 0b110000];
+        let blocks = masks.map(|mask| Block { mask, children: [0; 2], offset: (0, 0) });
+        let by_part =
+            [vec![0, 1], vec![1, 2], vec![0, 2, 3], vec![3, 4, 5], vec![4, 6], vec![5, 6]];
+        let mut chosen = Vec::new();
+        assert_eq!(cover(0b111111, &blocks, &by_part, &mut chosen, &mut 100), Some(true));
+        chosen.sort_unstable();
+        assert_eq!(chosen, vec![1, 3, 6]);
+        chosen.clear();
+        assert_eq!(cover(0b111, &blocks, &by_part, &mut chosen, &mut 100), Some(false));
+        assert!(chosen.is_empty());
+    }
+
+    #[test]
     fn infeasible_inventory_and_exhaustion_never_create_a_witness() {
         let p = order(10, 10, 0, &[(6, 10, 3), (2, 10, 1)]);
         assert!(candidate(&p, &TwoDOptions::default()).is_none());

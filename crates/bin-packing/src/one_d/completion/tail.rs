@@ -179,4 +179,33 @@ mod tests {
         // Too many equivalent triples. The normal repair can still run.
         assert!(cover(&cuts(&[3; 60]), 9, 20).is_none());
     }
+
+    #[test]
+    fn cover_rejects_impossible_cardinalities_and_unsupported_inputs() {
+        assert!(cover(&[], 10, 1).is_none());
+        assert!(cover(&cuts(&[1, 1]), 2049, 1).is_none());
+        assert!(cover(&cuts(&[1; 5]), 5, 1).is_none());
+        assert!(cover(&cuts(&[1; 3]), 5, 2).is_none());
+        assert!(cover(&cuts(&[6, 6]), 10, 1).is_none());
+        // Total length fits but the longest cut cannot be paired.
+        assert!(cover(&cuts(&[2, 2, 2, 9]), 10, 2).is_none());
+    }
+
+    #[test]
+    fn search_rejects_leftovers_and_rolls_back_when_the_budget_runs_out() {
+        let catalogue = Catalogue::build(&cuts(&[2, 3, 7, 8]), 10, 0).expect("two pairs");
+        let mut out = Vec::new();
+        for (mask, bars, waste) in [(1, 0, 0), (0, 0, 1), (1, 1, 0)] {
+            assert!(!catalogue.search(mask, bars, waste, &mut 2, &mut out));
+        }
+        let extra = Catalogue::build(&cuts(&[1; 5]), 4, 0).expect("quartets");
+        assert!(!extra.search(0b11111, 1, 0, &mut 1, &mut out));
+        let mut nodes = 1;
+        assert!(!catalogue.search(15, 2, 0, &mut nodes, &mut out));
+        assert_eq!(nodes, 0);
+        assert!(out.is_empty());
+        assert!(catalogue.search(15, 2, 0, &mut 2, &mut out));
+        out.sort_unstable();
+        assert_eq!(out, [0b0110, 0b1001]);
+    }
 }

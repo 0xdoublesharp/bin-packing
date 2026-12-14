@@ -251,13 +251,13 @@ pub fn solve_2d_staged(
         }
         if let Some(child) = accepted {
             baseline = child;
-            if compare_states(&baseline, &best, options.objective).is_lt()
-                && state_valid(&problem, &baseline, true)
-            {
+            // Every accepted baseline move adds a part. All earlier baseline
+            // candidates therefore rank lower, regardless of the objective.
+            if state_valid(&problem, &baseline, true) {
                 best = baseline.clone();
             }
-        } else if let Some(demand) = baseline.remaining.iter().position(|&q| q != 0) {
-            baseline.remaining[demand] -= 1;
+        } else {
+            baseline.skip_next()?;
         }
     }
 
@@ -294,16 +294,14 @@ pub fn solve_2d_staged(
                 }
                 next.push(child);
             }
-            if let Some(demand) = state.remaining.iter().position(|&q| q != 0) {
-                if explored == options.max_states {
-                    truncated = true;
-                    break 'search;
-                }
-                explored += 1;
-                let mut child = state.clone();
-                child.remaining[demand] -= 1;
-                next.push(child);
+            if explored == options.max_states {
+                truncated = true;
+                break 'search;
             }
+            explored += 1;
+            let mut child = state.clone();
+            child.skip_next()?;
+            next.push(child);
         }
         next.sort_by(|a, b| compare_states(a, b, options.objective));
         let mut seen = BTreeSet::new();
@@ -312,9 +310,8 @@ pub fn solve_2d_staged(
             truncated = true;
             next.truncate(options.beam_width);
         }
-        if next.is_empty() {
-            break;
-        }
+        // Each depth consumes exactly one copy, so the skip successor
+        // keeps a nonempty beam unless the budget already ended the search.
         beam = next;
     }
     let result = finish(&problem, &best, explored, truncated)?;
@@ -449,6 +446,7 @@ pub fn validate_2d_staged(problem: &StagedProblem2D, solution: &StagedSolution2D
             .any(|(i, &q)| q != problem.packing.problem.demands[i].quantity - placed[i])
         || result.total_waste_area != total_waste
         || result.total_kerf_area != total_kerf
+        || !total_cost.is_finite()
         || result.total_cost != total_cost
         || result.max_usable_drop_area != max_drop
         || result.total_sum_sq_usable_drop_areas != sum_squares
@@ -832,9 +830,7 @@ fn inspect_tree(
         let continuation = matches!(&node.action, StagedAction2D::Cut { axis, .. }
             if Some(*axis) == context.axis);
         if summaries[index].parts != 0 && !continuation && (1..=2).contains(&context.stage) {
-            let Some(axis) = context.axis else {
-                return Err(invalid("missing strip axis"));
-            };
+            let axis = context.axis.ok_or_else(|| invalid("missing strip axis"))?;
             check_distance(&problem.rules, context.stage, extent(node.region, axis))?;
         }
     }
@@ -961,6 +957,17 @@ struct State {
 }
 
 impl State {
+    // Every depth consumes one copy, by placement or by skipping it.
+    fn skip_next(&mut self) -> Result<()> {
+        let next = self
+            .remaining
+            .iter_mut()
+            .find(|q| **q != 0)
+            .ok_or_else(|| invalid("search advanced past the last demand"))?;
+        *next -= 1;
+        Ok(())
+    }
+
     fn new(problem: &StagedProblem2D) -> Self {
         Self {
             bins: Vec::new(),
@@ -1003,7 +1010,8 @@ fn move_compare(a: &Movement, b: &Movement, objective: PackingObjective2D) -> Or
     let primary = match objective {
         PackingObjective2D::BinCount => count
             .then_with(|| {
-                if a.new_bin && b.new_bin { b.capacity.cmp(&a.capacity) } else { Ordering::Equal }
+                // count tied, so either both moves open a bin or neither does.
+                if a.new_bin { b.capacity.cmp(&a.capacity) } else { Ordering::Equal }
             })
             .then(price),
         PackingObjective2D::TotalCost => price.then(count),
@@ -2240,5 +2248,145 @@ mod tests {
                 assert_eq!(cut_crosses_defect(region, axis, offset, kerf, &constraints), expected);
             }
         }
+    }
+
+    #[test]
+    fn shortlist_keeps_the_highest_ranked_moves_when_late_parts_are_larger() {
+        let mut parts = vec![(2, 2, 1); 18];
+        parts.extend([(6, 6, 1), (1, 1, 1)]);
+        let mut input = problem(&parts);
+        input.rules.first_axis = FirstStageAxis2D::Any;
+        let objective = PackingObjective2D::BinCount;
+        let (choices, omitted) = movements(&input, &State::new(&input), objective);
+        assert!(omitted);
+        let result =
+            solve_2d_staged(input.clone(), StagedOptions2D { max_states: 1, ..Default::default() })
+                .expect("bounded shortlist");
+        assert!(result.search_truncated);
+        assert_eq!(choices.len(), 128);
+        assert_eq!(choices[0].demand, 18);
+        assert!(choices.iter().all(|m| m.demand != 19));
+        assert!(choices.windows(2).all(|pair| move_compare(&pair[0], &pair[1], objective).is_lt()));
+    }
+
+    #[test]
+    fn full_sheet_production_rechecks_leaf_and_source_against_current_constraints() {
+        let mut input = problem(&[(10, 10, 1)]);
+        let mut result = solve_2d_staged(input.clone(), StagedOptions2D::default()).expect("uncut");
+        let tree = &mut result.trees[0];
+        assert!(
+            matches!(inspect_tree(&input, 1, tree, true), Err(BinPackingError::InvalidSolution { reason }) if reason == "unknown source stock")
+        );
+        tree.nodes[0].action = StagedAction2D::Waste;
+        assert!(
+            matches!(validate_2d_staged(&input, &result), Err(BinPackingError::InvalidSolution { reason }) if reason == "layout metadata or placement count")
+        );
+        result.trees[0].nodes[0].action = StagedAction2D::Part { demand_index: 0, rotated: false };
+        input.packing.constraints.push(SheetConstraints2D {
+            defects: vec![super::super::constrained::Defect2D { x: 1, y: 1, width: 1, height: 1 }],
+            ..Default::default()
+        });
+        assert!(
+            matches!(validate_2d_staged(&input, &result), Err(BinPackingError::InvalidSolution { reason }) if reason == "part intersects defect or its kerf clearance")
+        );
+    }
+
+    #[test]
+    fn blade_cannot_trim_less_than_its_kerf() {
+        let mut input = problem(&[(9, 10, 1)]);
+        input.packing.problem.sheets[0].kerf = 2;
+        let result = solve_2d_staged(input.clone(), StagedOptions2D::default()).expect("partial");
+        assert_eq!(result.unplaced_quantities, [1]);
+        input.packing.problem.demands[0].width = 8;
+        let result = solve_2d_staged(input, StagedOptions2D::default()).expect("exact trim");
+        assert_eq!(result.unplaced_quantities, [0]);
+        assert_eq!(result.solution.total_kerf_area, 20);
+    }
+
+    #[test]
+    fn repeated_sheet_costs_must_stay_finite_even_if_the_product_fits() {
+        let mut input = problem(&[(10, 10, 11)]);
+        // Multiplication rounds just once. Eleven successive additions
+        // accumulate enough rounding error to overflow on the last sheet.
+        input.packing.problem.sheets[0].cost = f64::MAX / 11.0;
+        validate_problem(&input).expect("finite cost times quantity");
+        let options = StagedOptions2D { max_states: 0, ..Default::default() };
+        assert!(matches!(solve_2d_staged(input, options),
+            Err(BinPackingError::InvalidSolution { reason })
+            if reason == "production sequence, unplaced source counts or aggregate totals"));
+    }
+
+    #[test]
+    fn non_exact_finishing_pass_cannot_cut_off_two_scraps() {
+        let mut input = problem(&[(10, 6, 1)]);
+        input.rules.max_stages = Some(1);
+        input.rules.cut_type = StagedCutType2D::NonExact;
+        let mut result =
+            solve_2d_staged(input.clone(), StagedOptions2D::default()).expect("one trim");
+        validate_2d_staged(&input, &result).expect("one productive finishing cut");
+        let tree = &mut result.trees[0];
+        let waste =
+            tree.nodes.iter().position(|n| n.action == StagedAction2D::Waste).expect("scrap");
+        let axis = StagedAxis2D::Horizontal;
+        let regions = partition(tree.nodes[waste].region, axis, 2, 0).expect("split scrap");
+        tree.nodes[waste].action = StagedAction2D::Cut { axis, offset: 2, children: vec![3, 4] };
+        tree.nodes.extend(
+            regions
+                .into_iter()
+                .map(|region| StagedNode2D { region, action: StagedAction2D::Waste }),
+        );
+        assert!(matches!(inspect_tree(&input, 0, tree, true),
+            Err(BinPackingError::InvalidSolution { reason }) if reason == "effective cutting-stage limit exceeded"));
+        input.rules.max_stages = Some(2);
+        assert!(inspect_tree(&input, 0, tree, true).is_ok());
+        input.rules.max_stages = Some(1);
+        for node in &mut tree.nodes {
+            if matches!(node.action, StagedAction2D::Part { .. }) {
+                node.action = StagedAction2D::Waste;
+            }
+        }
+        assert!(matches!(inspect_tree(&input, 0, tree, true),
+            Err(BinPackingError::InvalidSolution { reason }) if reason == "effective cutting-stage limit exceeded"));
+    }
+
+    #[test]
+    fn budget_can_end_before_the_next_movement_and_before_the_skip() {
+        let input = problem(&[(4, 5, 2)]);
+        for max_states in [1, 2] {
+            let result = solve_2d_staged(
+                input.clone(),
+                StagedOptions2D { max_states, ..Default::default() },
+            )
+            .expect("bounded");
+            assert_eq!(result.explored_states, max_states);
+            assert!(result.search_truncated);
+            validate_2d_staged(&input, &result).expect("complete baseline");
+        }
+        let mut state = State::new(&input);
+        state.skip_next().expect("copy 1");
+        state.skip_next().expect("copy 2");
+        assert!(state.skip_next().is_err());
+    }
+    #[test]
+    fn defect_before_the_strip_does_not_intersect_a_later_blade() {
+        let region = StagedRegion2D { x: 3, y: 3, width: 7, height: 7 };
+        for (x, y) in [(5, 0), (3, 3)] {
+            let c = SheetConstraints2D {
+                defects: vec![super::super::constrained::Defect2D { x, y, width: 2, height: 2 }],
+                ..Default::default()
+            };
+            assert!(!cut_crosses_defect(region, StagedAxis2D::Vertical, 2, 1, &c));
+        }
+    }
+    #[test]
+    fn homogeneous_restrictions_apply_only_to_terminal_strips() {
+        let mut p = problem(&[(5, 9, 2)]);
+        p.rules.cut_type = StagedCutType2D::Homogeneous;
+        let result = solve_2d_staged(p.clone(), Default::default()).expect("two strips");
+        assert_eq!(result.solution.sheet_count, 1);
+        p.rules.minimum_waste_length = 2;
+        assert!(
+            matches!(validate_2d_staged(&p,&result),Err(BinPackingError::InvalidSolution{reason}) if reason=="terminal waste is below minimum waste length")
+        );
     }
 }

@@ -215,7 +215,7 @@ fn delivery_pair(
     b: &StackColumn3D,
     group_b: u32,
 ) -> bool {
-    if group_a == group_b || mode == UnloadingConstraint3D::None {
+    if group_a == group_b {
         return true;
     }
     let (early, late) = if group_a < group_b { (a, b) } else { (b, a) };

@@ -374,7 +374,8 @@ pub(super) fn projected_fresh_sheet_fit_count(
             .enumerate()
             .flat_map(|(shelf_index, shelf)| {
                 item.orientations_on(sheet).filter_map(move |(width, height, _)| {
-                    let gap = if shelf.used_width == 0 { 0 } else { sheet.kerf };
+                    // Every projected shelf already contains a positive-width part.
+                    let gap = sheet.kerf;
                     (height <= shelf.height
                         && shelf.used_width.saturating_add(gap).saturating_add(width) <= eff_w)
                         .then(|| {
@@ -385,16 +386,11 @@ pub(super) fn projected_fresh_sheet_fit_count(
                         })
                 })
             })
-            .min_by(|left, right| {
-                left.2
-                    .cmp(&right.2)
-                    .then_with(|| left.3.cmp(&right.3))
-                    .then_with(|| left.0.cmp(&right.0))
-            });
+            .min_by_key(|&(index, _, remaining, height)| (remaining, height, index));
 
         if let Some((shelf_index, width, _, _)) = existing {
             let shelf = &mut shelves[shelf_index];
-            let gap = if shelf.used_width == 0 { 0 } else { sheet.kerf };
+            let gap = sheet.kerf;
             shelf.used_width = shelf.used_width.saturating_add(gap).saturating_add(width);
             count = count.saturating_add(1);
             last_failed = None;
@@ -402,22 +398,15 @@ pub(super) fn projected_fresh_sheet_fit_count(
         }
 
         let base_y = shelves.last().map(|shelf| shelf.y.saturating_add(shelf.height)).unwrap_or(0);
-        let gap = if base_y == 0 { 0 } else { sheet.kerf };
-        let y = base_y.saturating_add(gap);
+        let y = base_y.saturating_add(sheet.kerf);
+        // Both orientations start at the same height. Choosing the wider
+        // one minimizes leftover width, and squares have a single orientation.
         let new_shelf = item
             .orientations_on(sheet)
             .filter(|(_, height, _)| y.saturating_add(*height) <= eff_h)
-            .map(|(width, height, _)| {
-                (width, height, eff_w.saturating_sub(width), y.saturating_add(height))
-            })
-            .min_by(|left, right| {
-                left.2
-                    .cmp(&right.2)
-                    .then_with(|| left.1.cmp(&right.1))
-                    .then_with(|| left.3.cmp(&right.3))
-            });
+            .max_by_key(|&(width, _, _)| width);
 
-        if let Some((width, height, _, _)) = new_shelf {
+        if let Some((width, height, _)) = new_shelf {
             shelves.push(ShelfProjection { y, height, used_width: width });
             count = count.saturating_add(1);
             last_failed = None;
@@ -1840,5 +1829,22 @@ mod tests {
         // Part A contributes 24*10 = 240. Part B's on-sheet portion is
         // 23*10 = 230 (x=25..48 clipped from x=25..49). Sum = 470.
         assert_eq!(layout.used_area, 470);
+    }
+
+    #[test]
+    fn projections_reject_an_oversize_anchor_and_consider_both_orientations() {
+        let mut p = sample_problem();
+        p.sheets.push(Sheet2D { name: "alternate".into(), ..p.sheets[0].clone() });
+        let s = &p.sheets[0];
+        let items = p.expanded_items();
+        assert_eq!(projected_fresh_sheet_fit_count(&p, s, 11, 2, &items), 0);
+        assert_eq!(projected_fresh_sheet_fit_count(&p, s, 2, 9, &items), 0);
+        assert_eq!(projected_fresh_sheet_fit_count(&p, s, 10, 3, &items), 4);
+        p.demands[0].height = 11;
+        assert!(p.ensure_feasible_demands().is_err());
+        p.sheets[0].cost = f64::INFINITY;
+        assert!(
+            matches!(p.validate_source(true),Err(BinPackingError::InvalidInput(reason)) if reason.contains("finite"))
+        );
     }
 }

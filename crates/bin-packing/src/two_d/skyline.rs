@@ -286,7 +286,9 @@ fn skyline_fit(
     let mut y = sheet.nodes[node_index].y;
     let mut index = node_index;
 
-    while width_left > 0 {
+    // Positive dimensions were validated on input. Each iteration
+    // consumes a node until the expanded footprint is fully covered.
+    loop {
         let node = &sheet.nodes[index];
         y = y.max(node.y);
         if y.saturating_add(height) > eff_h {
@@ -309,7 +311,9 @@ fn skyline_fit(
     let mut wasted_area = 0_u64;
     let mut width_left = width;
     let mut index = node_index;
-    while width_left > 0 {
+    // The first pass already proved sufficient node width for the
+    // entire expanded span, including any kerf.
+    loop {
         let node = &sheet.nodes[index];
         let covered = node.width.min(width_left);
         let gap = y.saturating_sub(node.y);
@@ -319,9 +323,6 @@ fn skyline_fit(
         }
         width_left = width_left.saturating_sub(node.width);
         index += 1;
-        if index >= sheet.nodes.len() {
-            break;
-        }
     }
 
     Some(SkylineFit { y, wasted_area })

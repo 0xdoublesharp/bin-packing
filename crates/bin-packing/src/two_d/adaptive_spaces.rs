@@ -205,8 +205,9 @@ impl SlicingTree2D {
 
     #[inline(always)]
     fn is_live(&self, h: HotNode2D) -> bool {
-        (h.aw - h.w >= self.min_w && h.ah >= self.min_h)
-            || (h.ah - h.h >= self.min_h && h.aw >= self.min_w)
+        // A node already contains a part, so both available spans are
+        // at least the corresponding minimum. Only slack can rule it out.
+        h.aw - h.w >= self.min_w || h.ah - h.h >= self.min_h
     }
 
     #[inline(always)]
@@ -221,11 +222,8 @@ impl SlicingTree2D {
     fn live_kill_if_dead(&mut self, v: u32) {
         let pos = self.meta[v as usize].live_pos;
         if pos != NO_NODE && !self.is_live(self.hot[v as usize]) {
-            let last = self.live.pop();
-            if let Some(moved) = last
-                && (pos as usize) < self.live.len()
-            {
-                self.live[pos as usize] = moved;
+            self.live.swap_remove(pos as usize);
+            if let Some(&moved) = self.live.get(pos as usize) {
                 self.meta[moved as usize].live_pos = pos;
             }
             self.meta[v as usize].live_pos = NO_NODE;
@@ -330,10 +328,9 @@ impl SlicingTree2D {
         }
 
         while let Some((v, naw, nah)) = self.stack.pop() {
-            let hv = self.hot[v as usize];
-            if hv.aw == naw && hv.ah == nah {
-                continue;
-            }
+            // The initial push loses one positive part span. Siblings
+            // are pushed only on growth, and their descendants inherit
+            // that exact reduction since their own sizes did not change.
             self.hot[v as usize].aw = naw;
             self.hot[v as usize].ah = nah;
             self.live_kill_if_dead(v);
@@ -388,8 +385,6 @@ struct SwarsMaxRects {
     fragments: Vec<FreeRect>,
     min_w: u32,
     min_h: u32,
-    cap_area: u64,
-    used_area: u64,
     max_w: u32,
     max_h: u32,
     max_area: u64,
@@ -403,8 +398,6 @@ impl SwarsMaxRects {
             fragments: Vec::with_capacity(64),
             min_w,
             min_h,
-            cap_area: 0,
-            used_area: 0,
             max_w: 0,
             max_h: 0,
             max_area: 0,
@@ -414,21 +407,16 @@ impl SwarsMaxRects {
     fn reset(&mut self, cap_w: u32, cap_h: u32) {
         self.free.clear();
         self.free.push(FreeRect::new(Rect { x: 0, y: 0, width: cap_w, height: cap_h }));
-        self.cap_area = area_u64(cap_w, cap_h);
-        self.used_area = 0;
         self.max_w = cap_w;
         self.max_h = cap_h;
-        self.max_area = self.cap_area;
-    }
-
-    #[inline(always)]
-    fn free_area(&self) -> u64 {
-        self.cap_area.saturating_sub(self.used_area)
+        self.max_area = area_u64(cap_w, cap_h);
     }
 
     #[inline(always)]
     fn can_fit_shape(&self, sh: &Shape) -> bool {
-        if sh.area > self.max_area || sh.area > self.free_area() {
+        // Every surviving rectangle is wholly free, so its area also
+        // bounds a fitting part more tightly than the total free area.
+        if sh.area > self.max_area {
             return false;
         }
         sh.orients[..sh.orient_count]
@@ -439,7 +427,6 @@ impl SwarsMaxRects {
     /// Partitioned maximal-rectangle subtraction with 4-lane SWAR `u128` dominance.
     /// Zero heap allocations per cut.
     fn cut(&mut self, used: Rect, budget: &mut usize) -> Option<()> {
-        self.used_area = self.used_area.saturating_add(area_u64(used.width, used.height));
         self.unchanged.clear();
         self.fragments.clear();
         let dual = pack_rect_overlap_dual(used);
@@ -786,11 +773,7 @@ fn scan_tree_guill<const RULE: u8, const BLINK: bool>(
                 let cs = node.h.abs_diff(ph);
                 let len = if ph < node.h { pw } else { node.w };
                 let (k1, k2) = score_guill::<RULE>(rem, cs, len, ph);
-                if k1 < b1
-                    || (k1 == b1
-                        && (k2 < b2
-                            || (k2 == b2 && (si < best_si || (si == best_si && vi < best_vi)))))
-                {
+                if (k1, k2, si, vi) < (b1, b2, best_si, best_vi) {
                     b1 = k1;
                     b2 = k2;
                     best_si = si;
@@ -806,11 +789,7 @@ fn scan_tree_guill<const RULE: u8, const BLINK: bool>(
                 let cs = node.w.abs_diff(pw);
                 let len = if pw < node.w { ph } else { node.h };
                 let (k1, k2) = score_guill::<RULE>(rem, cs, len, pw);
-                if k1 < b1
-                    || (k1 == b1
-                        && (k2 < b2
-                            || (k2 == b2 && (si < best_si || (si == best_si && vi < best_vi)))))
-                {
+                if (k1, k2, si, vi) < (b1, b2, best_si, best_vi) {
                     b1 = k1;
                     b2 = k2;
                     best_si = si;
@@ -864,7 +843,7 @@ fn try_insert(
                 for &(pw, ph, rot) in orients {
                     let k1 = u64::MAX - 2;
                     let k2 = u64::from((cap_w - pw).min(cap_h - ph));
-                    if best.as_ref().is_none_or(|b| k1 < b.k1 || (k1 == b.k1 && k2 < b.k2)) {
+                    if best.as_ref().is_none_or(|b| (k1, k2) < (b.k1, b.k2)) {
                         best = Some(GuillBest { k1, k2, si, vi: NO_NODE, ax: 0, pw, ph, rot });
                     }
                 }
@@ -1027,7 +1006,7 @@ fn recreate_k_maxrects(
         let mut best: Option<MaxRectsBest> = None;
         let mut tried_empty = false;
         for (si, sheet) in sheets.iter().take(k).enumerate() {
-            if sheet.used_area == 0 {
+            if st.out[si].is_empty() {
                 if tried_empty {
                     continue;
                 }
@@ -1225,7 +1204,8 @@ pub(super) fn fast_slicing_seed(
                 active_trees += 1;
             }
         }
-        if ok && active_trees < best_len {
+        // Opening a tree already stopped the attempt before reaching best_len.
+        if ok {
             best_len = active_trees;
             let mut bins = Vec::with_capacity(active_trees);
             for t in trees.iter_mut().take(active_trees) {
@@ -1367,7 +1347,7 @@ fn goal_driven_rr_2d(
 ) -> (Option<MaterializedSheets>, usize, usize) {
     let Rr2DConfig { kerf, shapes, lower, guillotine, probe_budget, .. } = *cfg;
     let start_sheets = seed_layouts.len();
-    if start_sheets <= lower || start_sheets < 2 {
+    if start_sheets <= lower.max(1) {
         return (None, 0, 0);
     }
 
@@ -1422,11 +1402,11 @@ fn goal_driven_rr_2d(
             break;
         }
         if pool.is_empty() {
-            if cur.len() < best_count {
-                best_count = cur.len();
-                best_sheets = Some(cur.iter().map(|s| s.data.clone()).collect());
-            }
-            if best_count <= lower || cur.len() <= 1 {
+            // We removed one sheet before this round and rebuilding never
+            // creates another, so every complete repair improves the count.
+            best_count = cur.len();
+            best_sheets = Some(cur.iter().map(|s| s.data.clone()).collect());
+            if best_count <= lower.max(1) {
                 break;
             }
             let Some(m) = cur.iter().enumerate().min_by_key(|&(_, s)| s.used).map(|(i, _)| i)
@@ -1682,7 +1662,7 @@ fn challenge(
 
     let probe_budget =
         if options.guillotine_required { MAX_RR_PROBES_GUILL } else { MAX_RR_PROBES_FREE };
-    let final_layouts = if seed_layouts.len() > lower {
+    let repaired = if seed_layouts.len() > lower {
         let cfg = Rr2DConfig {
             cap_w,
             cap_h,
@@ -1715,16 +1695,13 @@ fn challenge(
         };
         iterations += rr_iters;
         explored += rr_probes;
-        match rr_best {
-            Some(better) => better,
-            None if already_better => seed_layouts,
-            None => return None,
-        }
-    } else if already_better {
-        seed_layouts
+        rr_best
     } else {
-        return None;
+        None
     };
+    // A fresh seed may be an improvement in its own right. A seed
+    // copied from the incumbent may only be returned after repair.
+    let final_layouts = repaired.or_else(|| already_better.then_some(seed_layouts))?;
 
     if sheet.quantity.is_some_and(|q| final_layouts.len() > q) {
         return None;
@@ -2262,5 +2239,269 @@ mod tests {
                 assert_eq!(sums.fits(gap), gap == 0 || (cap == 127 && gap <= 127));
             }
         }
+    }
+
+    fn panel_job(width: u32, height: u32, quantity: usize) -> TwoDProblem {
+        TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "board".into(),
+                width: 10,
+                height: 8,
+                cost: 1.0,
+                kerf: 0,
+                quantity: None,
+                edge_kerf_relief: false,
+            }],
+            demands: vec![RectDemand2D {
+                name: "panel".into(),
+                width,
+                height,
+                quantity,
+                can_rotate: true,
+            }],
+        }
+    }
+
+    #[test]
+    fn rotated_seed_rows_respect_repeated_labels_and_inventory() {
+        let mut problem = panel_job(4, 10, 1);
+        problem.demands.push(problem.demands[0].clone());
+        let opts = TwoDOptions::default();
+        let mut seed = fast_slicing_seed(&problem, &opts).expect("two rotated parts");
+        assert_eq!(extract_sheet_rows(&problem, &seed), Some(vec![vec![0, 1]]));
+        problem.demands[0].can_rotate = false;
+        assert!(extract_sheet_rows(&problem, &seed).is_none());
+        problem.demands[0].can_rotate = true;
+        seed.layouts[0].placements.pop().expect("second part");
+        assert!(extract_sheet_rows(&problem, &seed).is_none());
+        seed.unplaced.push(problem.demands[0].clone());
+        assert!(extract_sheet_rows(&problem, &seed).is_none());
+        let better =
+            challenger(&problem, &opts, Some(&seed), &(1, vec![])).expect("complete repair");
+        assert!(better.unplaced.is_empty());
+        assert_eq!(extract_sheet_rows(&problem, &better), Some(vec![vec![0, 1]]));
+    }
+
+    #[test]
+    fn niche_skyline_distinguishes_short_material_from_short_probe_budget() {
+        let problem = panel_job(10, 8, 2);
+        let (shapes, gx, gy) = fitting_shapes(&problem, 0, 10, 8).expect("full board");
+        let ctx = NicheCtx { shapes: &shapes, cap_w: 10, cap_h: 8, gx, gy };
+        let mut budget = 1;
+        let (bins, stranded) =
+            pack_niche_skyline(&ctx, &[2], 1, &[0], 0, false, &mut budget).expect("material bound");
+        assert!(bins.is_none() && stranded.is_empty());
+        assert_eq!(budget, 1);
+        assert!(pack_niche_skyline(&ctx, &[2], 2, &[0], 0, false, &mut budget).is_none());
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn refinement_filters_jobs_outside_its_scope_and_can_remove_multiple_sheets() {
+        for (guillotine, copies, per_sheet, expected) in [
+            (true, 10, 10, None),
+            (true, 129, 50, None),
+            (false, 20, 8, None),
+            (true, 20, 8, Some(1)),
+        ] {
+            let p = panel_job(1, 1, copies);
+            let (shapes, min_w, min_h) = fitting_shapes(&p, 0, 10, 8).expect("unit squares");
+            let cfg = Rr2DConfig {
+                cap_w: 10,
+                cap_h: 8,
+                kerf: 0,
+                min_w,
+                min_h,
+                shapes: &shapes,
+                lower: 1,
+                guillotine,
+                probe_budget: 10000,
+            };
+            let rows: Vec<_> =
+                vec![0; copies].chunks(per_sheet).map(|sheet| sheet.to_vec()).collect();
+            let seed = materialize_placements(
+                &p,
+                0,
+                rows.iter()
+                    .map(|rows| {
+                        (0..rows.len() as u32)
+                            .map(|i| Placed {
+                                row: 0,
+                                x: i % 10,
+                                y: i / 10,
+                                w: 1,
+                                h: 1,
+                                rotated: false,
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            );
+            let (result, iterations, probes) = refinement::repair(&p, 7, &cfg, &seed, &rows);
+            assert_eq!(result.as_ref().map(Vec::len), expected);
+            if let Some(layouts) = result {
+                assert_eq!(layouts[0].1.len(), copies);
+                assert!(iterations > 0 && probes > 0);
+            } else {
+                assert_eq!((iterations, probes), (0, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn scratch_geometry_can_be_reused_after_clear_and_cut_exhaustion() {
+        let mut tree = SlicingTree2D::new(10, 8, 2, 2);
+        tree.insert(NO_NODE, 0, 0, 2, 2, false);
+        tree.clear();
+        let mut placed = Vec::new();
+        tree.emit(&mut placed);
+        assert!(placed.is_empty());
+        let p = panel_job(2, 2, 2);
+        let (shapes, min_w, min_h) = fitting_shapes(&p, 0, 10, 8).expect("squares");
+        let sums = axis_sums(&shapes, &[2], 512, 512, 2, 2);
+        assert!(sums.iter().all(|s| s.fits(0) && !s.fits(2)));
+        let cfg = Rr2DConfig {
+            cap_w: 10,
+            cap_h: 8,
+            min_w,
+            min_h,
+            kerf: 0,
+            shapes: &shapes,
+            lower: 1,
+            guillotine: false,
+            probe_budget: 1,
+        };
+        let mv = RrMove { k: 1, rule: 0, blink: false };
+        let mut state =
+            RrScratch { out: vec![], left: vec![], rng: SmallRng::seed_from_u64(0), budget: 1 };
+        let mut sheets = vec![];
+        assert!(matches!(
+            recreate_k_maxrects(&mut sheets, &cfg, &[0], mv, 0, &mut state),
+            RebuildOutcome::BudgetExhausted
+        ));
+        assert_eq!(state.budget, 0);
+        state.budget = 8;
+        assert!(matches!(
+            recreate_k_maxrects(&mut sheets, &cfg, &[0, 0], mv, 0, &mut state),
+            RebuildOutcome::Accepted(0)
+        ));
+        assert_eq!(state.out[0].len(), 2);
+    }
+
+    #[test]
+    fn niche_search_preserves_complete_layout_when_the_bound_is_too_low() {
+        let opts = TwoDOptions { guillotine_required: false, ..Default::default() };
+        let mut p = panel_job(10, 8, 2);
+        let result = challenger(&p, &opts, None, &(1, vec![])).expect("two full panels");
+        validate_solution(&p, &result).expect("complete");
+        assert_eq!(result.sheet_count, 2);
+        let mut malformed = result.clone();
+        malformed.layouts[0].placements[0].name = "other".into();
+        let slicing = TwoDOptions { guillotine_required: true, ..Default::default() };
+        assert!(challenger(&p, &slicing, Some(&malformed), &(1, vec![])).is_none());
+        assert!(challenger(&p, &slicing, None, &(1, vec![])).is_none());
+        p.demands[0].width = 11;
+        assert!(fitting_shapes(&p, 0, 10, 8).is_none());
+        p = panel_job(1, 1, 65);
+        let tiled = challenger(&p, &opts, None, &(1, vec![])).expect("beyond contour limit");
+        validate_solution(&p, &tiled).expect("skyline coverage");
+        p.demands =
+            vec![RectDemand2D { quantity: 1, ..p.demands[0].clone() }; MAX_NICHE_DEMANDS + 1];
+        assert!(challenger(&p, &opts, None, &(6, vec![])).is_none());
+    }
+
+    #[test]
+    fn repair_does_not_charge_a_sheet_outside_current_inventory() {
+        let mut p = panel_job(5, 8, 4);
+        p.demands[0].can_rotate = false;
+        p.sheets[0].quantity = Some(1);
+        let seed = TwoDSolution::from_layouts(
+            "split",
+            true,
+            &p.sheets,
+            vec![
+                (
+                    0,
+                    vec![Placement2D {
+                        name: "panel".into(),
+                        width: 5,
+                        height: 8,
+                        x: 0,
+                        y: 0,
+                        rotated: false
+                    }]
+                );
+                4
+            ],
+            vec![],
+            SolverMetrics2D { iterations: 0, explored_states: 0, notes: vec![] },
+            0,
+        )
+        .expect("initial allocation");
+        let opts = TwoDOptions { guillotine_required: true, ..Default::default() };
+        let guide = (1, vec![]);
+        assert!(challenger(&p, &opts, Some(&seed), &guide).is_none());
+        p.sheets[0].quantity = Some(2);
+        let repaired = challenger(&p, &opts, Some(&seed), &guide).expect("two complete sheets");
+        assert_eq!(repaired.sheet_count, 2);
+        validate_solution(&p, &repaired).expect("valid inventory");
+    }
+
+    #[test]
+    fn repair_commits_a_complete_last_move_but_never_an_interrupted_rebuild() {
+        let attempt = RepairAttempt { seed: 4, half_runs: 2, margin: 0 };
+        for (side, copies, probes, lower, expected) in [
+            (1, 2, 256, 2, false),
+            (1, 2, 255, 1, false),
+            (1, 2, 256, 1, true),
+            (20, 400, 256, 1, false),
+        ] {
+            let mut p = panel_job(1, 1, copies);
+            p.sheets[0].width = side.max(2);
+            p.sheets[0].height = side;
+            let (shapes, min_w, min_h) = fitting_shapes(&p, 0, side.max(2), side).expect("unit");
+            let cfg = Rr2DConfig {
+                cap_w: side.max(2),
+                cap_h: side,
+                min_w,
+                min_h,
+                kerf: 0,
+                shapes: &shapes,
+                lower,
+                guillotine: true,
+                probe_budget: probes,
+            };
+            let rows = vec![vec![0; copies / 2]; 2];
+            let parts = (0..copies as u32 / 2)
+                .map(|i| Placed {
+                    row: 0,
+                    x: i % cfg.cap_w,
+                    y: i / cfg.cap_w,
+                    w: 1,
+                    h: 1,
+                    rotated: false,
+                })
+                .collect();
+            let layout = materialize_placements(&p, 0, vec![parts; 2]);
+            let (result, it, spent) = goal_driven_rr_2d(&p, attempt, &cfg, &layout, rows);
+            assert_eq!(result.is_some(), expected);
+            if let Some(bins) = result {
+                assert_eq!(bins.len(), 1);
+                assert_eq!(bins[0].1.len(), copies);
+            }
+            assert!(spent <= probes);
+            assert_eq!(it, usize::from(probes >= 256 && lower == 1));
+        }
+    }
+
+    #[test]
+    fn repeated_maximal_spaces_have_one_representative_after_a_cut() {
+        let mut sheet = SwarsMaxRects::new(1, 1);
+        sheet.reset(8, 8);
+        sheet.free.push(sheet.free[0]);
+        sheet.cut(Rect { x: 5, y: 0, width: 3, height: 8 }, &mut 8).expect("budget");
+        assert_eq!(sheet.free.len(), 1);
+        assert_eq!(sheet.free[0].rect, Rect { x: 0, y: 0, width: 5, height: 8 });
+        assert_eq!(sheet.max_area, 40);
     }
 }

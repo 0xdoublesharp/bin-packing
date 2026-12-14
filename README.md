@@ -52,12 +52,12 @@ at `(x, y)`. Indices distinguish rows with repeated names.
 ## Formal verification and coverage
 
 [![Coverage](https://github.com/0xdoublesharp/bin-packing/actions/workflows/coverage.yml/badge.svg)](.github/workflows/coverage.yml)
-[![Rust coverage](https://img.shields.io/badge/Rust_0.8.1-97.65%25_lines_%C2%B7_91.31%25_branches-brightgreen)](scripts/check-coverage.py)
+[![Rust coverage](https://img.shields.io/badge/Rust_0.8.1-99.52%25_lines_%C2%B7_99.30%25_branches-brightgreen)](scripts/check-coverage.py)
 [![Lean](https://img.shields.io/badge/proofs-Lean-6554a4)](proofs)
 
 Lean checks layout certificates and selected Rust calculations for bounds,
-trim, and area. Heuristics can be suboptimal. CI requires 97% line and 90%
-branch coverage of production Rust.
+trim, and area. Heuristics can be suboptimal. CI requires 99.1% line and
+branch coverage in production Rust.
 
 ## Material use and solve time
 

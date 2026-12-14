@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use rand::{SeedableRng, rngs::SmallRng, seq::SliceRandom};
 
-use super::common::{build_solution, placement_feasible, placements_overlap, volume_u64};
+use super::common::{build_solution, placement_feasible, volume_u64};
 use super::extreme_points::{BinState, ExtremePointsScoring, try_place_into_bin};
 use super::model::{
     Bin3D, BoxDemand3D, ItemInstance3D, Placement3D, Rotation3D, RotationMask3D, SolverMetrics3D,
@@ -97,7 +97,7 @@ fn improve_passes(
             .or_else(|| {
                 if equal_prices { None } else { try_swap_once(&mut working, problem, current) }
             })
-            .or_else(|| try_bin_elimination(&mut working, problem, current));
+            .or_else(|| try_bin_elimination(&mut working, problem));
         let Some(snapshot) = next else { break };
         best = Some(snapshot);
     }
@@ -501,11 +501,9 @@ fn assign_source(
     assigned: &mut [(usize, &Placement3D)],
     seen: &mut u8,
 ) -> Option<usize> {
-    let bit = 1 << p.rotation.bit();
-    if *seen & bit != 0 {
-        return None;
-    }
-    *seen |= bit;
+    // The initial search starts with an empty set. Recursive calls below
+    // select only unvisited rotations, so each step marks a new rotation.
+    *seen |= 1 << p.rotation.bit();
     if let Some(i) = rows
         .iter()
         .enumerate()
@@ -565,13 +563,15 @@ fn candidate_extreme_points(placements: &[Placement3D], bin: &Bin3D) -> Vec<(u32
         let x_end = placement.x.saturating_add(placement.width);
         let y_end = placement.y.saturating_add(placement.height);
         let z_end = placement.z.saturating_add(placement.depth);
-        if x_end <= bin.width {
+        // A box has positive extents, so a point on a far face
+        // cannot anchor a feasible move.
+        if x_end < bin.width {
             eps.insert((x_end, placement.y, placement.z));
         }
-        if y_end <= bin.height {
+        if y_end < bin.height {
             eps.insert((placement.x, y_end, placement.z));
         }
-        if z_end <= bin.depth {
+        if z_end < bin.depth {
             eps.insert((placement.x, placement.y, z_end));
         }
     }
@@ -737,12 +737,8 @@ fn try_apply_swap(
             ) {
                 continue;
             }
-            // Double-check the two new placements don't collide with
-            // each other in their respective bins (the
-            // placements_in_bin_excluding snapshot already excluded
-            // the outgoing item, so this is just overlap with the
-            // rest). Redundantly guard with placements_overlap to
-            // future-proof against any `placement_feasible` tweak.
+            // Each feasibility check already tested the incoming item
+            // against every placement left in its destination bin.
             let new_a = Placement3D {
                 name: item_b.name.clone(),
                 x: anchor_a.0,
@@ -763,12 +759,6 @@ fn try_apply_swap(
                 depth: d_a,
                 rotation: rot_a_into_b,
             };
-            if others_a.iter().any(|other| placements_overlap(&new_a, other)) {
-                continue;
-            }
-            if others_b.iter().any(|other| placements_overlap(&new_b, other)) {
-                continue;
-            }
             let mut trial = working.clone();
             trial.bins[bin_a].items[ia] = WorkingItem {
                 demand_index: item_b.demand_index,
@@ -799,19 +789,13 @@ fn try_apply_swap(
     None
 }
 
-/// Attempt to empty the bin with the smallest `used_volume` by
-/// relocating every item in it to some other bin. Returns the rebuilt
-/// snapshot iff the bin was successfully removed from `working` *and*
-/// the new configuration strictly improves `current_best`.
+/// Empty the least-used bin by relocating every item. The calling pass
+/// has at least two bins. A successful evacuation preserves every demand
+/// and strictly reduces the bin count, so it always improves the incumbent.
 fn try_bin_elimination(
     working: &mut WorkingState,
     problem: &ThreeDProblem,
-    current_best: &ThreeDSolution,
 ) -> Option<ThreeDSolution> {
-    if working.bins.len() < 2 {
-        return None;
-    }
-
     // Pick the bin with the smallest total placement volume.
     let target = working
         .bins
@@ -846,12 +830,8 @@ fn try_bin_elimination(
     // All items moved — remove the now-empty target bin.
     trial.bins.swap_remove(target_bin);
     let snapshot = trial.to_solution(problem)?;
-    if snapshot.is_better_than(current_best) {
-        *working = trial;
-        Some(snapshot)
-    } else {
-        None
-    }
+    *working = trial;
+    Some(snapshot)
 }
 
 /// Find any feasible `(destination bin, extreme point, rotation)` for
@@ -1708,5 +1688,155 @@ mod tests {
             WorkingState::from_solution(&solution, &problem).expect("working state should build");
         let item = &working.bins[0].items[0];
         assert_eq!((item.original_w, item.original_h, item.original_d), (1, 3, 1));
+    }
+
+    #[test]
+    fn mixed_prices_allow_a_swap_when_no_single_item_can_move() {
+        let mut problem = joint_repair_problem();
+        let expensive = (1u64 << 53) as f64;
+        problem.bins[0].width = 8;
+        problem.bins.push(Bin3D {
+            name: "premium".into(),
+            cost: expensive,
+            ..problem.bins[0].clone()
+        });
+        problem.demands.truncate(3);
+        for (demand, width) in problem.demands.iter_mut().zip([8, 7, 6]) {
+            demand.width = width;
+        }
+        let seed = build_solution(
+            "fixture",
+            &problem.bins,
+            vec![
+                (0, vec![strip_placement("same", 0, 8)]),
+                (0, vec![strip_placement("same", 0, 7)]),
+                (1, vec![strip_placement("same", 0, 6)]),
+            ],
+            vec![],
+            SolverMetrics3D::default(),
+            false,
+        )
+        .expect("seed");
+        let (candidate, _) = improve_passes(&seed, &problem, 1);
+        let swapped = candidate.expect("swap the widest item into premium stock");
+        assert_eq!(swapped.layouts[0].bin_name, "premium");
+        assert_eq!(swapped.total_cost, expensive);
+        assert_eq!(seed.total_cost, expensive + 2.0);
+        assert_joint_geometry(&problem, &swapped);
+    }
+
+    #[test]
+    fn failed_rotation_reassignment_keeps_the_incumbent() {
+        let mut p = trivial_problem();
+        let first = solve_first_fit_decreasing_volume(&p, &options_with_seed(0)).expect("first");
+        let a = first.layouts[0].placements[0].clone();
+        let b = Placement3D { rotation: Rotation3D::Zyx, ..a.clone() };
+        let seed = build_solution(
+            "fixture",
+            &p.bins,
+            vec![(0, vec![a]), (0, vec![b])],
+            vec![],
+            SolverMetrics3D::default(),
+            false,
+        )
+        .expect("two sparse layouts");
+        // Both placements need the same row, even though their rotations differ.
+        let mut other = p.demands[0].clone();
+        other.name = "other".into();
+        p.demands.push(other);
+        assert!(WorkingState::from_solution(&seed, &p).is_none());
+        assert_eq!(improve_passes(&seed, &p, 1), (None, 0));
+        assert_eq!(repair_target_bins(seed.clone(), &p, &options_with_seed(0)), seed);
+    }
+
+    #[test]
+    fn extreme_points_skip_faces_flush_with_the_container() {
+        let bin = &trivial_problem().bins[0];
+        let mut item = strip_placement("a", 9, 1);
+        item.y = 9;
+        item.z = 9;
+        assert_eq!(candidate_extreme_points(&[item], bin), [(0, 0, 0)]);
+    }
+
+    #[test]
+    fn repair_rejects_reordered_costs_that_increase_or_overflow() {
+        // The seed orders the expensive bin second. Repacking leaves
+        // the 5-wide item in it, so its cost would be summed last.
+        for (large, small) in [((1u64 << 53) as f64, 1.0), (f64::MAX, 2f64.powi(969))] {
+            let mut p = joint_repair_problem();
+            p.bins[0].width = 8;
+            p.bins[0].cost = small;
+            p.bins.push(Bin3D { name: "large".into(), cost: large, ..p.bins[0].clone() });
+            for (d, width) in p.demands.iter_mut().zip([6, 5, 4, 4]) {
+                d.width = width;
+                d.quantity = 1;
+            }
+            let seed = build_solution(
+                "fixture",
+                &p.bins,
+                vec![
+                    (0, vec![strip_placement("same", 0, 4), strip_placement("same", 4, 4)]),
+                    (1, vec![strip_placement("same", 0, 6)]),
+                    (0, vec![strip_placement("same", 0, 5)]),
+                ],
+                vec![],
+                SolverMetrics3D::default(),
+                false,
+            )
+            .expect("seed");
+            let opts =
+                ThreeDOptions { multistart_runs: 1, improvement_rounds: 1, ..options_with_seed(0) };
+            let result = repair_target_bins(seed.clone(), &p, &opts);
+            assert_eq!(result.total_cost, large);
+            assert_eq!(result.layouts, seed.layouts);
+            assert!(result.metrics.notes.iter().any(|n| n.contains("neutral_rearrangements=0")));
+        }
+    }
+
+    #[test]
+    fn move_and_swap_reject_nonfinite_costs_without_mutating_the_source() {
+        let mut p = joint_repair_problem();
+        p.bins[0].cost = 2f64.powi(969);
+        p.bins.push(Bin3D { name: "large".into(), cost: f64::MAX, ..p.bins[0].clone() });
+        for (d, width) in p.demands.iter_mut().zip([5, 3, 7, 6]) {
+            d.width = width;
+            d.quantity = 1;
+        }
+        let seed = build_solution(
+            "fixture",
+            &p.bins,
+            vec![
+                (1, vec![strip_placement("same", 0, 5), strip_placement("same", 5, 3)]),
+                (0, vec![strip_placement("same", 0, 7)]),
+                (0, vec![strip_placement("same", 0, 6)]),
+            ],
+            vec![],
+            SolverMetrics3D::default(),
+            false,
+        )
+        .expect("seed");
+        // Moving the 3 leaves the expensive stock last, overflowing
+        // the cost. Swapping 7 and 6 is a neutral rearrangement.
+        let mut state = WorkingState::from_solution(&seed, &p).expect("working");
+        assert!(try_move_once(&mut state, &p, &seed, false).is_none());
+        assert_eq!(state.to_solution(&p).expect("unchanged").layouts, seed.layouts);
+        // Move the expensive stock to a singleton, then swap it with
+        // the smaller singleton. The newly ordered sum also overflows.
+        let swap = build_solution(
+            "fixture",
+            &p.bins,
+            vec![
+                (0, vec![strip_placement("same", 0, 5), strip_placement("same", 5, 3)]),
+                (1, vec![strip_placement("same", 0, 7)]),
+                (0, vec![strip_placement("same", 0, 6)]),
+            ],
+            vec![],
+            SolverMetrics3D::default(),
+            false,
+        )
+        .expect("seed");
+        let mut state = WorkingState::from_solution(&swap, &p).expect("working");
+        assert!(try_apply_swap(&mut state, &p, &swap, 1, 0, 2, 0).is_none());
+        assert_eq!(state.to_solution(&p).expect("unchanged").layouts, swap.layouts);
     }
 }

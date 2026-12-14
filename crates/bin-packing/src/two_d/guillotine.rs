@@ -277,12 +277,12 @@ fn solve_with_strategy(
     split_heuristic: SplitHeuristic,
     algorithm: &str,
 ) -> Result<TwoDSolution> {
-    let (mut beam, items, explored) = final_beam(problem, options, strategy, split_heuristic);
-    let Some(best) = beam.drain(..).next() else {
-        return Err(crate::BinPackingError::InvalidSolution {
-            reason: "empty guillotine beam".into(),
-        });
-    };
+    let (beam, items, explored) = final_beam(problem, options, strategy, split_heuristic);
+    // Every parent proposes a placement or an unplaced copy, even with
+    // exhausted stock. Keep an explicit error if that invariant ever breaks.
+    let best = beam.into_iter().next().ok_or_else(|| crate::BinPackingError::InvalidSolution {
+        reason: "empty guillotine beam".into(),
+    })?;
     materialize(problem, options, algorithm, best, &items, explored, strategy.note(split_heuristic))
 }
 
@@ -816,12 +816,6 @@ impl GuillotineStrategy {
         match (self, split_heuristic) {
             (Self::BestAreaFit, SplitHeuristic::BeamBoth) => {
                 "beam search over guillotine split decisions"
-            }
-            (Self::BestShortSideFit, SplitHeuristic::BeamBoth) => {
-                "guillotine beam search with best-short-side-fit candidate ranking"
-            }
-            (Self::BestLongSideFit, SplitHeuristic::BeamBoth) => {
-                "guillotine beam search with best-long-side-fit candidate ranking"
             }
             (Self::BestAreaFit, SplitHeuristic::ShorterLeftoverAxis) => {
                 "guillotine beam search with shorter-leftover-axis splitting"

@@ -158,6 +158,28 @@ mod intersection_tests {
     }
 
     #[test]
+    fn near_contact_requires_a_representable_decimal_margin() {
+        assert!(clears(1., 0.1, 0.9));
+        assert!(!clears(1., 0.1, 0.9_f64.next_up()));
+        assert!(clears(2., 1., 1.));
+        assert!(!clears(2., 1., 1_f64.next_up()));
+
+        // The same translation leaves these discs tangent with a gap of
+        // 100. On a 10^-36 grid each coordinate fits, but radius + gap
+        // exceeds i128. Unrepresentable contacts must fail closed.
+        let tangent = |y| {
+            let a = Circle { center: point(-105., y), radius: 100. };
+            let b = Circle { center: point(105., y), radius: 10. };
+            circles_clear(a, b, 100., false)
+        };
+        assert!(tangent(1e-35));
+        assert!(!tangent(1e-36));
+        assert!(!tangent(1e-40));
+        let unit = Circle { center: point(0., 0.), radius: 1. };
+        assert!(!circles_clear(unit, unit, 1e-16, true));
+    }
+
+    #[test]
     fn decimal_diagonal_tangency_uses_both_center_components() {
         let displaced = Circle { center: point(0.3, 0.4), radius: 0.2 };
         let other = Circle { center: point(0.0, 0.0), radius: 0.2 };
@@ -177,12 +199,199 @@ mod intersection_tests {
     }
 
     #[test]
+    fn a_radial_change_cannot_stand_in_for_an_arc() {
+        let origin = point(0., 0.);
+        let start = point(1., 0.);
+        // The radii agree within tolerance, but only identical endpoints
+        // denote a complete turn.
+        for clockwise in [false, true] {
+            assert_constraint(
+                arc(start, point(1_f64.next_up(), 0.), origin, clockwise),
+                "arc",
+                "a non-closed arc must have positive angular length",
+            );
+            assert!(arc(start, start, origin, clockwise).is_ok());
+        }
+    }
+
+    #[test]
+    fn crossing_edges_are_rejected_regardless_of_the_ring_start() {
+        let mut vertices = vec![point(0., 0.), point(2., 0.), point(0., 2.), point(2., 2.)];
+        for _ in 0..vertices.len() {
+            let ring = Contour2D::Polygon { vertices: vertices.clone() };
+            assert_constraint(
+                flatten(&ring, 0.01, &mut 0),
+                "shape",
+                "contour segments cross beyond their shared endpoints",
+            );
+            vertices.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn contour_contacts_must_be_at_a_shared_neighboring_endpoint() {
+        let origin = point(0., 0.);
+        let pinched = Contour2D::Polygon {
+            vertices: vec![
+                origin,
+                point(1., 0.),
+                point(0., 1.),
+                origin,
+                point(-1., 0.),
+                point(0., -1.),
+            ],
+        };
+        // A nearly tangent return line crosses the ideal circle more than
+        // 1e-9 units away from the slightly off-radius endpoint.
+        let start = point(0., 1.);
+        let rounded = Contour2D::Curve {
+            start,
+            segments: vec![
+                CurveSegment2D::Arc { end: point(1. + 5e-10, 0.), center: origin, clockwise: true },
+                CurveSegment2D::Line { end: point(0.99, 0.1) },
+                CurveSegment2D::Line { end: start },
+            ],
+        };
+        for contour in [pinched, rounded] {
+            assert_constraint(
+                flatten(&contour, 0.01, &mut 0),
+                "shape",
+                "contour segments self-intersect or overlap",
+            );
+        }
+    }
+
+    #[test]
+    fn degenerate_rings_fail_before_offsetting() {
+        let origin = point(0., 0.);
+        let end = point(1., 0.);
+        for contour in [
+            Contour2D::Curve {
+                start: origin,
+                segments: vec![CurveSegment2D::Line { end }, CurveSegment2D::Line { end: origin }],
+            },
+            Contour2D::Polygon { vertices: vec![origin, end, point(0., 1e-15)] },
+        ] {
+            assert_constraint(
+                flatten(&contour, 0.01, &mut 0),
+                "shape",
+                "contour area is degenerate",
+            );
+        }
+    }
+
+    #[test]
+    fn a_stock_envelope_must_survive_the_inward_offset() {
+        let disc = Shape2D {
+            components: vec![super::super::Polygon2D {
+                exterior: Contour2D::Circle { center: point(0., 0.), radius: 1. },
+                holes: vec![],
+            }],
+        };
+        let options = IrregularOptions { curve_tolerance: 0.5, ..Default::default() };
+        assert_constraint(
+            prepare_shape(&disc, &options, Role::Bin),
+            "curve_tolerance",
+            "conservative envelope is empty or invalid",
+        );
+        let expanded = prepare_shape(&disc, &options, Role::Item).expect("outward offset");
+        assert!(expanded.bounds.width() > 2.);
+    }
+
+    #[test]
+    fn offset_output_requires_valid_topology_finite_coordinates_and_bounds() {
+        let empty = LineString::new(vec![]);
+        let bow_tie = LineString::from(vec![(0., 0.), (2., 2.), (0., 2.), (2., 0.)]);
+        let invalid = "conservative envelope is empty or invalid";
+        assert_constraint(
+            envelope_bounds(&MultiPolygon(vec![Polygon::new(bow_tie, vec![])])),
+            "curve_tolerance",
+            invalid,
+        );
+        // An empty exterior passes geo's topology check even when it
+        // retains an interior ring. Check the coordinates independently.
+        for bad in [(f64::INFINITY, 0.), (0., f64::NEG_INFINITY)] {
+            let ring = LineString::from(vec![(0., 0.), (1., 0.), bad]);
+            let polygon = Polygon::new(empty.clone(), vec![ring]);
+            assert_constraint(
+                envelope_bounds(&MultiPolygon(vec![polygon])),
+                "curve_tolerance",
+                invalid,
+            );
+        }
+        assert_constraint(
+            envelope_bounds(&MultiPolygon(vec![Polygon::new(empty, vec![])])),
+            "shape",
+            "missing envelope bounds",
+        );
+    }
+
+    #[test]
+    fn chord_budget_applies_to_the_whole_ring() {
+        let start = point(1., 0.);
+        let ring = Contour2D::Curve {
+            start,
+            segments: [point(-1., 0.), start]
+                .map(|end| CurveSegment2D::Arc { end, center: point(0., 0.), clockwise: false })
+                .into(),
+        };
+        let mut total = 0;
+        assert_constraint(
+            flatten(&ring, 2.5e-6, &mut total),
+            "shape",
+            "contour approximation exceeds 2048 vertices",
+        );
+        assert_eq!(total, 0);
+        let (_, _, area, _) = flatten(&ring, 1e-5, &mut total).expect("coarser circle");
+        assert_eq!(area, std::f64::consts::PI);
+        assert!(total <= MAX_RING_POINTS);
+    }
+
+    #[test]
+    fn a_sampled_hole_can_fit_even_when_its_true_area_exceeds_the_exterior() {
+        // At coarse tolerance the circular hole becomes an inscribed octagon.
+        let vertices = (0..8)
+            .map(|i| {
+                let (sin, cos) = (f64::from(i) * std::f64::consts::FRAC_PI_4).sin_cos();
+                point(1.02 * cos, 1.02 * sin)
+            })
+            .collect();
+        let shape = Shape2D {
+            components: vec![super::super::Polygon2D {
+                exterior: Contour2D::Polygon { vertices },
+                holes: vec![Contour2D::Circle { center: point(0., 0.), radius: 1. }],
+            }],
+        };
+        let options = IrregularOptions { curve_tolerance: 0.5, ..Default::default() };
+        assert_constraint(
+            prepare_shape(&shape, &options, Role::Item),
+            "shape",
+            "holes must leave positive material area",
+        );
+    }
+
+    #[test]
     fn circle_area_is_independent_of_distance_from_origin() {
         let area = |x| {
             let contour = Contour2D::Circle { center: point(x, 0.0), radius: 0.1 };
             flatten(&contour, 0.01, &mut 0).expect("valid circle").2
         };
         assert_eq!(area(900_000.0), area(0.0));
+    }
+
+    #[test]
+    fn near_concentric_support_circles_do_not_create_phantom_arc_contacts() {
+        // Internal tangency occurs on the positive x axis, outside the
+        // upper-left quarter. Subtracting the nearly equal squared radii
+        // can round the computed chord height squared below zero.
+        let r = 999.999;
+        let dx = 1000. - r;
+        let outer =
+            arc(point(-1000., 0.), point(0., 1000.), point(0., 0.), true).expect("outer quadrant");
+        let inner =
+            arc(point(1000., 0.), point(dx, -r), point(dx, 0.), true).expect("inner quadrant");
+        assert!(primitive_intersections(outer, inner).is_empty());
+        assert!(primitive_intersections(inner, outer).is_empty());
     }
 
     #[test]
@@ -201,8 +410,10 @@ mod intersection_tests {
         let tangent = primitive_intersections(unit, full(2.0, 1.0));
         assert!(tangent.iter().all(|p| (p.x - 1.0).abs() < 1e-12 && p.y.abs() < 1e-12));
         assert!(!tangent.is_empty());
-        assert!(line_arc_intersections(point(2.0, 2.0), point(3.0, 2.0), unit).is_empty());
-        assert!(line_arc_intersections(point(1.0, 0.0), point(1.0, 0.0), unit).is_empty());
+        let disjoint = Primitive::Line(point(2.0, 2.0), point(3.0, 2.0));
+        let collapsed = Primitive::Line(point(1.0, 0.0), point(1.0, 0.0));
+        assert!(primitive_intersections(disjoint, unit).is_empty());
+        assert!(primitive_intersections(collapsed, unit).is_empty());
         let line = Primitive::Line(point(-2.0, 0.0), point(2.0, 0.0));
         assert_eq!(primitive_intersections(line, unit).len(), 2);
         assert_eq!(primitive_intersections(unit, line).len(), 2);
@@ -242,20 +453,28 @@ pub(super) enum Role {
 #[derive(Clone, Copy)]
 enum Primitive {
     Line(Point2D, Point2D),
-    Arc { start: Point2D, end: Point2D, center: Point2D, delta: f64 },
+    Arc(CircularArc),
+}
+
+#[derive(Clone, Copy)]
+struct CircularArc {
+    start: Point2D,
+    end: Point2D,
+    center: Point2D,
+    delta: f64,
 }
 
 impl Primitive {
     fn endpoints(self) -> (Point2D, Point2D) {
         match self {
-            Self::Line(start, end) | Self::Arc { start, end, .. } => (start, end),
+            Self::Line(start, end) | Self::Arc(CircularArc { start, end, .. }) => (start, end),
         }
     }
+}
 
+impl CircularArc {
     fn contains_angle(self, angle: f64) -> bool {
-        let Self::Arc { start, center, delta, .. } = self else {
-            return false;
-        };
+        let Self { start, center, delta, .. } = self;
         let initial = (start.y - center.y).atan2(start.x - center.x);
         let distance = if delta < 0.0 {
             (initial - angle).rem_euclid(TAU)
@@ -312,7 +531,12 @@ fn arc(start: Point2D, end: Point2D, center: Point2D, clockwise: bool) -> Result
     if magnitude == 0.0 {
         return Err(constraint("arc", "a non-closed arc must have positive angular length"));
     }
-    Ok(Primitive::Arc { start, end, center, delta: if clockwise { -magnitude } else { magnitude } })
+    Ok(Primitive::Arc(CircularArc {
+        start,
+        end,
+        center,
+        delta: if clockwise { -magnitude } else { magnitude },
+    }))
 }
 
 fn circle_points(
@@ -345,10 +569,8 @@ fn circle_points(
         .collect())
 }
 
-fn line_arc_intersections(start: Point2D, end: Point2D, curved: Primitive) -> Vec<Point2D> {
-    let Primitive::Arc { start: arc_start, center, .. } = curved else {
-        return Vec::new();
-    };
+fn line_arc_intersections(start: Point2D, end: Point2D, curved: CircularArc) -> Vec<Point2D> {
+    let CircularArc { start: arc_start, center, .. } = curved;
     let dx = end.x - start.x;
     let dy = end.y - start.y;
     let x = start.x - center.x;
@@ -387,26 +609,19 @@ fn primitive_intersections(first: Primitive, second: Primitive) -> Vec<Point2D> 
                 ],
             }
         }
-        (Primitive::Line(a, b), curved @ Primitive::Arc { .. })
-        | (curved @ Primitive::Arc { .. }, Primitive::Line(a, b)) => {
-            line_arc_intersections(a, b, curved)
-        }
-        (
-            Primitive::Arc { start: a, center: c1, .. },
-            Primitive::Arc { start: b, center: c2, .. },
-        ) => {
-            let r1 = distance(a, c1);
-            let r2 = distance(b, c2);
+        (Primitive::Line(a, b), Primitive::Arc(curved))
+        | (Primitive::Arc(curved), Primitive::Line(a, b)) => line_arc_intersections(a, b, curved),
+        (Primitive::Arc(first), Primitive::Arc(second)) => {
+            let (c1, c2) = (first.center, second.center);
+            let r1 = distance(first.start, c1);
+            let r2 = distance(second.start, c2);
             let separation = distance(c1, c2);
             if separation == 0.0 {
                 if (r1 - r2).abs() > 1e-9 {
                     return Vec::new();
                 }
                 let mut points = Vec::new();
-                for primitive in [first, second] {
-                    let Primitive::Arc { start, end, center, delta } = primitive else {
-                        continue;
-                    };
+                for CircularArc { start, end, center, delta } in [first, second] {
                     let initial = (start.y - center.y).atan2(start.x - center.x);
                     let angle = initial + delta / 2.0;
                     let mid =
@@ -553,7 +768,7 @@ fn flatten(
             if current != *start {
                 return Err(constraint("curve", "last endpoint must close the contour"));
             }
-            let curved = primitives.iter().any(|p| matches!(p, Primitive::Arc { .. }));
+            let curved = primitives.iter().any(|p| matches!(p, Primitive::Arc(_)));
             (primitives, curved)
         }
     };
@@ -572,7 +787,8 @@ fn flatten(
                 area += (start.x - origin.x) * (end.y - origin.y)
                     - (end.x - origin.x) * (start.y - origin.y);
             }
-            Primitive::Arc { center, delta, .. } => {
+            Primitive::Arc(curved) => {
+                let CircularArc { center, delta, .. } = curved;
                 // Recovering a declared radius from (center.x + r) - center.x
                 // loses precision when the source lies far from the origin.
                 let radius = match contour {
@@ -585,7 +801,7 @@ fn flatten(
                     (std::f64::consts::PI, -1.0, 0.0),
                     (3.0 * std::f64::consts::FRAC_PI_2, 0.0, -1.0),
                 ] {
-                    if primitive.contains_angle(angle) {
+                    if curved.contains_angle(angle) {
                         let extremum =
                             Point2D { x: center.x + dx * radius, y: center.y + dy * radius };
                         checked_point(extremum)?;
@@ -637,6 +853,18 @@ pub(super) fn boundary(geometry: &MultiPolygon<f64>) -> MultiLineString<f64> {
             })
             .collect(),
     )
+}
+
+/// Validate the geometry returned by the offset operation before using
+/// its bounds to construct anchors.
+fn envelope_bounds(geometry: &MultiPolygon<f64>) -> Result<Rect<f64>> {
+    if geometry.0.is_empty()
+        || !geometry.is_valid()
+        || !geometry.coords_iter().all(|p| p.x.is_finite() && p.y.is_finite())
+    {
+        return Err(constraint("curve_tolerance", "conservative envelope is empty or invalid"));
+    }
+    geometry.bounding_rect().ok_or_else(|| constraint("shape", "missing envelope bounds"))
 }
 
 pub(super) fn prepare_shape(
@@ -752,14 +980,7 @@ pub(super) fn prepare_shape(
     } else {
         original
     };
-    if geometry.0.is_empty()
-        || !geometry.is_valid()
-        || !geometry.coords_iter().all(|p| p.x.is_finite() && p.y.is_finite())
-    {
-        return Err(constraint("curve_tolerance", "conservative envelope is empty or invalid"));
-    }
-    let bounds =
-        geometry.bounding_rect().ok_or_else(|| constraint("shape", "missing envelope bounds"))?;
+    let bounds = envelope_bounds(&geometry)?;
     let circle = if shape.components.len() == 1 && shape.components[0].holes.is_empty() {
         match shape.components[0].exterior {
             Contour2D::Circle { center, radius } => Some(Circle { center, radius }),

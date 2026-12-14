@@ -996,4 +996,40 @@ mod tests {
             allowed_rotations: RotationMask3D::ALL,
         }
     }
+
+    #[test]
+    fn omitted_wire_defaults_and_combined_quantity_limit() {
+        let mut p: ThreeDProblem = serde_json::from_value(json!({
+            "bins": [{"name": "bin", "width": 4, "height": 4, "depth": 4}],
+            "demands": [{"name": "piece", "width": 2, "height": 2, "depth": 2, "quantity": 1}]
+        }))
+        .expect("minimal input");
+        assert_eq!(p.bins[0].cost, 1.0);
+        assert_eq!(p.demands[0].allowed_rotations, RotationMask3D::ALL);
+        p.demands.push(sample_demand("bulk", 1, 1, 1, MAX_QUANTITY));
+        let err = p.validate().expect_err("aggregate quantity exceeds the cap");
+        assert!(err.to_string().contains("total demand quantity"));
+    }
+
+    #[test]
+    fn inventory_matching_requires_the_whole_stock_description() {
+        let mut p = ThreeDProblem {
+            bins: vec![sample_bin("same", 4, 4, 4)],
+            demands: vec![sample_demand("piece", 2, 2, 2, 1)],
+        };
+        let opts =
+            ThreeDOptions { algorithm: ThreeDAlgorithm::BranchAndBound, ..Default::default() };
+        p.demands[0].allowed_rotations = RotationMask3D::XYZ;
+        let s = super::super::solve_3d(p.clone(), opts).expect("single bin");
+        let bin = &p.bins[0];
+        let mut choices = vec![
+            Bin3D { width: 5, ..bin.clone() },
+            Bin3D { height: 5, ..bin.clone() },
+            Bin3D { depth: 5, ..bin.clone() },
+            Bin3D { cost: 2.0, ..bin.clone() },
+        ];
+        assert_eq!(super::super::count_layouts_by_bin(&choices, &s.layouts), [0; 4]);
+        choices.push(bin.clone());
+        assert_eq!(super::super::count_layouts_by_bin(&choices, &s.layouts), [0, 0, 0, 0, 1]);
+    }
 }
