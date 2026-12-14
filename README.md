@@ -52,7 +52,7 @@ at `(x, y)`. Indices distinguish rows with repeated names.
 ## Formal verification and coverage
 
 [![Coverage](https://github.com/0xdoublesharp/bin-packing/actions/workflows/coverage.yml/badge.svg)](.github/workflows/coverage.yml)
-[![Rust coverage](https://img.shields.io/badge/Rust-97.65%25_lines_%C2%B7_91.31%25_branches-brightgreen)](scripts/check-coverage.py)
+[![Rust coverage](https://img.shields.io/badge/Rust_0.8.1-97.65%25_lines_%C2%B7_91.31%25_branches-brightgreen)](scripts/check-coverage.py)
 [![Lean](https://img.shields.io/badge/proofs-Lean-6554a4)](proofs)
 
 Lean checks layout certificates and selected Rust calculations for bounds,
@@ -61,9 +61,9 @@ branch coverage of production Rust.
 
 ## Material use and solve time
 
-Both solvers finished 105 of 106 synthetic jobs. Against
-[PackingSolver](https://github.com/fontanf/packingsolver), Bin Packing used
-less material on 20, the same on 69, and more on 16.
+Bin Packing finished all 106 synthetic jobs.
+[PackingSolver](https://github.com/fontanf/packingsolver) finished 105.
+On those 105, Bin Packing used less material on 20, the same on 69, and more on 16.
 
 ![Material use](docs/benchmark-material.svg)
 ![Median speed ratios](docs/benchmark-speed.svg)
