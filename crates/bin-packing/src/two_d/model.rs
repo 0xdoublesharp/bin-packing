@@ -877,15 +877,17 @@ impl TwoDSolution {
         // drop area / *higher* sum-of-squares sorts earlier (is "better")
         // among candidates that tie on all four primary keys.
         use std::cmp::Reverse;
+        // External evaluations can group all missing copies of a row.
+        let missing = |s: &Self| s.unplaced.iter().map(|d| d.quantity as u128).sum::<u128>();
         (
-            self.unplaced.len(),
+            missing(self),
             self.sheet_count,
             self.total_waste_area,
             OrderedFloat(self.total_cost),
             Reverse(self.max_usable_drop_area),
             Reverse(self.total_sum_sq_usable_drop_areas),
         ) < (
-            other.unplaced.len(),
+            missing(other),
             other.sheet_count,
             other.total_waste_area,
             OrderedFloat(other.total_cost),

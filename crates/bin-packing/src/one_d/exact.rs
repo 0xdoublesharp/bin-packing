@@ -106,11 +106,19 @@ pub(super) fn solve_with_incumbent(
     if bound < heuristic.stock_count {
         patterns = initial_patterns(&quantities, &weights, capacity);
         let mut seen = patterns.iter().cloned().collect::<HashSet<_>>();
+        let mut pricing_work = MAX_WORK;
         for _ in 0..options.column_generation_rounds {
             let Ok(dual) = solve_dual_lp(&patterns, &quantities) else {
                 break;
             };
-            let priced = best_pricing_pattern(&weights, &quantities, &dual, capacity);
+            // Underpricing a bar could certify a false lower bound. Discard
+            // the entire interrupted round, including its proposed prices.
+            let Some(priced) =
+                best_pricing_pattern(&weights, &quantities, &dual, capacity, &mut pricing_work)
+            else {
+                heuristic.metrics.notes.push("pricing work limit reached".into());
+                break;
+            };
             bound = bound.max(priced.bound);
             if bound == heuristic.stock_count
                 || priced.value <= PRICE_SCALE
@@ -155,8 +163,8 @@ pub(super) fn solve_with_incumbent(
     patterns.sort_by_cached_key(|p| std::cmp::Reverse(load(&p.counts, &weights)));
     let pool_capacity = patterns.first().map_or(capacity, |p| load(&p.counts, &weights) as u32);
     let mut cache = HashMap::new();
-    let mut explored_states = 0;
-    let Some(best_count) = exact_search(
+    let mut search = SearchWork::default();
+    let result = exact_search(
         &quantities,
         &patterns,
         &weights,
@@ -164,14 +172,22 @@ pub(super) fn solve_with_incumbent(
         // The incumbent itself is feasible. Look only for an improvement.
         heuristic.stock_count.saturating_sub(1),
         &mut cache,
-        &mut explored_states,
-    ) else {
+        &mut search,
+    );
+    let explored_states = search.states;
+    let Ok(Some(best_count)) = result else {
         heuristic.algorithm = "column_generation".to_string();
         heuristic.lower_bound = Some(bound as f64);
         heuristic.metrics.generated_patterns = generated_patterns;
         heuristic.metrics.enumerated_patterns = if enumerated_all { patterns.len() } else { 0 };
         heuristic.metrics.explored_states = explored_states;
-        if enumerated_all {
+        if result.is_err() {
+            heuristic.exact = false;
+            heuristic
+                .metrics
+                .notes
+                .push("integer search work limit reached; retained incumbent".into());
+        } else if enumerated_all {
             heuristic.exact = true;
             heuristic.lower_bound = Some(heuristic.stock_count as f64);
             heuristic
@@ -287,18 +303,24 @@ fn initial_patterns(quantities: &[usize], weights: &[u32], capacity: u32) -> Vec
 // A unit price is at most 2^32 and the validated total quantity is < 2^32.
 const PRICE_SCALE: u64 = 1 << 32;
 
+// Numeric capacities do not bound the number of reachable subset sums.
+// Bound both memo storage and iterations, including repeated cache hits.
+const MAX_MEMO_STATES: usize = 1 << 17;
+const MAX_WORK: usize = 1 << 23;
+
 fn best_pricing_pattern(
     weights: &[u32],
     quantities: &[usize],
     dual_values: &[f64],
     capacity: u32,
-) -> PricingResult {
+    work: &mut usize,
+) -> Option<PricingResult> {
     let prices: Vec<_> = dual_values
         .iter()
         .map(|price| (price.clamp(0.0, 1.0) * PRICE_SCALE as f64) as u64)
         .collect();
     let mut cache = HashMap::new();
-    let value = price_recursively(0, capacity, weights, quantities, &prices, &mut cache);
+    let value = price_recursively(0, capacity, weights, quantities, &prices, &mut cache, work)?;
     let total: u64 = prices.iter().zip(quantities).map(|(&p, &q)| p * q as u64).sum();
     let bound = total.div_ceil(value.max(1)) as usize;
     let mut remaining = capacity;
@@ -308,7 +330,7 @@ fn best_pricing_pattern(
         counts.push(count);
         remaining -= weight.saturating_mul(count as u32);
     }
-    PricingResult { value, bound, pattern: Pattern { counts } }
+    Some(PricingResult { value, bound, pattern: Pattern { counts } })
 }
 
 // Each (row, capacity) caches only the optimum and first decision. This takes
@@ -320,26 +342,31 @@ fn price_recursively(
     quantities: &[usize],
     prices: &[u64],
     cache: &mut HashMap<(usize, u32), (u64, usize)>,
-) -> u64 {
+    work: &mut usize,
+) -> Option<u64> {
     if index == weights.len() {
-        return 0;
+        return Some(0);
     }
     let key = (index, remaining_capacity);
     if let Some(&(value, _)) = cache.get(&key) {
-        return value;
+        return Some(value);
     }
     let mut best = (0, 0);
     let limit = ((remaining_capacity / weights[index]) as usize).min(quantities[index]);
+    *work = work.checked_sub(limit + 1)?;
     for count in 0..=limit {
         let residual = remaining_capacity - weights[index].saturating_mul(count as u32);
         let value = prices[index] * count as u64
-            + price_recursively(index + 1, residual, weights, quantities, prices, cache);
+            + price_recursively(index + 1, residual, weights, quantities, prices, cache, work)?;
         if value > best.0 {
             best = (value, count);
         }
     }
+    if cache.len() >= MAX_MEMO_STATES {
+        return None;
+    }
     cache.insert(key, best);
-    best.0
+    Some(best.0)
 }
 
 fn enumerate_patterns(
@@ -502,6 +529,15 @@ struct SearchEntry {
     choice: Option<usize>,
 }
 
+#[derive(Default)]
+struct SearchWork {
+    states: usize,
+    pattern_checks: usize,
+}
+
+#[derive(Debug)]
+struct Exhausted;
+
 fn exact_search(
     remaining: &[usize],
     patterns: &[Pattern],
@@ -509,25 +545,29 @@ fn exact_search(
     capacity: u32,
     incumbent: usize,
     cache: &mut HashMap<Vec<usize>, SearchEntry>,
-    explored_states: &mut usize,
-) -> Option<usize> {
+    work: &mut SearchWork,
+) -> std::result::Result<Option<usize>, Exhausted> {
     if remaining.iter().all(|count| *count == 0) {
-        return Some(0);
+        return Ok(Some(0));
     }
     if let Some(entry) = cache.get(remaining) {
         if entry.bound > incumbent {
-            return None;
+            return Ok(None);
         }
         if entry.choice.is_some() {
-            return Some(entry.bound);
+            return Ok(Some(entry.bound));
         }
     }
 
-    *explored_states = explored_states.saturating_add(1);
+    // Keep wide, explicitly requested problems within 2^21 count entries.
+    if work.states >= MAX_MEMO_STATES.min((1 << 21) / remaining.len()) {
+        return Err(Exhausted);
+    }
+    work.states += 1;
     let bound = lower_bound(remaining, weights, capacity);
     if bound > incumbent {
         cache.insert(remaining.to_vec(), SearchEntry { bound, choice: None });
-        return None;
+        return Ok(None);
     }
 
     let anchor = remaining
@@ -541,6 +581,10 @@ fn exact_search(
     let mut best_choice = None;
     let mut next = remaining.to_vec();
     for (index, pattern) in patterns.iter().enumerate() {
+        if work.pattern_checks == MAX_WORK {
+            return Err(Exhausted);
+        }
+        work.pattern_checks += 1;
         if pattern.counts[anchor] == 0 || !pattern_fits(remaining, pattern) {
             continue;
         }
@@ -550,7 +594,7 @@ fn exact_search(
         // After a witness, only a strict improvement is useful.
         let budget = best_cost.saturating_sub(1 + usize::from(best_choice.is_some()));
         if let Some(residual) =
-            exact_search(&next, patterns, weights, capacity, budget, cache, explored_states)
+            exact_search(&next, patterns, weights, capacity, budget, cache, work)?
         {
             best_cost = residual + 1;
             best_choice = Some(index);
@@ -567,7 +611,7 @@ fn exact_search(
             choice: best_choice,
         },
     );
-    result
+    Ok(result)
 }
 
 fn load(remaining: &[usize], weights: &[u32]) -> u64 {
@@ -684,7 +728,7 @@ mod tests {
                             let patterns = enumerate_patterns(&weights, &quantities, capacity, 100)
                                 .expect("at most 26 patterns");
                             let mut cache = HashMap::new();
-                            let mut states = 0;
+                            let mut states = super::SearchWork::default();
                             for budget in [optimum - 1, cuts.len(), optimum] {
                                 let result = exact_search(
                                     &quantities,
@@ -694,7 +738,8 @@ mod tests {
                                     budget,
                                     &mut cache,
                                     &mut states,
-                                );
+                                )
+                                .expect("tiny search");
                                 assert_eq!(
                                     result,
                                     (budget >= optimum).then_some(optimum),
@@ -702,8 +747,14 @@ mod tests {
                                 );
                             }
                             let prices = [0.5000001, 0.49999999, 1.0];
-                            let priced =
-                                best_pricing_pattern(&weights, &quantities, &prices, capacity);
+                            let priced = best_pricing_pattern(
+                                &weights,
+                                &quantities,
+                                &prices,
+                                capacity,
+                                &mut 1000,
+                            )
+                            .expect("tiny pricing");
                             assert!(priced.bound <= optimum);
                             let score = |pattern: &Pattern| {
                                 pattern
@@ -903,7 +954,8 @@ mod tests {
 
     #[test]
     fn pricing_cache_is_independent_of_prefix_counts() {
-        let priced = best_pricing_pattern(&[1, 1, 1], &[1, 1, 1], &[0.1, 0.0, 0.0], 1);
+        let priced = best_pricing_pattern(&[1, 1, 1], &[1, 1, 1], &[0.1, 0.0, 0.0], 1, &mut 1000)
+            .expect("tiny pricing");
 
         assert_eq!(priced.pattern.counts, vec![1, 0, 0]);
         assert_eq!(priced.value, (0.1 * super::PRICE_SCALE as f64) as u64);
@@ -1039,26 +1091,45 @@ mod tests {
     fn exact_search_uses_cached_results_and_prunes_impossible_incumbents() {
         let patterns = vec![Pattern { counts: vec![1] }];
         let mut cache = HashMap::from([(vec![1], SearchEntry { bound: 1, choice: Some(0) })]);
-        let mut explored_states = 0;
+        let mut explored_states = super::SearchWork::default();
 
-        let cached = exact_search(&[1], &patterns, &[5], 5, 3, &mut cache, &mut explored_states);
+        let cached = exact_search(&[1], &patterns, &[5], 5, 3, &mut cache, &mut explored_states)
+            .expect("tiny search");
         assert_eq!(cached, Some(1));
-        assert_eq!(explored_states, 0);
+        assert_eq!(explored_states.states, 0);
 
         let mut pruned_cache = HashMap::new();
-        let mut pruned_states = 0;
+        let mut pruned_states = super::SearchWork::default();
         let pruned =
-            exact_search(&[2], &patterns, &[5], 5, 1, &mut pruned_cache, &mut pruned_states);
+            exact_search(&[2], &patterns, &[5], 5, 1, &mut pruned_cache, &mut pruned_states)
+                .expect("tiny search");
         assert_eq!(pruned, None);
-        assert_eq!(pruned_states, 1);
+        assert_eq!(pruned_states.states, 1);
         assert_eq!(pruned_cache[&vec![2]].bound, 2);
         assert_eq!(
-            exact_search(&[2], &patterns, &[5], 5, 2, &mut pruned_cache, &mut pruned_states),
+            exact_search(&[2], &patterns, &[5], 5, 2, &mut pruned_cache, &mut pruned_states)
+                .expect("tiny search"),
             Some(2)
         );
         assert_eq!(
-            exact_search(&[2], &patterns, &[5], 5, 1, &mut pruned_cache, &mut pruned_states),
+            exact_search(&[2], &patterns, &[5], 5, 1, &mut pruned_cache, &mut pruned_states)
+                .expect("tiny search"),
             None
+        );
+    }
+    #[test]
+    fn interrupted_pricing_and_integer_search_cannot_certify_optimality() {
+        assert!(best_pricing_pattern(&[1, 2], &[4, 3], &[0.1, 0.9], 5, &mut 6).is_none());
+        let mut work = super::SearchWork { states: 0, pattern_checks: super::MAX_WORK - 1 };
+        let mut cache = HashMap::new();
+        let patterns = [Pattern { counts: vec![1, 0] }, Pattern { counts: vec![0, 1] }];
+        assert!(exact_search(&[1, 1], &patterns, &[6, 5], 10, 2, &mut cache, &mut work).is_err());
+        assert!(cache.is_empty(), "incomplete search cannot establish infeasibility");
+        let mut fresh = super::SearchWork::default();
+        assert_eq!(
+            exact_search(&[1, 1], &patterns, &[6, 5], 10, 2, &mut cache, &mut fresh)
+                .expect("uninterrupted"),
+            Some(2)
         );
     }
 }

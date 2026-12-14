@@ -373,4 +373,39 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn partial_layouts_rank_missing_copies_across_grouped_rows() {
+        let demand = |name: &str, width, quantity| RectDemand2D {
+            name: name.into(),
+            width,
+            height: 4,
+            quantity,
+            can_rotate: false,
+        };
+        let problem = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "s".into(),
+                width: 16,
+                height: 4,
+                cost: 1.,
+                quantity: Some(1),
+                kerf: 0,
+                edge_kerf_relief: false,
+            }],
+            demands: vec![demand("a", 4, 4), demand("b", 8, 1), demand("c", 8, 1)],
+        };
+        let layout = |placements| {
+            evaluate_layouts(&problem, vec![IndexedLayout2D { stock_index: 0, placements }], 1)
+                .expect("valid partial layout")
+        };
+        let four = layout((0..4).map(|i| (0, part(i * 4))).collect());
+        let two = layout(vec![
+            (1, Placement2D { width: 8, ..part(0) }),
+            (2, Placement2D { width: 8, ..part(8) }),
+        ]);
+        assert_eq!(two.unplaced[0].quantity, 4);
+        assert!(four.is_better_than(&two));
+        assert!(!two.is_better_than(&four));
+    }
 }

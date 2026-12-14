@@ -121,8 +121,8 @@ fn solve_with_objective(
             break;
         }
     }
-    // Integer additions up to 2^53 are exact in f64. For other costs, retain all
-    // prefixes: layout sorting can change floating-point summation order.
+    // Integer additions up to 2^53 are exact. Otherwise visit each multiset
+    // once in the same summation order as OneDSolution::layout_totals.
     let memoize = problem.stock.iter().all(|stock| {
         stock.cost.fract() == 0.0
             && stock.cost <= (1_u64 << 53) as f64
@@ -148,7 +148,7 @@ fn solve_with_objective(
         truncated: reason,
     };
     if search.truncated.is_none() {
-        search.visit()?;
+        search.visit(0., u64::MAX)?;
     }
     let exact = search.truncated.is_none();
     let mut notes = vec![
@@ -412,7 +412,7 @@ impl Search<'_> {
     // bar count, stock cost and all available continuations are identical. The
     // cache is disabled unless all cost sums are exactly representable integers;
     // it stores at most exact_pattern_limit records.
-    fn visit(&mut self) -> Result<()> {
+    fn visit(&mut self, cost: f64, last_length: u64) -> Result<()> {
         if !self.budget.spend() {
             self.truncated = Some("search budget");
             return Ok(());
@@ -428,7 +428,11 @@ impl Search<'_> {
                         self.incumbent.total_waste,
                     )
             }
-            Objective::Cost => missing <= self.incumbent.unplaced.len(),
+            Objective::Cost => {
+                missing < self.incumbent.unplaced.len()
+                    || (missing == self.incumbent.unplaced.len()
+                        && cost <= self.incumbent.total_cost)
+            }
         };
         if consider {
             let candidate = self.solution()?;
@@ -447,17 +451,26 @@ impl Search<'_> {
             self.truncated = Some("selected-bar depth limit");
             return Ok(());
         }
-        let state = State { remaining: self.remaining.clone(), usage: self.usage.clone() };
-        if self.memo.get(&state).is_some_and(|&waste| waste <= self.waste) {
-            return Ok(());
-        }
-        if self.memo.len() < self.memo_limit {
-            self.memo.insert(state, self.waste);
+        if self.memo_limit != 0 {
+            let state = State { remaining: self.remaining.clone(), usage: self.usage.clone() };
+            if self.memo.get(&state).is_some_and(|&waste| waste <= self.waste) {
+                return Ok(());
+            }
+            if self.memo.len() < self.memo_limit {
+                self.memo.insert(state, self.waste);
+            }
         }
         let graphs = self.graphs;
         for (stock_index, graph) in graphs.iter().enumerate() {
             let stock = &self.problem.stock[stock_index];
             if stock.available.is_some_and(|cap| self.usage[stock_index] >= cap) {
+                continue;
+            }
+            let next_cost = cost + stock.cost;
+            if self.objective == Objective::Cost
+                && self.incumbent.unplaced.is_empty()
+                && next_cost > self.incumbent.total_cost
+            {
                 continue;
             }
             let mut paths = Paths::new(graph, &self.remaining);
@@ -478,6 +491,21 @@ impl Search<'_> {
                         count as u64 * u64::from(d.length.saturating_add(stock.kerf))
                     })
                     .sum();
+                let length = adjusted_used - u64::from(stock.kerf);
+                // This restriction changes which suffixes are available, so never
+                // combine it with demand-state memoization. Equal-length bars of
+                // the same stock can be ordered by counts without changing cost.
+                if self.memo_limit == 0
+                    && let Some((prev, previous_counts)) = self.path.last()
+                    && (std::cmp::Reverse(length), &stock.name, &counts)
+                        < (
+                            std::cmp::Reverse(last_length),
+                            &self.problem.stock[*prev].name,
+                            previous_counts,
+                        )
+                {
+                    continue;
+                }
                 let waste = u64::from(stock.adjusted_capacity()) - adjusted_used;
                 for (left, &count) in self.remaining.iter_mut().zip(&counts) {
                     *left -= count;
@@ -485,7 +513,7 @@ impl Search<'_> {
                 self.usage[stock_index] += 1;
                 self.waste += waste;
                 self.path.push((stock_index, counts));
-                self.visit()?;
+                self.visit(next_cost, length)?;
                 if let Some((_, counts)) = self.path.pop() {
                     for (left, count) in self.remaining.iter_mut().zip(counts) {
                         *left += count;

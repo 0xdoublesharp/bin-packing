@@ -603,3 +603,25 @@ fn zero_graph_budget_preserves_complete_auto_incumbent_across_seeds() {
         assert_eq!(bounded.total_cost.to_bits(), baseline.total_cost.to_bits());
     }
 }
+
+#[test]
+fn fractional_bars_are_not_permuted() {
+    let mut a = stock("a", 10, None);
+    a.cost = 10.5;
+    let mut b = stock("b", 6, None);
+    b.cost = 6.25;
+    let problem = OneDProblem {
+        stock: vec![a, b],
+        demands: [6, 5, 4, 3].map(|n| demand("piece", n, 2)).to_vec(),
+    };
+    for cost_first in [true, false] {
+        let solve = if cost_first { solve_1d_min_cost } else { solve_1d_arc_flow };
+        let result = solve(problem.clone(), Default::default()).expect("feasible");
+        check(&problem, &result);
+        assert!(result.exact, "{:?}", result.metrics);
+        assert_eq!(
+            (result.unplaced.len(), result.stock_count, result.total_waste, result.total_cost),
+            oracle_with_objective(&problem, cost_first)
+        );
+    }
+}

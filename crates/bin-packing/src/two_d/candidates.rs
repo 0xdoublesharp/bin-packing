@@ -133,7 +133,8 @@ impl Default for CandidateOptions2D {
 }
 
 /// Collect distinct, fully placed alternatives in deterministic trial order.
-/// The requested solver goes first. With an incomplete baseline only explicit
+/// The requested solver goes first. A guillotine requirement replaces incompatible
+/// algorithms with Auto. With an incomplete baseline only explicit
 /// ceilings apply. A missing seed means zero. Rank the returned layouts with
 /// a caller-defined key. An empty result is not proof of infeasibility.
 ///
@@ -287,7 +288,6 @@ fn visit(
     let mut seen = std::collections::BTreeSet::new();
     let mut attempted = 0;
     use TwoDAlgorithm::*;
-    let baseline = options.algorithm;
     let general = [
         MaxRects,
         MaxRectsBestShortSideFit,
@@ -309,6 +309,14 @@ fn visit(
         GuillotineMinAreaSplit,
         GuillotineMaxAreaSplit,
     ];
+    // A non-slicing first trial would consume a solve but set no material ceilings.
+    if options.guillotine_required
+        && !matches!(options.algorithm, Auto | RotationSearch)
+        && !slicing.contains(&options.algorithm)
+    {
+        options.algorithm = Auto;
+    }
+    let baseline = options.algorithm;
     let trials = general
         .into_iter()
         .filter(|_| !options.guillotine_required)
@@ -427,6 +435,23 @@ mod tests {
             can_rotate: false,
         };
         TwoDProblem { sheets: vec![stock.clone(), stock], demands: vec![part.clone(), part] }
+    }
+
+    #[test]
+    fn required_guillotine_has_a_slicing_baseline_even_with_one_trial() {
+        let options = TwoDOptions {
+            algorithm: TwoDAlgorithm::MaxRects,
+            guillotine_required: true,
+            ..Default::default()
+        };
+        let layouts = solve_2d_candidates(
+            &order(),
+            options,
+            &CandidateOptions2D { max_solves: 1, ..Default::default() },
+        )
+        .expect("valid order");
+        assert_eq!(layouts.len(), 1);
+        assert!(layouts[0].solution.guillotine);
     }
 
     #[test]

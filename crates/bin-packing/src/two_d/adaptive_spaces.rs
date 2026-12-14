@@ -137,7 +137,7 @@ impl Rays2D {
         if gap == 0 {
             return true;
         }
-        if !self.exact_x {
+        if !self.exact_x || !gap.is_multiple_of(self.gx) {
             return false;
         }
         let s = gap / self.gx;
@@ -149,7 +149,7 @@ impl Rays2D {
         if gap == 0 {
             return true;
         }
-        if !self.exact_y {
+        if !self.exact_y || !gap.is_multiple_of(self.gy) {
             return false;
         }
         let s = gap / self.gy;
@@ -2142,5 +2142,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn exact_gap_requires_an_integral_number_of_grid_steps() {
+        let shape = Shape {
+            orients: [(20, 30, false); 2],
+            orient_count: 1,
+            area: 600,
+            sqrt_area: 24,
+            dff_blend: 0,
+            sqrt_dff: 0,
+            width: 20,
+            height: 30,
+            max_side: 30,
+        };
+        let rays = Rays2D::from_counts(&[shape], &[4], 105, 125, 20, 30);
+        assert!(rays.exact_fit_x(80) && rays.exact_fit_y(120));
+        assert!(!rays.exact_fit_x(85));
+        assert!(!rays.exact_fit_y(125));
+        assert!(!rays.exact_fit_x(1));
     }
 }

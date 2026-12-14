@@ -25,7 +25,9 @@ use crate::Result;
 ///
 /// Validates the problem and dispatches to the algorithm selected in `options`. Use
 /// [`OneDAlgorithm::Auto`] to let the solver choose a heuristic and optionally escalate
-/// to the exact backend when the instance is small enough.
+/// to the exact backend when the instance is small enough. If pricing or
+/// integer search hits a work limit, inspect [`OneDSolution::exact`] before
+/// treating the returned bar count as optimal.
 ///
 /// The solver expands up to 1,048,576 requested copies. Larger inputs
 /// return [`BinPackingError::Unsupported`](crate::BinPackingError::Unsupported).
