@@ -1882,6 +1882,47 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_constructors_conserve_even_duplicate_cut_identities() {
+        // With 25..=50 every deferred pair fits a 100-unit bar, even
+        // when reserving the lightest triples fails partway through.
+        for weights in [
+            [25, 25, 26, 26, 47, 50, 50, 50, 50],
+            [25, 26, 27, 29, 40, 48, 49, 50, 50],
+            [25, 26, 27, 28, 29, 30, 31, 32, 33],
+            [25, 25, 25, 25, 30, 30, 30, 40, 40],
+        ] {
+            let cuts: Vec<_> =
+                weights.into_iter().enumerate().map(|(id, weight)| Cut { id, weight }).collect();
+            let replay = |bars: Vec<Vec<Cut>>| {
+                let mut seen = [None; 9];
+                for bar in bars {
+                    assert!(!bar.is_empty() && bar.iter().map(|c| c.weight).sum::<u32>() <= 100);
+                    for c in bar {
+                        assert!(seen[c.id].replace(c.weight).is_none());
+                    }
+                }
+                assert_eq!(seen, weights.map(Some));
+            };
+            if let Some(plan) = diverse(&cuts, 100, cuts.len()) {
+                replay(plan);
+            }
+            for probes in [0, 1, 2, 5, 13, 128] {
+                let mut budget = probes;
+                replay(triples(cuts.clone(), 100, &mut budget));
+                budget = probes;
+                replay(complete(cuts.clone(), 100, &mut budget));
+                budget = probes;
+                let plan = mbs_prime(&cuts, 100, cuts.len(), 8, &mut budget)
+                    .expect("singletons always fit");
+                let limit = plan.len();
+                replay(plan);
+                budget = probes;
+                assert!(mbs_prime(&cuts, 100, limit - 1, 8, &mut budget).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn large_orders_charge_only_complete_reorder_passes() {
         for pairs in [150, 151, 600, 601] {
             let cuts: Vec<_> = (0..2 * pairs)

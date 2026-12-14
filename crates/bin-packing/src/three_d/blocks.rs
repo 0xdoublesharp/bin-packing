@@ -1933,6 +1933,54 @@ mod tests {
     }
 
     #[test]
+    fn mixed_bin_shortages_preserve_every_copy_in_both_stock_orders() {
+        use crate::three_d::{ThreeDAlgorithm::*, solve_3d};
+        for reverse in [false, true] {
+            let mut p = problem(&[[10, 10, 9], [11, 4, 4], [5, 3, 4], [4, 4, 4]]);
+            p.bins[0].quantity = Some(1);
+            p.bins.push(Bin3D {
+                name: "long".into(),
+                width: 12,
+                height: 5,
+                depth: 5,
+                cost: 2.,
+                quantity: Some(1),
+            });
+            if reverse {
+                p.bins.reverse();
+            }
+            for d in &mut p.demands {
+                d.quantity = 3;
+                d.allowed_rotations = RotationMask3D::ALL;
+            }
+            for algorithm in [
+                Auto,
+                WallBuilding,
+                ColumnBuilding,
+                LayerBuilding,
+                Guillotine3D,
+                DeepestBottomLeftFill,
+                Grasp,
+                LocalSearch,
+                MultiStart,
+                ExtremePoints,
+            ] {
+                let opts = ThreeDOptions {
+                    algorithm,
+                    seed: Some(7),
+                    multistart_runs: 3,
+                    ..Default::default()
+                };
+                let s = solve_3d(p.clone(), opts).expect("partial layout");
+                verify_inventory(&p, &s);
+                assert_eq!(s.bin_count, 2);
+                assert_eq!(s.total_cost, 3.);
+                assert!(!s.exact && !s.unplaced.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn recovery_preserves_planted_partitions_and_rotation_masks() {
         use crate::three_d::spaces;
         use rand::{Rng, SeedableRng, rngs::SmallRng};
@@ -2125,6 +2173,64 @@ mod tests {
             .expect("extend three pairs with one more pair");
         assert_eq!(forest.blocks[full].leaves, 8);
         assert_eq!(forest.blocks[full].size, [4, 1, 2]);
+    }
+
+    #[test]
+    fn sparse_and_packed_joins_enforce_the_same_inventory_and_face_constraints() {
+        use Rotation3D::Xyz;
+        let bin = [130, 2, 1];
+        for kinds in [2, 129] {
+            let sizes: Vec<_> = (1..=kinds).map(|x| [x, 1, 1]).collect();
+            let p = problem(&sizes);
+            let (shapes, _) = build_shapes(&p, bin).expect("distinct widths");
+            let mut f = MultisetForest::new(&shapes, 5, false);
+            let last = shapes.len() - 1;
+            assert!(f.try_join(0, Xyz, last, Xyz, 1, bin).is_none());
+            let root = f.try_join(0, Xyz, last, Xyz, 0, bin).expect("end to end");
+            assert_eq!(f.blocks[root].size, [kinds + 1, 1, 1]);
+            assert_eq!(f.blocks[root].counts, [(0, 1), (last as u16, 1)]);
+            // A second copy of the first item would still fit the wider bin.
+            assert!(f.try_join(root, Xyz, 0, Xyz, 0, [132, 2, 1]).is_none());
+            assert!(f.try_join(last, Xyz, 0, Xyz, 0, bin).is_none());
+            assert_eq!(f.blocks.len(), shapes.len() + 1);
+        }
+    }
+
+    #[test]
+    fn block_search_replays_only_whole_orders_at_probe_boundaries() {
+        let bin = [10, 10, 9];
+        let mut recovered = 0;
+        for width in [1, 3, 5, 7] {
+            let mut p = problem(&[[width, 10, 9], [10 - width, 4, 9], [10 - width, 6, 9]]);
+            for d in &mut p.demands {
+                d.quantity = 2;
+            }
+            for rotations in [false, true] {
+                for d in &mut p.demands {
+                    d.allowed_rotations =
+                        if rotations { RotationMask3D::ALL } else { RotationMask3D::XYZ };
+                }
+                let (shapes, _) = build_shapes(&p, bin).expect("fitting pieces");
+                for max_bins in [1, 2] {
+                    let mode = RecoveryMode {
+                        bin,
+                        min_bins: 1,
+                        max_bins,
+                        use_rotations: rotations,
+                        s3_mode: rotations,
+                    };
+                    for probes in [1, 3, 9, 31, 128, 1024, MAX_PROBES] {
+                        if let Some(plan) = recover_multiset(&p, &shapes, mode, probes) {
+                            assert_eq!(max_bins, 2);
+                            assert_eq!(plan.bin_count, 2);
+                            verify_layout(&p, &plan);
+                            recovered += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(recovered > 0);
     }
 
     #[test]

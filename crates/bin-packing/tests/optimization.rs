@@ -272,6 +272,40 @@ fn profit_search_matches_independent_exhaustive_selection_oracles() {
 }
 
 #[test]
+fn truncated_knapsack_search_keeps_an_accounted_incumbent() {
+    let mut order = linear_problem();
+    order.packing.demands = [6, 5, 4]
+        .into_iter()
+        .map(|length| CutDemand1D { name: "duplicate".into(), length, quantity: 2 })
+        .collect();
+    order.profits = vec![1., 5., 7.];
+    for beam_width in [1, 4] {
+        let mut previous = 0.;
+        for max_evaluations in [1, 2, 3, 4, 8, 32] {
+            let options = OptimizationOptions {
+                objective: PackingObjective::Knapsack,
+                beam_width,
+                max_evaluations,
+                ..Default::default()
+            };
+            let report = solve_1d_optimized(order.clone(), options).expect("budgeted solve").report;
+            let [a, b, c] = report.selected_quantities[..] else { panic!("lost demand row") };
+            assert!(a <= 2 && b <= 2 && c <= 2 && 6 * a + 5 * b + 4 * c <= 10);
+            assert_eq!(report.total_profit, (a + 5 * b + 7 * c) as f64);
+            assert!((previous..=14.).contains(&report.total_profit));
+            assert!(report.evaluations <= max_evaluations);
+            if max_evaluations <= 3 || beam_width == 1 {
+                assert!(report.search_truncated);
+            }
+            if max_evaluations == 32 && beam_width == 4 {
+                assert_eq!([a, b, c], [0, 0, 2]);
+            }
+            previous = report.total_profit;
+        }
+    }
+}
+
+#[test]
 fn open_area_search_checks_both_extent_orders_and_retains_a_valid_incumbent() {
     let problem = OptimizationProblem2D {
         packing: ConstrainedProblem2D {

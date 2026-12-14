@@ -785,9 +785,7 @@ fn repair_bins(
     let mut stack = vec![RepairFrame { state: initial, choices, next: 0 }];
     while let Some(frame) = stack.last_mut() {
         let Some(&choice) = frame.choices.get(frame.next) else {
-            if stack.pop().is_none() {
-                break;
-            }
+            stack.pop();
             continue;
         };
         if *explored == options.max_states {
@@ -810,10 +808,9 @@ fn repair_bins(
             continue;
         }
         let key = state_key(&child);
-        if visited.contains(&key) {
-            continue;
-        }
-        if visited.len() < 4_096 && !visited.insert(key) {
+        let duplicate =
+            if visited.len() < 4_096 { !visited.insert(key) } else { visited.contains(&key) };
+        if duplicate {
             continue;
         }
         let (choices, omitted) = repair_choices(problem, initial_free, &child, target, options);
@@ -1341,9 +1338,7 @@ fn canonical_pattern(
     let mut stack = vec![initial];
     while let Some(frame) = stack.last_mut() {
         let Some(&choice) = frame.choices.get(frame.next) else {
-            if stack.pop().is_none() {
-                break;
-            }
+            stack.pop();
             continue;
         };
         if nodes == budget.nodes || !budget.charge() {

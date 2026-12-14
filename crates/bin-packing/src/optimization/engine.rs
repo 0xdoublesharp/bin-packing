@@ -101,16 +101,13 @@ impl<P: Model> Evaluator<'_, P> {
         quantities: &[usize],
         extents: &[u32],
         one_bin: bool,
-    ) -> Result<Option<Candidate<P, P::Solution>>> {
-        if self.evaluations == self.options.max_evaluations {
-            self.truncated = true;
-            return Ok(None);
-        }
+    ) -> Result<Candidate<P, P::Solution>> {
+        debug_assert!(self.evaluations < self.options.max_evaluations);
         self.evaluations += 1;
         let candidate = self.model.evaluate(quantities, extents, one_bin, self.options)?;
         self.states = self.states.saturating_add(candidate.states);
         self.truncated |= candidate.truncated;
-        Ok(Some(candidate))
+        Ok(candidate)
     }
 }
 
@@ -187,15 +184,13 @@ pub(crate) fn solve<P: Model>(
     if linear {
         initial[0] = problem.packing.open_bound(axes).min(u128::from(initial[0])) as u32;
     }
-    let mut best = evaluator
-        .run(&requested, &initial, !axes.is_empty())?
-        .ok_or_else(|| invalid("search", "no initial evaluation"))?;
+    let mut best = evaluator.run(&requested, &initial, !axes.is_empty())?;
     if options.objective == PackingObjective::Knapsack {
         let mut frontier = vec![requested.clone()];
         let mut seen = BTreeSet::from([requested.clone()]);
         while !frontier.is_empty() && evaluator.evaluations < options.max_evaluations {
             let mut next = Vec::new();
-            for quantities in std::mem::take(&mut frontier) {
+            'expand: for quantities in std::mem::take(&mut frontier) {
                 for source in 0..quantities.len() {
                     if quantities[source] == minima[source] {
                         continue;
@@ -210,9 +205,7 @@ pub(crate) fn solve<P: Model>(
                     {
                         continue;
                     }
-                    let Some(candidate) = evaluator.run(&child, &dimensions, false)? else {
-                        break;
-                    };
+                    let candidate = evaluator.run(&child, &dimensions, false)?;
                     let value = profit(&candidate.selected, &profits);
                     if compare(&candidate, &best, options.objective, &requested, &minima, &profits)
                         .is_lt()
@@ -220,9 +213,9 @@ pub(crate) fn solve<P: Model>(
                         best = candidate;
                     }
                     next.push((value, profit(&child, &profits), child));
-                }
-                if evaluator.evaluations == options.max_evaluations {
-                    break;
+                    if evaluator.evaluations == options.max_evaluations {
+                        break 'expand;
+                    }
                 }
             }
             next.sort_by(|a, b| {
@@ -267,8 +260,7 @@ pub(crate) fn solve<P: Model>(
                     }
                     let evaluated = evaluator.run(&requested, &trial, true);
                     let candidate = match evaluated {
-                        Ok(Some(candidate)) => candidate,
-                        Ok(None) => break,
+                        Ok(candidate) => candidate,
                         Err(
                             BinPackingError::Infeasible1D { .. }
                             | BinPackingError::Infeasible2D { .. }

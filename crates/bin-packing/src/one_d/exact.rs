@@ -38,6 +38,16 @@ pub(super) fn solve_with_incumbent(
     options: &OneDOptions,
     incumbent: Option<&OneDSolution>,
 ) -> Result<OneDSolution> {
+    solve_with_budget(problem, options, incumbent, MAX_WORK, SearchWork::default())
+}
+
+fn solve_with_budget(
+    problem: &OneDProblem,
+    options: &OneDOptions,
+    incumbent: Option<&OneDSolution>,
+    mut pricing_work: usize,
+    mut search: SearchWork,
+) -> Result<OneDSolution> {
     if problem.stock.len() != 1 {
         return Err(BinPackingError::Unsupported(
             "column generation currently supports exactly one stock type".to_string(),
@@ -115,7 +125,6 @@ pub(super) fn solve_with_incumbent(
     if bound < heuristic.stock_count {
         patterns = initial_patterns(&quantities, &weights, capacity);
         let mut seen = patterns.iter().cloned().collect::<HashSet<_>>();
-        let mut pricing_work = MAX_WORK;
         for _ in 0..options.column_generation_rounds {
             let Ok(dual) = solve_dual_lp(&patterns, &quantities) else {
                 break;
@@ -172,7 +181,6 @@ pub(super) fn solve_with_incumbent(
     patterns.sort_by_cached_key(|p| std::cmp::Reverse(load(&p.counts, &weights)));
     let pool_capacity = patterns.first().map_or(capacity, |p| load(&p.counts, &weights) as u32);
     let mut cache = HashMap::new();
-    let mut search = SearchWork::default();
     let result = exact_search(
         &quantities,
         &patterns,
@@ -1152,6 +1160,51 @@ mod tests {
         assert_eq!(plan.stock_count, 20);
         assert!(plan.exact && plan.unplaced.is_empty());
         assert_eq!(plan.algorithm, "column_generation");
+    }
+
+    #[test]
+    fn exhausted_column_search_retains_the_physical_witness_and_only_proven_bounds() {
+        let p = OneDProblem {
+            stock: vec![Stock1D {
+                name: "bar".into(),
+                length: 10,
+                trim: 0,
+                kerf: 0,
+                cost: 1.,
+                available: None,
+            }],
+            demands: [(6, 3), (7, 3), (3, 1)]
+                .into_iter()
+                .map(|(length, quantity)| CutDemand1D {
+                    name: length.to_string(),
+                    length,
+                    quantity,
+                })
+                .collect(),
+        };
+        // Six cuts exceed half a bar. The short piece shares one of those bars.
+        let opts = OneDOptions {
+            column_generation_rounds: 1,
+            exact_pattern_limit: 32,
+            ..Default::default()
+        };
+        let witness = super::heuristics::solve_ffd(&p, &opts).expect("first fit");
+        assert_eq!(witness.stock_count, 6);
+        for work in [
+            super::SearchWork { states: super::MAX_MEMO_STATES, pattern_checks: 0 },
+            super::SearchWork { states: 0, pattern_checks: super::MAX_WORK },
+        ] {
+            let s =
+                super::solve_with_budget(&p, &opts, Some(&witness), 1, work).expect("interrupted");
+            assert_eq!(s.layouts, witness.layouts);
+            assert!(!s.exact);
+            assert_eq!(s.lower_bound, Some(5.));
+            assert!(s.metrics.notes.iter().any(|n| n.contains("pricing work limit")));
+            assert!(s.metrics.notes.iter().any(|n| n.contains("integer search work limit")));
+        }
+        let full = super::solve_with_incumbent(&p, &opts, Some(&witness)).expect("full search");
+        assert!(full.exact);
+        assert_eq!(full.lower_bound, Some(6.));
     }
 
     #[test]

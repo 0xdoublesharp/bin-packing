@@ -1864,6 +1864,90 @@ mod tests {
     }
 
     #[test]
+    fn repair_after_interruption_accounts_for_every_rectangle_and_kerf() {
+        let problem = TwoDProblem {
+            sheets: vec![],
+            demands: [(10, 6), (7, 14), (8, 3), (4, 5), (13, 8), (9, 6)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (width, height))| RectDemand2D {
+                    name: i.to_string(),
+                    width,
+                    height,
+                    quantity: 2,
+                    can_rotate: i % 2 == 1,
+                })
+                .collect(),
+        };
+        let (shapes, min_w, min_h) = fitting_shapes(&problem, 2, 20, 15).expect("each part fits");
+        let order = [0, 1, 2, 3, 4, 5, 5, 4, 3, 2, 1, 0];
+        let mut st =
+            RrScratch { out: vec![], left: vec![], rng: SmallRng::seed_from_u64(19), budget: 0 };
+        let (mut trees, mut sheets) = (vec![], vec![]);
+        for guillotine in [false, true] {
+            let cfg = Rr2DConfig {
+                cap_w: 20,
+                cap_h: 15,
+                kerf: 2,
+                min_w,
+                min_h,
+                shapes: &shapes,
+                lower: 1,
+                guillotine,
+                probe_budget: 10000,
+            };
+            for rule in 0..4 {
+                for blink in [false, true] {
+                    let mv = RrMove { k: 2, rule, blink };
+                    for (budget, limit) in
+                        [(0, u128::MAX), (2, u128::MAX), (10000, 0), (10000, u128::MAX)]
+                    {
+                        st.budget = budget;
+                        let outcome = if guillotine {
+                            recreate_k_guillotine(&mut trees, &cfg, &order, mv, limit, &mut st)
+                        } else {
+                            recreate_k_maxrects(&mut sheets, &cfg, &order, mv, limit, &mut st)
+                        };
+                        if budget < 10000 {
+                            assert!(matches!(outcome, RebuildOutcome::BudgetExhausted));
+                        } else if limit == 0 {
+                            assert!(matches!(outcome, RebuildOutcome::Rejected));
+                        } else {
+                            let RebuildOutcome::Accepted(loss) = outcome else {
+                                panic!("unbounded leftover allowance")
+                            };
+                            let mut copies = [0; 6];
+                            assert_eq!(
+                                loss,
+                                st.left.iter().map(|&i| u128::from(shapes[i].area)).sum::<u128>()
+                            );
+                            for &i in &st.left {
+                                copies[i] += 1;
+                            }
+                            for sheet in &st.out {
+                                for (j, p) in sheet.iter().enumerate() {
+                                    copies[p.row] += 1;
+                                    let sh = &shapes[p.row];
+                                    assert!(
+                                        sh.orients[..sh.orient_count]
+                                            .contains(&(p.w, p.h, p.rotated))
+                                    );
+                                    assert!(p.x + p.w <= 20 && p.y + p.h <= 15);
+                                    assert!(sheet[..j].iter().all(|q| p.x + p.w <= q.x
+                                        || q.x + q.w <= p.x
+                                        || p.y + p.h <= q.y
+                                        || q.y + q.h <= p.y));
+                                }
+                            }
+                            assert_eq!(copies, [2; 6]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn dense_sheet_repairs_validate_every_returned_placement() {
         use crate::two_d::bounds::best_dff_guide;
         let mut rng = SmallRng::seed_from_u64(0x5348_4545_5453);

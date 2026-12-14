@@ -82,6 +82,25 @@ fn solve_portfolio<const HYBRID: bool>(
     options: &ThreeDOptions,
     lower: u64,
 ) -> Result<ThreeDSolution> {
+    let sequential_early = {
+        #[cfg(feature = "parallel")]
+        {
+            lower > 0 && !crate::parallel::use_parallel()
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            lower > 0
+        }
+    };
+    run_portfolio::<HYBRID>(problem, options, lower, sequential_early)
+}
+
+fn run_portfolio<const HYBRID: bool>(
+    problem: &ThreeDProblem,
+    options: &ThreeDOptions,
+    lower: u64,
+    sequential_early: bool,
+) -> Result<ThreeDSolution> {
     use Constructor::{Layers, Ordinary};
     let candidates: &[Constructor] = if options.guillotine_required {
         &[
@@ -183,16 +202,6 @@ fn solve_portfolio<const HYBRID: bool>(
     // When running sequentially on a single-stock order (`lower > 0`), any complete
     // packing that hits the proven bound also fixes total_waste_volume and total_cost,
     // so no later candidate can improve upon it under `ThreeDSolution::is_better_than`.
-    let sequential_early = {
-        #[cfg(feature = "parallel")]
-        {
-            lower > 0 && !crate::parallel::use_parallel()
-        }
-        #[cfg(not(feature = "parallel"))]
-        {
-            lower > 0
-        }
-    };
     if sequential_early {
         let mut ran = tried - remaining.len();
         for &solver in remaining {
@@ -400,6 +409,41 @@ mod tests {
                 quantity: 1,
                 allowed_rotations: RotationMask3D::ALL,
             }],
+        }
+    }
+
+    #[test]
+    fn early_exit_and_full_portfolios_agree_on_inventory_and_optimality() {
+        for quantity in [Some(1), None] {
+            for guillotine_required in [false, true] {
+                for width in 3..=8 {
+                    let mut p = simple_problem();
+                    p.bins[0].quantity = quantity;
+                    p.demands[0].quantity = 6;
+                    p.demands.push(BoxDemand3D {
+                        name: "b".into(),
+                        width,
+                        height: 7,
+                        depth: 4,
+                        quantity: 4,
+                        allowed_rotations: RotationMask3D::ALL,
+                    });
+                    let opts =
+                        ThreeDOptions { guillotine_required, seed: Some(42), ..Default::default() };
+                    let lower = super::super::conditional::lower_bound(&p);
+                    assert!(lower > 0);
+                    let serial = run_portfolio::<true>(&p, &opts, lower, true).expect("early exit");
+                    let full = run_portfolio::<true>(&p, &opts, lower, false).expect("full");
+                    assert_eq!(serial.bin_count, full.bin_count);
+                    assert_eq!(serial.total_waste_volume, full.total_waste_volume);
+                    assert_eq!(serial.exact, full.exact);
+                    assert_eq!(serial.lower_bound, full.lower_bound);
+                    assert_eq!(serial.unplaced.is_empty(), quantity.is_none());
+                    assert_eq!(serial.unplaced.len(), full.unplaced.len());
+                    assert!(!serial.exact || serial.unplaced.is_empty());
+                    assert!(!guillotine_required || serial.guillotine);
+                }
+            }
         }
     }
 

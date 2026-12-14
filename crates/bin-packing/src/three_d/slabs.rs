@@ -198,7 +198,8 @@ mod tests {
         // A homogeneous grid holds at most eight. Mixed slabs hold ten.
         for dims in [[5, 6, 8], [6, 5, 8], [8, 6, 5]] {
             let problem = fixture(dims);
-            let result = mixed_slabs(&problem, 2).expect("solve").expect("volume proof");
+            let result =
+                crate::three_d::solve_3d(problem.clone(), Default::default()).expect("auto");
             verify(&problem, &result);
             assert_eq!(result.layouts[0].placements.len(), 10);
             assert_eq!(result.layouts[0].waste_volume, 0);

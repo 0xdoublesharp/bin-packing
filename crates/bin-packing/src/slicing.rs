@@ -1128,6 +1128,60 @@ mod tests {
     }
 
     #[test]
+    fn residual_search_matches_exhaustive_two_type_covers_and_rolls_back_on_exhaustion() {
+        // Counts are stored in byte lanes. The first pattern is deliberately
+        // dominated, so LP selection has to map back to the original indices.
+        for counts in [[1, 3, 0x0101, 0x0200], [1, 2, 0x0102, 0x0300]] {
+            for a in 1..=7 {
+                for b in 1..=7 {
+                    let demand = [a, b];
+                    let mut rem = [0; MAX_TYPES];
+                    rem[..2].copy_from_slice(&demand);
+                    let lp = solve_master_lp(&counts, &demand).expect("bounded");
+                    let (prices, per_bar) = integer_prices(&lp, &counts, 2);
+                    let ctx = ResidualCtx { counts: &counts, t: 2, prices: &prices, per_bar };
+                    // Enumerate the number of mixed sheets. Fill the rest
+                    // with the largest single-type pattern for each type.
+                    let optimum = (0..=b)
+                        .map(|mixed| {
+                            mixed
+                                + a.saturating_sub(mixed * lane(counts[2], 0))
+                                    .div_ceil(lane(counts[1], 0))
+                                + (b - mixed).div_ceil(lane(counts[3], 1))
+                        })
+                        .min()
+                        .expect("zero mixed");
+                    let replay = |plan: &[usize]| {
+                        assert_eq!(plan.len(), optimum);
+                        for (i, &need) in demand.iter().enumerate() {
+                            assert!(
+                                plan.iter().map(|&p| lane(counts[p], i)).sum::<usize>() >= need
+                            );
+                        }
+                    };
+                    for limit in [optimum - 1, optimum] {
+                        for mut probes in [0, 1, 3, 8192] {
+                            let mut plan = Vec::new();
+                            let full = probes == 8192;
+                            let found = solve_residual(&ctx, rem, limit, &mut plan, &mut probes);
+                            if full {
+                                assert_eq!(found, limit == optimum);
+                            }
+                            if found {
+                                replay(&plan);
+                            } else {
+                                assert!(plan.is_empty());
+                            }
+                        }
+                    }
+                    assert!(select_via_lp(&counts, &demand, 1, optimum).is_none());
+                    replay(&select_via_lp(&counts, &demand, 1, optimum + 1).expect("small cover"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn slicing_replays_mixed_pattern_counts_and_respects_stock_limits() {
         let run = |parts: &[Part<[u32; 3]>], size, limit| {
             pack(parts, size, 1, limit, true, |i, p, d| (i, p, d))
