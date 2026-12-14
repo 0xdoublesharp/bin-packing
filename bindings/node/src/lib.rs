@@ -127,7 +127,7 @@ pub fn solve3d(problem_json: String, options_json: Option<String>) -> napi::Resu
     let options =
         options_json.as_deref().map(parse_json::<ThreeDOptions>).transpose()?.unwrap_or_default();
     let solution = solve_3d(problem, options).map_err(to_napi_error)?;
-    serde_json::to_string(&solution).map_err(to_napi_error)
+    serde_json::to_string(&number_input::with_exact_volume(&solution)).map_err(to_napi_error)
 }
 
 /// Pack cartons with per-item weights and maximum payloads.

@@ -127,6 +127,31 @@ function loadingFixture() {
     item_rules:[{stackability_id:7,nesting_height:3,maximum_stackability:2,maximum_weight_above:3}],
     bin_rules:[{maximum_stack_density:{numerator:3,denominator:2},axle_limits:{axis:'z',front_position:0,rear_position:2,front_maximum:4,rear_maximum:5,front_tare:1,rear_tare:2}}]};
 }
+function verifyOptionalLimits(api) {
+  const loading=loadingFixture();
+  loading.item_rules[0].maximum_weight_above=undefined;
+  const axle=loading.bin_rules[0].axle_limits;
+  axle.front_tare=undefined;
+  axle.rear_tare=undefined;
+  const omitted=JSON.parse(JSON.stringify(loading));
+  for(const solve of [p=>api.solve3dLoading(p),p=>api.solve3dLoadingOptimized({packing:p})]) {
+    check(JSON.stringify(solve(loading))===JSON.stringify(solve(omitted)),'undefined loading limits must use their defaults');
+  }
+}
+function verifyLargeVolume(api) {
+  // Each cube is wider than half the bin on every axis, so each needs its own bin.
+  const problem={bins:[{name:'bin',width:32768,height:32768,depth:32768}],
+    demands:[{name:'cube',width:16385,height:16385,depth:16385,quantity:301,allowed_rotations:1}]};
+  const options={algorithm:'first_fit_decreasing_volume'};
+  const exact=301n*(32768n**3n-16385n**3n);
+  const solution=api.solve3d(problem,options);
+  check(solution.total_waste_volume===Number(exact),'numeric waste volume must remain compatible');
+  check(solution.total_waste_volume_exact===String(exact),'large waste volume must include exact decimal digits');
+  if(api.solve3dJson) {
+    const json=api.solve3dJson(JSON.stringify(problem),JSON.stringify(options));
+    check(JSON.parse(json).total_waste_volume_exact===String(exact),'JSON lost exact waste volume');
+  }
+}
 function extendedContract(api,dimensions,results) {
   const effort={max_evaluations:32,packing_max_states:64,beam_width:4};
   for(const dimension of dimensions.filter(d=>typeof d==='number')) {
@@ -138,7 +163,7 @@ function extendedContract(api,dimensions,results) {
         {bins:[{name:'stock',width:10,height:1,depth:1,quantity:1}],demands};
     const packing=dimension===1?source:{problem:source};
     const problem={packing,profits:[100,1]};
-    const count=api[`solve${dimension}dOptimized`](problem,{...effort,objective:'bin_count'});
+    const count=api[`solve${dimension}dOptimized`](problem,{...effort,objective:'bin_count',seed:undefined});
     const profit=api[`solve${dimension}dOptimized`](problem,{...effort,objective:'knapsack'});
     check(count.report.objective==='bin_count'&&JSON.stringify(count.report.selected_quantities)==='[0,2]',`${dimension}D count construction must maximize fulfilled copies under finite inventory`);
     const reversed=api[`solve${dimension}dOptimized`]({...problem,profits:[1,100]},{...effort,objective:'knapsack'});
@@ -194,9 +219,14 @@ function extendedContract(api,dimensions,results) {
     check(stack.items.length===2&&stack.items[0].y===0&&stack.items[1].y===3&&stack.items.every(i=>i.demand_index===0&&i.rotation==='xyz'),'nested source transforms');
     check(layout.axle_loads.front===4&&layout.axle_loads.rear===5,'exact axle reaction readback');
     results.loading3d=stacked;
-    for(const value of [NaN,Infinity,-Infinity,undefined,Number.MAX_SAFE_INTEGER+1]) {
+    verifyOptionalLimits(api);
+    for(const value of [-1,0.5,NaN,Infinity,-Infinity,Number.MAX_SAFE_INTEGER+1]) {
       const invalid=loadingFixture();invalid.item_rules[0].maximum_weight_above=value;
       mustReject(()=>api.solve3dLoading(invalid),'invalid nullable stack limit must fail',/safe integer/);
+      const tare=loadingFixture();tare.bin_rules[0].axle_limits.rear_tare=value;
+      mustReject(()=>api.solve3dLoading(tare),'invalid tare must fail',/safe integer/);
+    }
+    for(const value of [NaN,Infinity,-Infinity,undefined,Number.MAX_SAFE_INTEGER+1]) {
       const invalidDensity=loadingFixture();invalidDensity.bin_rules[0].maximum_stack_density.numerator=value;
       mustReject(()=>api.solve3dLoadingOptimized({packing:invalidDensity},effort),'invalid nested density must fail',/safe integer/);
       const invalidAxle=loadingFixture();invalidAxle.bin_rules[0].axle_limits.front_maximum=value;
@@ -270,6 +300,9 @@ function packageContract(api, dimensions=[1,2,3,'irregular']) {
     const options={algorithm:dimension===1?'best_fit_decreasing':dimension===2?'guillotine':'extreme_points',seed:42};
     const solution=api[`solve${dimension}d`](problem,options);
     verifySolution(dimension,problem,solution);
+    const solve=api[`solve${dimension}d`];
+    check(JSON.stringify(solve(problem,{...options,seed:undefined}))===JSON.stringify(solve(problem,{algorithm:options.algorithm})),
+      'undefined seed must behave like an omitted seed');
     let extra=0;
     for(let depth=0;depth<135;depth++)extra={nested:extra};
     mustReject(()=>api[`solve${dimension}d`]({toJSON:()=>({...problem,extra})},options),'deep toJSON input must fail',/nesting depth/);
@@ -383,6 +416,8 @@ function packageContract(api, dimensions=[1,2,3,'irregular']) {
     const grid={bins:[{name:'bin',width:7,height:5,depth:2}],demands:[{name:'box',width:4,height:2,depth:2,quantity:4,allowed_rotations:63}]};
     const tiled=api.solve3d(grid);
     verifySolution(3,grid,tiled);
+    check(!('total_waste_volume_exact' in tiled),'safe totals must keep the original result shape');
+    verifyLargeVolume(api);
     check(tiled.algorithm==='regular_grid'&&tiled.exact&&tiled.bin_count===2&&tiled.lower_bound===2,'3D grid proof');
     results.regular_grid=tiled;
     const constrained={problem:{bins:[{name:'carton',width:10,height:10,depth:10}],demands:[{name:'p',width:5,height:5,depth:5,quantity:2,allowed_rotations:1}]},item_weights:[6],bin_max_weights:[10]};

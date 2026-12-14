@@ -1,5 +1,6 @@
-//! Exact integer checks shared by the Node and WASM loading boundaries.
+//! Integer handling shared by the Node and WASM 3D bindings.
 
+use bin_packing::three_d::ThreeDSolution;
 use bin_packing::three_d::constrained::ConstrainedProblem3D;
 use bin_packing::three_d::loading::{LoadingProblem3D, LoadingSolution3D};
 
@@ -9,6 +10,24 @@ const PAYLOAD_OVERFLOW: &str = "bin payload exceeds JavaScript safe integers";
 
 fn is_safe_js_integer(value: u64) -> bool {
     value <= 9_007_199_254_740_991 // Number.MAX_SAFE_INTEGER
+}
+
+/// Only ordinary solves can exceed the safe range. Constrained and optimized
+/// solves use at most 256 nonempty bins of volume at most 2^45 each.
+pub(crate) fn with_exact_volume(solution: &ThreeDSolution) -> impl serde::Serialize + '_ {
+    #[derive(serde::Serialize)]
+    struct Output<'a> {
+        #[serde(flatten)]
+        solution: &'a ThreeDSolution,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total_waste_volume_exact: Option<String>,
+    }
+
+    let total = solution.total_waste_volume;
+    Output {
+        solution,
+        total_waste_volume_exact: (!is_safe_js_integer(total)).then(|| total.to_string()),
+    }
 }
 
 fn is_safe_js_sum(acc: u64, weight: u64) -> bool {

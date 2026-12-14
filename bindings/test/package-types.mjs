@@ -29,7 +29,9 @@ function signatureSource(alias, values) {
   const limits = values.candidates2d ?
     `const ${alias}Budgets: ${alias}.CandidateOptions2D[] = [{}, {max_waste_area: 0}, {max_waste_area: null}];\n`
     + `// @ts-expect-error limits use numeric areas\nconst ${alias}Invalid: ${alias}.CandidateOptions2D = {max_waste_area: '8'};\n` : '';
-  return limits + declarations.map(([key,fn,input,options,output])=>{
+  const volume = values[3] ?
+    `function ${alias}Waste(s: ${alias}.ThreeDSolution): bigint { return BigInt(s.total_waste_volume_exact ?? s.total_waste_volume); }\n` : '';
+  return limits + volume + declarations.map(([key,fn,input,options,output])=>{
     if(!values[key])return `// @ts-expect-error This dimension is excluded from the package.\n${alias}.${fn};\n`;
     return `const ${alias}${fn}: (problem: ${alias}.${input}, options?: ${alias}.${options} | null) => ${alias}.${output} = ${alias}.${fn};\n`
       + `const ${alias}${key}: ${alias}.${output} = ${JSON.stringify(values[key])};\n`;

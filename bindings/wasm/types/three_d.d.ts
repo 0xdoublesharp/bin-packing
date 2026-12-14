@@ -121,8 +121,10 @@ export interface ThreeDSolution {
   lower_bound: number | null;
   guillotine: boolean;
   bin_count: number;
-  /** Above Number.MAX_SAFE_INTEGER, sum BigInt(layout.waste_volume) over layouts for an exact total. */
+  /** May round above Number.MAX_SAFE_INTEGER. */
   total_waste_volume: number;
+  /** Exact decimal digits when the total exceeds Number.MAX_SAFE_INTEGER. */
+  total_waste_volume_exact?: string;
   total_cost: number;
   layouts: BinLayout3D[];
   bin_requirements: BinRequirement3D[];

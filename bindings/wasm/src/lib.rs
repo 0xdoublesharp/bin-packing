@@ -138,7 +138,7 @@ pub fn solve_3d_js(problem: JsValue, options: JsValue) -> Result<JsValue, JsErro
     let problem = from_js_value::<ThreeDProblem>(problem, "problem")?;
     let options = options_from_js::<ThreeDOptions>(options)?;
     let solution = solve_3d(problem, options).map_err(to_js_error)?;
-    to_js_value(&solution)
+    to_js_value(&number_input::with_exact_volume(&solution))
 }
 
 /// Pack cartons with payload limits. Weights must be safe JavaScript integers.
@@ -163,7 +163,7 @@ pub fn solve_3d_json(problem_json: &str, options_json: Option<String>) -> Result
     let problem = parse_json::<ThreeDProblem>(problem_json)?;
     let options = options_from_json::<ThreeDOptions>(options_json.as_deref())?;
     let solution = solve_3d(problem, options).map_err(to_js_error)?;
-    serde_json::to_string(&solution).map_err(to_js_error)
+    serde_json::to_string(&number_input::with_exact_volume(&solution)).map_err(to_js_error)
 }
 
 /// Optimize indexed linear profit, material or open dimensions.
@@ -288,19 +288,10 @@ pub fn version() -> String {
 // Inspect before JSON.stringify can turn non-finite limits into null/unlimited.
 #[cfg(any(feature = "one-d", feature = "two-d", feature = "three-d", feature = "irregular"))]
 fn check_js_field(value: &JsValue, field: &str) -> Result<(), JsError> {
-    let scalar = matches!(
-        field,
-        "maximum_weight_above"
-            | "numerator"
-            | "denominator"
-            | "front_maximum"
-            | "rear_maximum"
-            | "front_tare"
-            | "rear_tare"
-            | "seed"
-    );
-    if scalar {
-        let nullable = matches!(field, "maximum_weight_above" | "seed");
+    let required = matches!(field, "numerator" | "denominator" | "front_maximum" | "rear_maximum");
+    let nullable = matches!(field, "maximum_weight_above" | "seed");
+    let optional = nullable || matches!(field, "front_tare" | "rear_tare");
+    if required || (optional && !value.is_undefined()) {
         check_safe_number(value, nullable)?;
     }
     if matches!(field, "item_weights" | "bin_max_weights")

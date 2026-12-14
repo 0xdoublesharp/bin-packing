@@ -4,7 +4,8 @@ const native = require('./index.js');
 const { isNumberObject } = require('node:util').types;
 
 // Reject invalid numeric values before JSON can coerce them to null.
-const safeIntegerFields = new Set(['maximum_weight_above', 'numerator', 'denominator', 'front_maximum', 'rear_maximum', 'front_tare', 'rear_tare', 'seed']);
+const requiredIntegers = new Set(['numerator', 'denominator', 'front_maximum', 'rear_maximum']);
+const optionalIntegers = new Set(['maximum_weight_above', 'front_tare', 'rear_tare', 'seed']);
 function safeInteger(value, nullable) {
   if (nullable && value === null) return;
   if (!Number.isSafeInteger(value) || value < 0) throw new Error('weights and loading limits must be nonnegative JavaScript safe integers');
@@ -17,7 +18,9 @@ function stringify(value) {
   return JSON.stringify(value, function (field, item) {
     const depth = (depths.get(this) ?? -1) + 1;
     if (depth > 128) throw new Error('input exceeds the supported JSON nesting depth');
-    if (safeIntegerFields.has(field)) safeInteger(item, field === 'maximum_weight_above' || field === 'seed');
+    if (requiredIntegers.has(field) || (item !== undefined && optionalIntegers.has(field))) {
+      safeInteger(item, field === 'maximum_weight_above' || field === 'seed');
+    }
     if (weights.has(this)) safeInteger(item, weights.get(this));
     if (typeof item === 'number' && !Number.isFinite(item)) throw new Error('all numeric input fields must be finite');
     if (item && typeof item === 'object') {
