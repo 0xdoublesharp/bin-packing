@@ -303,7 +303,7 @@ fn solve_auto_unrestricted_fast(
             && s.is_better_than(&best)
         {
             best = s;
-            if best.unplaced.is_empty() && best.sheet_count <= lower {
+            if best.sheet_count <= lower {
                 return Ok(best);
             }
         }
@@ -311,34 +311,27 @@ fn solve_auto_unrestricted_fast(
             && s.is_better_than(&best)
         {
             best = s;
-            if best.unplaced.is_empty() && best.sheet_count <= lower {
-                return Ok(best);
-            }
         }
     }
-    if best.unplaced.is_empty()
-        && best.sheet_count > lower
-        && maxrects::has_multistart_geometric_ties(problem)
+    // Both remaining passes accept only complete layouts using strictly
+    // fewer sheets. A partial incumbent has no meaningful sheet cap.
+    if !best.unplaced.is_empty() || best.sheet_count <= lower {
+        return Ok(best);
+    }
+    if maxrects::has_multistart_geometric_ties(problem)
         && let Some(s) =
             maxrects::solve_multistart_for_auto(problem, options, best.sheet_count, lower)
-        && s.is_better_than(&best)
     {
+        debug_assert!(s.is_better_than(&best));
         best = s;
-        if best.unplaced.is_empty() && best.sheet_count <= lower {
+        if best.sheet_count <= lower {
             return Ok(best);
         }
     }
-    if best.unplaced.is_empty()
-        && best.sheet_count > lower
-        && problem.demands.iter().any(|d| d.can_rotate && d.width != d.height)
-        && let Some(s) = rotation_search::solve_rotation_search_for_auto(
-            problem,
-            options,
-            best.sheet_count,
-            lower,
-        )
-        && s.is_better_than(&best)
+    if let Some(s) =
+        rotation_search::solve_rotation_search_for_auto(problem, options, best.sheet_count, lower)
     {
+        debug_assert!(s.is_better_than(&best));
         best = s;
     }
     Ok(best)
@@ -498,12 +491,8 @@ pub(crate) use model::ItemInstance2D;
 /// dimensions using the requested algorithm. Returns the produced
 /// placements (in placement order) and any items that did not fit.
 ///
-/// This is a placement-only entrypoint used by the 3D layer/wall/column
-/// solvers. It does **not** call `TwoDProblem::validate` or
-/// `ensure_feasible_demands` — items that cannot fit the sheet in any
-/// allowed rotation are silently moved to the returned `unplaced` list
-/// rather than producing an error. The caller is responsible for the
-/// outer-level validation.
+/// The 3D layer, wall and column solvers validate the outer job. Items
+/// that cannot fit this sheet in any orientation stay in the remainder.
 #[cfg(any(test, feature = "three-d"))]
 pub(crate) fn place_into_sheet(
     items: &[ItemInstance2D],
@@ -523,15 +512,7 @@ pub(crate) fn place_into_sheet(
     let mut leftover: Vec<ItemInstance2D> = Vec::new();
     let mut feasible_items = Vec::new();
     for item in items {
-        // Defensive check: zero dimensions cannot have come from an
-        // expanded demand (validation rejects them upstream), but we still
-        // refuse to forward them to `solve_2d`.
-        if item.width == 0 || item.height == 0 {
-            debug_assert!(false, "place_into_sheet: zero-dimension item `{}`", item.name);
-            leftover.push(item.clone());
-            continue;
-        }
-
+        debug_assert!(item.width > 0 && item.height > 0);
         let fits_default = item.width <= sheet_width && item.height <= sheet_height;
         let fits_rotated =
             item.can_rotate && item.height <= sheet_width && item.width <= sheet_height;
@@ -546,11 +527,7 @@ pub(crate) fn place_into_sheet(
         return Ok((Vec::new(), leftover));
     }
 
-    // Build a synthetic single-sheet problem and reuse the existing solver
-    // dispatch. The synthetic name `__item_<feasible_index>__` lets us
-    // recover the original `ItemInstance2D` after `solve_2d` returns.
-    // All names are replaced before dispatch, so matching user labels
-    // (including names that look like placeholders) cannot collide.
+    // Give each feasible item its own row, even when display names repeat.
     let problem = TwoDProblem {
         sheets: vec![Sheet2D {
             name: "__placement_sheet__".to_string(),
@@ -565,7 +542,7 @@ pub(crate) fn place_into_sheet(
             .iter()
             .enumerate()
             .map(|(feasible_idx, item)| RectDemand2D {
-                name: format!("__item_{feasible_idx}__"),
+                name: feasible_idx.to_string(),
                 width: item.width,
                 height: item.height,
                 quantity: 1,
@@ -579,27 +556,13 @@ pub(crate) fn place_into_sheet(
     let mut placements: Vec<Placement2D> =
         solution.layouts.into_iter().flat_map(|layout| layout.placements).collect();
 
-    // Restore the original item names by parsing the placeholder index
-    // back into the `feasible_items` array.
-    for placement in placements.iter_mut() {
-        if let Some(idx_str) =
-            placement.name.strip_prefix("__item_").and_then(|rest| rest.strip_suffix("__"))
-            && let Ok(feasible_idx) = idx_str.parse::<usize>()
-            && let Some(item) = feasible_items.get(feasible_idx)
-        {
-            placement.name = item.name.clone();
-        }
+    for placement in &mut placements {
+        let index = candidates::source(&placement.name, feasible_items.len())?;
+        placement.name.clone_from(&feasible_items[index].name);
     }
-
-    // Items that `solve_2d` failed to place go back into `leftover`.
     for demand in solution.unplaced {
-        if let Some(idx_str) =
-            demand.name.strip_prefix("__item_").and_then(|rest| rest.strip_suffix("__"))
-            && let Ok(feasible_idx) = idx_str.parse::<usize>()
-            && let Some(item) = feasible_items.get(feasible_idx)
-        {
-            leftover.push((*item).clone());
-        }
+        let index = candidates::source(&demand.name, feasible_items.len())?;
+        leftover.push(feasible_items[index].clone());
     }
 
     Ok((placements, leftover))
@@ -863,6 +826,67 @@ mod tests {
         assert!(multistart.is_better_than(&skyline_min_waste));
         assert_eq!(auto.sheet_count, multistart.sheet_count);
         assert_eq!(auto.total_waste_area, multistart.total_waste_area);
+    }
+
+    #[test]
+    fn fast_portfolios_conserve_source_rows_across_rotation_and_inventory_limits() {
+        use rand::{Rng, SeedableRng, rngs::SmallRng};
+        let mut rng = SmallRng::seed_from_u64(0x504c_5957);
+        for case in 0..48 {
+            let quantity = match case % 4 {
+                0 => Some(1),
+                1 => Some(3),
+                _ => None,
+            };
+            let p = TwoDProblem {
+                sheets: vec![Sheet2D {
+                    name: "stock".into(),
+                    width: 81,
+                    height: 60,
+                    kerf: case % 3,
+                    edge_kerf_relief: false,
+                    quantity,
+                    cost: 1.,
+                }],
+                demands: (0..9)
+                    .map(|i| RectDemand2D {
+                        name: i.to_string(),
+                        width: if case >= 24 {
+                            10 + 10 * (rng.next_u32() % 4)
+                        } else {
+                            10 + (rng.next_u32() % 24)
+                        },
+                        height: if case >= 24 {
+                            10 + 10 * (rng.next_u32() % 4)
+                        } else {
+                            8 + (rng.next_u32() % 25)
+                        },
+                        quantity: if case == 47 { 29 } else { 2 + i % 3 },
+                        can_rotate: case % 5 != 0 && i % 4 != 0,
+                    })
+                    .collect(),
+            };
+            let lower = lower_bound_2d(&p).expect("bound");
+            for guillotine_required in [false, true] {
+                let options = TwoDOptions {
+                    guillotine_required,
+                    seed: Some(u64::from(case)),
+                    ..Default::default()
+                };
+                let s = if guillotine_required {
+                    solve_auto_guillotine_fast(&p, &options, lower)
+                } else {
+                    solve_auto_unrestricted_fast(&p, &options, lower)
+                }
+                .expect("fast layout");
+                bounded_search::validate_solution(&p, &s).expect("valid assignment");
+                assert!(s.sheet_count <= quantity.unwrap_or(usize::MAX));
+                assert!(!s.unplaced.is_empty() || s.sheet_count >= lower);
+                if guillotine_required {
+                    geometry::assert_slicing(&s);
+                }
+            }
+        }
     }
 
     #[test]

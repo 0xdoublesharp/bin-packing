@@ -510,27 +510,11 @@ mod tests {
     }
 
     #[test]
-    fn auto_does_not_error_on_simple_problem() {
-        let problem = simple_problem();
-        let options = ThreeDOptions::default();
-        let result = solve_auto(&problem, &options);
-        assert!(result.is_ok(), "expected Ok, got {result:?}");
-    }
-
-    #[test]
-    fn auto_preserves_winning_leaf_algorithm() {
-        let problem = simple_problem();
-        let options = ThreeDOptions::default();
-        let solution = solve_auto(&problem, &options).expect("solve_auto should succeed");
+    fn auto_reports_the_selected_algorithm_and_portfolio() {
+        let solution =
+            solve_auto(&simple_problem(), &ThreeDOptions::default()).expect("auto solve");
         assert_ne!(solution.algorithm, "auto");
         assert!(!solution.algorithm.is_empty());
-    }
-
-    #[test]
-    fn auto_adds_diagnostic_note() {
-        let problem = simple_problem();
-        let options = ThreeDOptions::default();
-        let solution = solve_auto(&problem, &options).expect("solve_auto should succeed");
         let has_note = solution.metrics.notes.iter().any(|n| n.starts_with("auto: tried "));
         assert!(has_note, "expected diagnostic note, got {:?}", solution.metrics.notes);
     }

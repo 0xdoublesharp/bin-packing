@@ -83,6 +83,14 @@ mod different_name;
             self.assertEqual(ranges[path.resolve()], [(1, 3), (4, 5), (6, 7), (9, 10), (13, 15)])
             self.assertEqual(external, {(core / 'helpers.rs').resolve()})
 
+    def test_conjunctive_feature_tests_are_excluded_but_shipping_features_count(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'lib.rs'
+            path.write_text('#[cfg(all(test, feature = "three-d"))]\nmod tests {}\n'
+                            '#[cfg(any(test, feature = "three-d"))]\nfn live() {}\n')
+            ranges, _ = REPORT.test_scope(path.parent)
+            self.assertEqual(ranges[path.resolve()], [(1, 2)])
+
     def test_unrecognized_or_unterminated_test_items_fail_closed(self):
         for source in ['#[cfg(test)]\nimpl Thing {}\n', '#[cfg(test)]\nmod tests {\n',
                        'mod nested {\n    #[cfg(test)]\n    fn test() {}\n}\n']:

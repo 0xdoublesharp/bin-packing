@@ -182,9 +182,8 @@ fn prepare(problem: &IrregularProblem, options: &IrregularOptions) -> Result<Pre
                 continue;
             }
             let steps = (span / options.rotation_step_degrees).ceil() as usize;
-            if steps > 3_600 {
-                return Err(constraint("allowed_rotations", "too many angular samples"));
-            }
+            // Validated spans are at most 360° and the minimum step is 0.1°.
+            debug_assert!(steps <= 3_600);
             if steps == 0 {
                 angles.push(range.start);
             } else {

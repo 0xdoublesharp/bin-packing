@@ -1466,6 +1466,46 @@ mod tests {
     }
 
     #[test]
+    fn staged_and_free_jobs_replay_with_bounded_search_and_short_stock() {
+        use crate::two_d::constrained::{
+            ConstrainedOptions2D, solve_2d_constrained, validate_2d_constrained,
+        };
+        for case in 0..12 {
+            let mut p = problem(&[(3, 5, 3), (4, 3, 2), (6, 2, 1), (2, 2, 2)]);
+            let stock = &mut p.packing.problem.sheets[0];
+            stock.kerf = case % 2;
+            stock.quantity = Some(1);
+            let mut extra = stock.clone();
+            extra.width = 8;
+            extra.height = 9;
+            extra.cost = 0.75;
+            if case % 3 == 0 {
+                p.packing.problem.sheets.push(extra);
+            }
+            for (i, d) in p.packing.problem.demands.iter_mut().enumerate() {
+                d.can_rotate = !(i + case as usize).is_multiple_of(3);
+            }
+            p.rules.max_stages = Some(2 + case as usize % 2);
+            let max_states = [0, 1, 9, 128][case as usize % 4];
+            let staged =
+                solve_2d_staged(p.clone(), StagedOptions2D { max_states, ..Default::default() })
+                    .expect("staged");
+            validate_2d_staged(&p, &staged).expect("physical tree");
+            let free = solve_2d_constrained(
+                p.packing.clone(),
+                ConstrainedOptions2D { max_states, ..Default::default() },
+            )
+            .expect("free");
+            validate_2d_constrained(&p.packing, &free).expect("free layout");
+            assert!(free.explored_states <= max_states && staged.explored_states <= max_states);
+            assert_eq!(
+                staged.production_order.len() + staged.unplaced_quantities.iter().sum::<usize>(),
+                8
+            );
+        }
+    }
+
+    #[test]
     fn staged_construction_emits_real_two_stage_column_cuts() {
         let input = problem(&[(4, 3, 1), (4, 7, 1), (6, 5, 2)]);
         let result =
@@ -1757,6 +1797,24 @@ mod tests {
     }
 
     #[test]
+    fn staged_caps_reject_excess_defects_rows_and_copies_separately() {
+        let mut damaged = problem(&[(1, 1, 1)]);
+        damaged.packing.problem.sheets[0].width = 200;
+        damaged.packing.constraints = vec![SheetConstraints2D {
+            defects: (0..129)
+                .map(|x| super::super::constrained::Defect2D { x, y: 0, width: 1, height: 1 })
+                .collect(),
+            ..Default::default()
+        }];
+        for oversized in [problem(&[(1, 1, 129)]), problem(&[(1, 1, 1); 65]), damaged] {
+            assert!(matches!(
+                solve_2d_staged(oversized, Default::default()),
+                Err(BinPackingError::InvalidConstraint { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn malformed_rules_fail_with_structured_errors() {
         let mut input = problem(&[(4, 3, 1)]);
         input.rules.max_stages = Some(0);
@@ -1934,6 +1992,13 @@ mod tests {
         forged.trees[0].nodes.clear();
         forgeries.push(forged);
         let mut forged = valid.clone();
+        forged.trees[0].nodes[0].region.x += 1;
+        forgeries.push(forged);
+        let mut forged = valid.clone();
+        let duplicate = forged.trees[0].nodes[0].clone();
+        forged.trees[0].nodes.resize(4096, duplicate);
+        forgeries.push(forged);
+        let mut forged = valid.clone();
         if let StagedAction2D::Cut { children, .. } = &mut forged.trees[0].nodes[0].action {
             children.pop().expect("second child");
         }
@@ -1948,6 +2013,7 @@ mod tests {
         }
         for action in [
             StagedAction2D::Part { demand_index: usize::MAX, rotated: false },
+            StagedAction2D::Part { demand_index: 1, rotated: false },
             StagedAction2D::Part { demand_index: 0, rotated: true },
             StagedAction2D::Waste,
         ] {

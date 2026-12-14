@@ -974,3 +974,34 @@ fn loading_rejects_unsupported_or_misaligned_physical_constraints() {
     assert_eq!(result.layouts[0].stacks[0].items[0].rotation, Rotation3D::Zyx);
     validate_loading_3d(&zyx, &result).expect("permitted alternate upright orientation");
 }
+
+#[test]
+fn crowded_load_search_respects_the_move_limit_and_inventory() {
+    let mut p =
+        problem(10, 8, 10, (0..12).map(|i| demand(2 + i % 4, 3 + i % 5, 3 + i % 3, 1)).collect());
+    p.packing.problem.bins[0].quantity = Some(1);
+    for (width, height, depth) in [(8, 5, 7), (6, 4, 8), (5, 5, 4)] {
+        p.packing.problem.bins.push(Bin3D {
+            name: format!("stock{width}"),
+            width,
+            height,
+            depth,
+            quantity: Some(1),
+            cost: 0.5,
+        });
+    }
+    for (i, d) in p.packing.problem.demands.iter_mut().enumerate() {
+        d.name = i.to_string();
+        d.allowed_rotations = RotationMask3D::ALL;
+    }
+    for max_states in [7, 300] {
+        let result =
+            solve_loading_3d(p.clone(), LoadingOptions3D { max_states, ..Default::default() })
+                .expect("crowded");
+        validate_loading_3d(&p, &result).expect("replay");
+        let placed: usize =
+            result.layouts.iter().flat_map(|l| &l.stacks).map(|s| s.items.len()).sum();
+        assert_eq!(placed + result.unplaced.iter().map(|u| u.quantity).sum::<usize>(), 12);
+        assert!(result.search_truncated && result.explored_states <= max_states);
+    }
+}

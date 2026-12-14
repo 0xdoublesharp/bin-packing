@@ -350,6 +350,47 @@ mod tests {
     }
 
     #[test]
+    fn deserialized_extents_reject_bad_parts_overlap_and_unrepresentable_relief() {
+        let layout = |width, height, placements| SheetLayout2D {
+            width,
+            height,
+            placements,
+            sheet_name: "sheet".into(),
+            cost: 1.,
+            used_area: 0,
+            waste_area: 0,
+            kerf_area: 0,
+            largest_usable_drop_area: 0,
+            sum_sq_usable_drop_areas: 0,
+        };
+        for (w, h, p) in [
+            (0, 8, part(0)),
+            (8, 0, part(0)),
+            (3, 8, part(0)),
+            (8, 3, part(0)),
+            (8, 8, Placement2D { width: 0, ..part(0) }),
+            (8, 8, Placement2D { height: 0, ..part(0) }),
+            (8, 8, part(8)),
+            (u32::MAX, 8, Placement2D { y: 5, ..part(0) }),
+            (8, u32::MAX, part(5)),
+        ] {
+            assert!(layout(w, h, vec![p.clone()]).checked_extent().is_err());
+            assert!(slicing_tree(&[p], w, h).is_err());
+        }
+        assert_eq!(
+            layout(8, 8, vec![part(0), part(5)]).checked_extent().expect("one unit of relief"),
+            (9, 8)
+        );
+        for overlap in [part(3), Placement2D { y: 5, ..part(0) }] {
+            let mut p = part(0);
+            if overlap.y > 0 {
+                p.y = 1;
+            }
+            assert!(layout(8, 8, vec![p, overlap]).checked_extent().is_err());
+        }
+    }
+
+    #[test]
     fn external_geometry_enforces_inventory_and_recomputes_material_metrics() {
         let problem = TwoDProblem {
             sheets: vec![Sheet2D {
@@ -382,6 +423,8 @@ mod tests {
             (0, part(4)),
             (1, part(5)),
             (0, part(6)),
+            (0, Placement2D { width: 3, ..part(5) }),
+            (0, Placement2D { y: 1, ..part(5) }),
             (0, Placement2D { rotated: true, ..part(5) }),
         ] {
             assert!(

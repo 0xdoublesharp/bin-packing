@@ -98,10 +98,6 @@ impl RotSet {
         self.0 & (1 << r.bit()) != 0
     }
 
-    fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
     fn iter(self) -> impl Iterator<Item = Rotation3D> {
         ALL_ROTATIONS.into_iter().filter(move |&r| self.contains(r))
     }
@@ -191,11 +187,23 @@ fn face_match_count(
     use_rotations: bool,
 ) -> usize {
     let bs = sorted3(bin);
-    // Map face_key -> (smallest_thick, first_shape_idx, second_smallest_thick)
-    let mut bucket: BTreeMap<(usize, u32, u32), (u32, usize, u32)> = BTreeMap::new();
+    let mut bucket: BTreeMap<FaceKey, (u32, usize)> = BTreeMap::new();
     let mut matched = vec![false; shapes.len()];
+    // The thinnest earlier block gives the most room for the next partner.
+    let mut record = |key: FaceKey, thick: u32, limit: u32, i: usize| {
+        if shapes[i].items.len() >= 2 && thick * 2 <= limit {
+            matched[i] = true;
+        }
+        let first = bucket.entry(key).or_insert((thick, i));
+        if first.1 != i && first.0 + thick <= limit {
+            matched[i] = true;
+            matched[first.1] = true;
+        }
+        if thick < first.0 {
+            *first = (thick, i);
+        }
+    };
     for (si, sh) in shapes.iter().enumerate() {
-        let copies = sh.items.len();
         if s3_mode {
             let mut seen_f = [(0u32, 0u32, 0u32); 3];
             let mut nf = 0usize;
@@ -207,23 +215,7 @@ fn face_match_count(
                 }
                 seen_f[nf] = (u, v, thick);
                 nf += 1;
-                if copies >= 2 && thick.saturating_mul(2) <= max_t {
-                    matched[si] = true;
-                }
-                let e = bucket.entry((0, u, v)).or_insert((u32::MAX, usize::MAX, u32::MAX));
-                if e.0 != u32::MAX && e.0.saturating_add(thick) <= max_t {
-                    matched[si] = true;
-                    if e.1 < shapes.len() {
-                        matched[e.1] = true;
-                    }
-                }
-                if thick < e.0 {
-                    e.2 = e.0;
-                    e.0 = thick;
-                    e.1 = si;
-                } else if thick < e.2 {
-                    e.2 = thick;
-                }
+                record((0, u, v), thick, max_t, si);
             }
         } else {
             let rots: Vec<Rotation3D> =
@@ -244,23 +236,7 @@ fn face_match_count(
                         continue;
                     }
                     seen_f.push(fkey);
-                    if copies >= 2 && s[axis].saturating_mul(2) <= bin[axis] {
-                        matched[si] = true;
-                    }
-                    let e = bucket.entry((axis, u, v)).or_insert((u32::MAX, usize::MAX, u32::MAX));
-                    if e.0 != u32::MAX && e.0.saturating_add(s[axis]) <= bin[axis] {
-                        matched[si] = true;
-                        if e.1 < shapes.len() {
-                            matched[e.1] = true;
-                        }
-                    }
-                    if s[axis] < e.0 {
-                        e.2 = e.0;
-                        e.0 = s[axis];
-                        e.1 = si;
-                    } else if s[axis] < e.2 {
-                        e.2 = s[axis];
-                    }
+                    record((axis, u, v), s[axis], bin[axis], si);
                 }
             }
         }
@@ -373,25 +349,17 @@ fn slab_pack_bucket(
 ) -> Vec<Vec<(usize, Rotation3D)>> {
     // Fast thickest-first greedy pass over all copies in this bucket when they cover all items.
     let mut out = Vec::new();
-    let mut avail: Vec<(u32, usize, Rotation3D, u16)> = Vec::new();
     let mut rem = supply.to_vec();
-    let mut sorted = group.to_vec();
-    sorted.sort_unstable_by_key(|&(w, id, _)| (Reverse(w), id));
-
-    for &(w, id, g) in &sorted {
-        // Maximum copies of block `id` available in `rem`.
-        let max_c = blocks[id].counts.iter().map(|&(s, c)| rem[s as usize] / c).min().unwrap_or(0);
-        if max_c > 0 {
-            avail.push((w, id, g, max_c));
-        }
-    }
+    let mut avail = group.to_vec();
+    avail.sort_unstable_by_key(|&(w, id, _)| (Reverse(w), id));
 
     // Greedily assemble tight slabs (thickest-first) without exceeding `supply`.
     let mut start_idx = 0usize;
     while start_idx < avail.len() {
-        let (aw, aid, ag, _) = avail[start_idx];
+        let (aw, aid, ag) = avail[start_idx];
         let can_anchor = blocks[aid].counts.iter().all(|&(s, c)| rem[s as usize] >= c);
-        if !can_anchor || aw > capacity {
+        debug_assert!(aw < capacity);
+        if !can_anchor {
             start_idx += 1;
             continue;
         }
@@ -401,7 +369,7 @@ fn slab_pack_bucket(
         }
         let mut room = capacity - aw;
         row.push((aid, ag));
-        for &(w, id, g, _) in &avail[start_idx..] {
+        for &(w, id, g) in &avail[start_idx..] {
             if room == 0 {
                 break;
             }
@@ -539,7 +507,7 @@ impl MultisetForest {
         pair: JoinPair,
         bin: [u32; 3],
         allow_existing: bool,
-    ) -> Option<(usize, bool)> {
+    ) -> Option<(usize, Rotation3D)> {
         let JoinPair { left, g_left, right, g_right, axis } = pair;
         if self.budget == 0 || self.blocks.len() >= MAX_NODES {
             return None;
@@ -566,15 +534,20 @@ impl MultisetForest {
                 .right_shift(g_left)
                 .intersect(self.blocks[right].allowed.right_shift(g_right))
         };
-        if allowed.is_empty() || fitting_rotation(size, allowed, bin).is_none() {
-            return None;
-        }
+        fitting_rotation(size, allowed, bin)?;
         let canon_size = if self.s3_mode { sorted3(size) } else { size };
         let entry = self.seen.entry((canon_size, inventory));
         if let std::collections::hash_map::Entry::Occupied(old) = &entry {
             let &(old_id, old_rot) = old.get();
             if (old_rot.0 & allowed.0) == allowed.0 {
-                return allow_existing.then_some((old_id, false));
+                // Canonical S3 keys forget the axis on which the slab was built.
+                // Continue on the requested face even when a different join built it.
+                if !allow_existing {
+                    return None;
+                }
+                let old_size = self.blocks[old_id].size;
+                let rotation = old_rot.iter().find(|&r| apply_size(r, old_size) == size)?;
+                return Some((old_id, rotation));
             }
         }
         // Only materialize sparse counts for surviving blocks. The cover
@@ -599,7 +572,7 @@ impl MultisetForest {
             leaves,
             source: Source::Split { left, g_left, right, g_right, axis, left_span: sl[axis] },
         });
-        Some((id, true))
+        Some((id, Rotation3D::Xyz))
     }
 
     fn try_join(
@@ -623,7 +596,29 @@ impl MultisetForest {
         let mut queue: VecDeque<usize> = (0..self.blocks.len()).collect();
         let mut extended = vec![false; MAX_NODES];
         let mut exact_roots: Vec<(usize, Rotation3D)> = Vec::new();
-        let mut exact_seen: BTreeSet<usize> = BTreeSet::new();
+        let mut exact_seen = BTreeSet::new();
+        let bin_volume = volume_u64(bin[0], bin[1], bin[2]);
+        // Every leaf and join has a fitting rotation. Equality of volumes
+        // therefore implies an exact fill, including axis permutations.
+        let mut record_exact = |id: usize, block: &Block| {
+            if block.volume != bin_volume {
+                return false;
+            }
+            if exact_seen.insert(id)
+                && let Some(rot) = fitting_rotation(block.size, block.allowed, bin)
+            {
+                exact_roots.push((id, rot));
+            }
+            true
+        };
+        let s3_mode = self.s3_mode;
+        let is_full_face = |(axis, u, v): FaceKey| {
+            if s3_mode {
+                (u, v) == (bs[0], bs[1]) || (u, v) == (bs[0], bs[2]) || (u, v) == (bs[1], bs[2])
+            } else {
+                (axis, u, v) == face(bin, axis)
+            }
+        };
 
         while let Some(id) = queue.pop_front() {
             if self.budget == 0 || self.blocks.len() >= MAX_NODES {
@@ -631,19 +626,7 @@ impl MultisetForest {
             }
             let b_size = self.blocks[id].size;
             let b_allowed = self.blocks[id].allowed;
-            if self.s3_mode {
-                if sorted3(b_size) == bs
-                    && let Some(rot) = fitting_rotation(b_size, b_allowed, bin)
-                {
-                    if exact_seen.insert(id) {
-                        exact_roots.push((id, rot));
-                    }
-                    continue;
-                }
-            } else if let Some(rot) = b_allowed.iter().find(|&r| apply_size(r, b_size) == bin) {
-                if exact_seen.insert(id) {
-                    exact_roots.push((id, rot));
-                }
+            if record_exact(id, &self.blocks[id]) {
                 continue;
             }
 
@@ -691,12 +674,7 @@ impl MultisetForest {
                 let key = (axis, u, v);
                 // Defer full-bin-face slabs directly to the 1D slab packer / subset-sum
                 // so crowded slab faces never saturate MAX_NODES during pairwise BFS.
-                let is_full_bin_face = if self.s3_mode {
-                    (u, v) == (bs[0], bs[1]) || (u, v) == (bs[0], bs[2]) || (u, v) == (bs[1], bs[2])
-                } else {
-                    key == face(bin, axis)
-                };
-                if is_full_bin_face {
+                if is_full_face(key) {
                     let bucket = faces.entry(key).or_default();
                     if bucket.len() < 256 {
                         bucket.push((thick, id, g));
@@ -748,16 +726,18 @@ impl MultisetForest {
         // Slab-pack any multi-block face buckets. Always process full-bin faces first
         // so smaller-area full bin faces (e.g. H*D when W >> H, D) are never evicted by
         // larger partial faces on another axis.
-        let is_full_face = |(axis, u, v): (usize, u32, u32)| -> bool {
-            if self.s3_mode {
-                (u, v) == (bs[0], bs[1]) || (u, v) == (bs[0], bs[2]) || (u, v) == (bs[1], bs[2])
-            } else {
-                (axis, u, v) == face(bin, axis)
-            }
-        };
         let mut slab_buckets: Vec<SlabBucket> = faces
             .into_iter()
-            .filter(|(_, bucket)| bucket.len() >= 2)
+            .filter(|(key, bucket)| {
+                // Full faces bypass pairwise joins. A single shape can still
+                // tile the bin when its inventory supplies multiple copies.
+                let [(_, id, _)] = bucket.as_slice() else { return true };
+                is_full_face(*key)
+                    && self.blocks[*id]
+                        .counts
+                        .iter()
+                        .all(|&(s, n)| self.supply[s as usize] >= 2 * n)
+            })
             .map(|(k, bucket)| (!is_full_face(k), surface_area_u64(k.1, k.2), k, bucket))
             .collect();
         slab_buckets.sort_unstable_by_key(|&(not_full, area, k, _)| (not_full, Reverse(area), k));
@@ -775,10 +755,9 @@ impl MultisetForest {
             // Run bounded 1D subset-sum FIRST on slab buckets (up to 256 slabs!) before
             // non-exact greedy packing so `self.seen` never hides intermediate slabs that
             // complete 3-slab or 4-slab exact bins.
-            let (_, bu, bv) = face(bin, axis);
             let mut b_sorted = bucket.clone();
             b_sorted.sort_unstable_by_key(|&(w, id, _)| (w, id));
-            if b_sorted.len() <= 256 {
+            {
                 let mut stack: Vec<(usize, usize, Rotation3D)> =
                     b_sorted.iter().enumerate().map(|(j, &(_, id, g))| (j, id, g)).collect();
                 let mut slab_probes = self.budget.min(6_144);
@@ -788,19 +767,10 @@ impl MultisetForest {
                         break;
                     }
                     let cur_s = apply_size(g_id, self.blocks[id].size);
-                    let room = cap.saturating_sub(cur_s[axis]);
-                    if room == 0 {
-                        let is_exact =
-                            if self.s3_mode { sorted3(cur_s) == bs } else { cur_s == bin };
-                        if is_exact
-                            && let Some(rot) =
-                                fitting_rotation(self.blocks[id].size, self.blocks[id].allowed, bin)
-                            && exact_seen.insert(id)
-                        {
-                            exact_roots.push((id, rot));
-                        }
-                        continue;
-                    }
+                    // Initial slabs have thickness < cap. Only additions up to
+                    // half the remaining room are pushed back on the stack.
+                    debug_assert!(cur_s[axis] < cap);
+                    let room = cap - cur_s[axis];
                     let rest = &b_sorted[start..];
                     let short = rest.partition_point(|&(w, _, _)| w <= room / 2);
                     for (j, &(_, other, g_other)) in rest[..short].iter().enumerate() {
@@ -816,7 +786,7 @@ impl MultisetForest {
                             continue;
                         }
                         slab_probes -= 1;
-                        if let Some((next, _)) = self.try_join_inner(
+                        if let Some((next, rotation)) = self.try_join_inner(
                             JoinPair {
                                 left: id,
                                 g_left: g_id,
@@ -831,7 +801,7 @@ impl MultisetForest {
                             extended[other] = true;
                             let next_start = start + j;
                             if visited_partials.insert((next_start, next)) {
-                                stack.push((next_start, next, Rotation3D::Xyz));
+                                stack.push((next_start, next, rotation));
                             }
                         }
                     }
@@ -862,20 +832,7 @@ impl MultisetForest {
                         ) {
                             extended[id] = true;
                             extended[other] = true;
-                            let nsz = self.blocks[next].size;
-                            let is_exact = if self.s3_mode {
-                                sorted3(nsz) == bs
-                            } else {
-                                nsz == bin
-                                    || (cur_s[(axis + 1) % 3], cur_s[(axis + 2) % 3]) == (bu, bv)
-                            };
-                            if is_exact
-                                && let Some(rot) =
-                                    fitting_rotation(nsz, self.blocks[next].allowed, bin)
-                                && exact_seen.insert(next)
-                            {
-                                exact_roots.push((next, rot));
-                            }
+                            record_exact(next, &self.blocks[next]);
                         }
                     }
                 }
@@ -884,15 +841,11 @@ impl MultisetForest {
             // Greedy thickest-first slab assembly (exact then maximal for widened bins).
             for exact_only in [true, false] {
                 let rows = slab_pack_bucket(&bucket, &self.blocks, &self.supply, cap, exact_only);
-                for row in rows {
-                    if row.len() < 2 {
-                        continue;
-                    }
+                'row: for row in rows {
                     let mut root = row[0].0;
                     let mut g_root = row[0].1;
-                    let mut ok = true;
                     for &(other, g_other) in &row[1..] {
-                        if let Some((next, _)) = self.try_join_inner(
+                        if let Some((next, rotation)) = self.try_join_inner(
                             JoinPair {
                                 left: root,
                                 g_left: g_root,
@@ -906,53 +859,29 @@ impl MultisetForest {
                             extended[root] = true;
                             extended[other] = true;
                             root = next;
-                            g_root = Rotation3D::Xyz;
+                            g_root = rotation;
                         } else {
-                            ok = false;
-                            break;
+                            continue 'row;
                         }
                     }
-                    if ok && exact_only {
-                        let sz = self.blocks[root].size;
-                        let is_exact = if self.s3_mode { sorted3(sz) == bs } else { sz == bin };
-                        if is_exact
-                            && let Some(rot) = fitting_rotation(sz, self.blocks[root].allowed, bin)
-                            && exact_seen.insert(root)
-                        {
-                            exact_roots.push((root, rot));
-                        }
+                    if exact_only {
+                        record_exact(root, &self.blocks[root]);
                     }
                 }
             }
         }
 
-        // Collect all candidate bin roots: exact-bin fills first, then maximal/high-fill sub-bin
-        // blocks (essential for widened bins & slack problems!).
-        let mut candidates = exact_roots;
+        // The probe budget can expire with exact fills still in the BFS queue.
+        let mut maximal = Vec::new();
         for (id, b) in self.blocks.iter().enumerate() {
-            if exact_seen.contains(&id) {
-                continue;
-            }
-            if let Some(rot) = fitting_rotation(b.size, b.allowed, bin) {
-                let s = apply_size(rot, b.size);
-                if s == bin {
-                    exact_seen.insert(id);
-                    candidates.push((id, rot));
-                }
-            }
-        }
-        // If exact fills alone might not cover (e.g., widened bin or slack), include maximal blocks.
-        let mut maximal: Vec<(usize, Rotation3D)> = Vec::new();
-        for (id, b) in self.blocks.iter().enumerate() {
-            if exact_seen.contains(&id) {
-                continue;
-            }
             if !extended[id]
+                && !record_exact(id, b)
                 && let Some(rot) = fitting_rotation(b.size, b.allowed, bin)
             {
                 maximal.push((id, rot));
             }
         }
+        let mut candidates = exact_roots;
         // Sort maximal candidates descending by volume (fullest sub-bins first!).
         maximal.sort_unstable_by_key(|&(id, _)| (Reverse(self.blocks[id].volume), id));
         candidates.extend(maximal);
@@ -1298,6 +1227,7 @@ fn recover_multiset(
     build_solution("face_blocks", &problem.bins, layouts, Vec::new(), metrics, true).ok()
 }
 
+#[derive(Clone, Copy)]
 struct RecoveryMode {
     bin: [u32; 3],
     min_bins: usize,
@@ -1628,7 +1558,7 @@ fn compress(
                     .right_shift(g_left)
                     .intersect(blocks[right].allowed.right_shift(g_right))
             };
-            if allowed.is_empty() || fitting_rotation(merged, allowed, bin).is_none() {
+            if fitting_rotation(merged, allowed, bin).is_none() {
                 continue;
             }
             paired[i] = true;
@@ -1728,9 +1658,8 @@ pub(super) fn candidate(
     }
     let size = [bin.width, bin.height, bin.depth];
     let (shapes, n) = build_shapes(problem, size)?;
-    if !(2..=MAX_BOXES).contains(&n) {
-        return None;
-    }
+    // Each validated demand contributes at least one copy. build_shapes caps the sum.
+    debug_assert!((2..=MAX_BOXES).contains(&n));
 
     let total_vol: u64 = shapes
         .iter()
@@ -1743,238 +1672,113 @@ pub(super) fn candidate(
     if let Some(old) = incumbent.filter(|s| s.unplaced.is_empty()) {
         max_bins = max_bins.min(old.bin_count.saturating_sub(1));
     }
+    // All recovery paths require a complete layout. At every subsequent
+    // step a successful cover tightens the cap or reaches the volume bound.
+    if min_bins > max_bins {
+        return None;
+    }
     let has_rotations = shapes.iter().any(|s| s.allowed.count() > 1);
     let all_rot_free = shapes.iter().all(|s| s.allowed == RotSet::ALL);
+    let mut best_recovered = None;
+    let mut saved = Vec::new();
+    let mut canon_compressed_well = false;
+    let mid_size = (9..=16).contains(&shapes.len());
 
-    let mut best_recovered: Option<ThreeDSolution> = None;
-    let mut saved_canon: Option<(Vec<Block>, Vec<usize>, usize)> = None;
-    let mut saved_rot: Option<(Vec<Block>, Vec<usize>, usize)> = None;
-
-    let mut accept = |s: ThreeDSolution, max_bins: &mut usize| -> bool {
-        let optimal = s.bin_count == min_bins;
-        *max_bins = (*max_bins).min(s.bin_count.saturating_sub(1));
-        if best_recovered.as_ref().is_none_or(|old| s.is_better_than(old)) {
-            best_recovered = Some(s);
-        }
-        optimal
+    let mut accept = |solution: ThreeDSolution, cap: &mut usize| {
+        debug_assert!((min_bins..=*cap).contains(&solution.bin_count));
+        *cap = solution.bin_count - 1;
+        best_recovered = Some(solution);
+        *cap < min_bins
     };
 
-    // 1. Canonical-orientation hierarchical pipeline:
-    //    (a) O(n log n) scarce-face greedy compression (+ direct bin assembly),
-    //    (b) exact-bin peeling + MultisetForest cover on compressed residual blocks,
-    //    (c) conservative unique-face compression + MultisetForest cover,
-    //    (d) raw MultisetForest cover (only if face-match density gate passes).
-    let canon_matched = face_match_count(&shapes, size, false, false);
-    let mut canon_compressed_well = false;
-    if canon_matched >= 2 {
-        let mut leaf_blocks = build_leaf_blocks(&shapes, n);
-        let mut budget = MAX_PAIRS;
-        if let Some(roots) = compress(&mut leaf_blocks, size, false, false, false, &mut budget) {
-            let explored = MAX_PAIRS - budget;
-            canon_compressed_well = roots.len() * 4 <= n * 3;
-            if min_bins <= max_bins {
-                if let Some(s) = direct_roots_solution(
-                    problem,
-                    &shapes,
-                    DirectRoots {
-                        blocks: &leaf_blocks,
-                        roots: &roots,
-                        bin: size,
-                        max_bins,
-                        explored,
-                        note: "scarce-face greedy slicing recovery",
-                    },
-                ) && accept(s, &mut max_bins)
-                {
-                    return best_recovered
-                        .filter(|s| incumbent.is_none_or(|old| s.is_better_than(old)));
-                }
-                if roots.len() < n
-                    && (canon_compressed_well || roots.len() <= max_bins.saturating_mul(2) + 16)
-                    && roots.len() <= max_bins + 96
-                    && let Some(s) = recover_on_compressed(
-                        problem,
-                        &shapes,
-                        &leaf_blocks,
-                        &roots,
-                        RecoveryMode {
-                            bin: size,
-                            min_bins,
-                            max_bins,
-                            use_rotations: false,
-                            s3_mode: false,
-                        },
-                    )
-                    && accept(s, &mut max_bins)
-                {
-                    return best_recovered
-                        .filter(|s| incumbent.is_none_or(|old| s.is_better_than(old)));
-                }
-            }
-            if canon_compressed_well {
-                saved_canon = Some((leaf_blocks, roots, explored));
-            }
+    // Try canonical faces first. Rotation-aware recovery uses the same
+    // passes with stricter density limits to bound its larger search.
+    for rotate in [false, true] {
+        if rotate && !has_rotations {
+            break;
         }
+        let s3_mode = rotate && all_rot_free;
+        let matched = face_match_count(&shapes, size, s3_mode, rotate);
+        if matched < 2 {
+            continue;
+        }
+        let dense = matched * 4 >= n * 3
+            || ((mid_size || (rotate && shapes.len() <= 8)) && matched * 2 >= n);
+        if rotate && !exact_vol && !canon_compressed_well && !dense {
+            continue;
+        }
+        let mode = |max_bins| RecoveryMode {
+            bin: size,
+            min_bins,
+            max_bins,
+            use_rotations: rotate,
+            s3_mode,
+        };
 
-        // Conservative unique-face compression + hierarchical MultisetForest (avoids
-        // ambiguous greedy merges on large 16-bin tilings like 3-tile-320 and held-320).
-        if min_bins <= max_bins && (exact_vol || canon_compressed_well) {
-            let mut cons_blocks = build_leaf_blocks(&shapes, n);
-            let mut budget = MAX_PAIRS;
-            if let Some(roots) = compress(&mut cons_blocks, size, false, false, true, &mut budget)
-                && roots.len() < n
-                && (roots.len() * 4 <= n * 3 || roots.len() <= max_bins.saturating_mul(2) + 16)
-                && roots.len() <= max_bins + 128
-                && let Some(s) = recover_on_compressed(
-                    problem,
-                    &shapes,
-                    &cons_blocks,
-                    &roots,
-                    RecoveryMode {
-                        bin: size,
-                        min_bins,
-                        max_bins,
-                        use_rotations: false,
-                        s3_mode: false,
-                    },
-                )
+        let mut compressed_well = false;
+        let mut blocks = build_leaf_blocks(&shapes, n);
+        let mut budget = MAX_PAIRS;
+        if let Some(roots) = compress(&mut blocks, size, rotate, s3_mode, false, &mut budget) {
+            let explored = MAX_PAIRS - budget;
+            compressed_well =
+                if rotate && !exact_vol { roots.len() * 2 <= n } else { roots.len() * 4 <= n * 3 };
+            if !rotate {
+                canon_compressed_well = compressed_well;
+            }
+            let note = if rotate {
+                "rotation-aware scarce-face slicing recovery"
+            } else {
+                "scarce-face greedy slicing recovery"
+            };
+            let direct =
+                DirectRoots { blocks: &blocks, roots: &roots, bin: size, max_bins, explored, note };
+            if let Some(s) = direct_roots_solution(problem, &shapes, direct)
                 && accept(s, &mut max_bins)
             {
-                return best_recovered
-                    .filter(|s| incumbent.is_none_or(|old| s.is_better_than(old)));
+                break;
+            }
+            if roots.len() < n
+                && (compressed_well || roots.len() <= max_bins * 2 + 16)
+                && roots.len() <= max_bins + 96
+                && let Some(s) =
+                    recover_on_compressed(problem, &shapes, &blocks, &roots, mode(max_bins))
+                && accept(s, &mut max_bins)
+            {
+                break;
+            }
+            if compressed_well {
+                saved.push((blocks, roots, explored));
             }
         }
 
-        let canon_strong = exact_vol || canon_compressed_well;
-        let canon_dense = canon_strong
-            || (shapes.len() > 8 && shapes.len() <= 16 && canon_matched * 2 >= n)
-            || canon_matched * 4 >= n * 3;
-        if min_bins <= max_bins
-            && canon_dense
+        // A unique-face pass avoids losing ambiguous alternatives to greedy joins.
+        let strong = exact_vol || compressed_well;
+        if strong {
+            let mut blocks = build_leaf_blocks(&shapes, n);
+            let mut budget = MAX_PAIRS;
+            if let Some(roots) = compress(&mut blocks, size, rotate, s3_mode, true, &mut budget)
+                && roots.len() < n
+                && (rotate || roots.len() * 4 <= n * 3 || roots.len() <= max_bins * 2 + 16)
+                && roots.len() <= max_bins + 128
+                && let Some(s) =
+                    recover_on_compressed(problem, &shapes, &blocks, &roots, mode(max_bins))
+                && accept(s, &mut max_bins)
+            {
+                break;
+            }
+        }
+        let raw =
+            if rotate { shapes.len() <= 256 && (strong || mid_size) } else { strong || dense };
+        if raw
             && let Some(s) = recover_multiset(
                 problem,
                 &shapes,
-                RecoveryMode {
-                    bin: size,
-                    min_bins,
-                    max_bins,
-                    use_rotations: false,
-                    s3_mode: false,
-                },
-                if canon_strong { MAX_PROBES } else { MAX_PROBES / 16 },
+                mode(max_bins),
+                if strong { MAX_PROBES } else { MAX_PROBES / 16 },
             )
             && accept(s, &mut max_bins)
         {
-            return best_recovered.filter(|s| incumbent.is_none_or(|old| s.is_better_than(old)));
-        }
-    }
-
-    // 2. Rotation-aware hierarchical pipeline (S3-orbit mode when all boxes allow all 6
-    //    rotations, or exact allowed-rotation mode for UPRIGHT / mixed rotation masks).
-    if has_rotations && min_bins <= max_bins {
-        let rot_matched = face_match_count(&shapes, size, all_rot_free, true);
-        let rot_dense = exact_vol
-            || canon_compressed_well
-            || (shapes.len() <= 16 && rot_matched * 2 >= n)
-            || rot_matched * 4 >= n * 3;
-        if rot_matched >= 2 && rot_dense {
-            let mut leaf_blocks = build_leaf_blocks(&shapes, n);
-            let mut budget = MAX_PAIRS;
-            let mut rot_compressed_well = false;
-            if let Some(roots) =
-                compress(&mut leaf_blocks, size, true, all_rot_free, false, &mut budget)
-            {
-                let explored = MAX_PAIRS - budget;
-                rot_compressed_well =
-                    roots.len() * 2 <= n || (exact_vol && roots.len() * 4 <= n * 3);
-                if let Some(s) = direct_roots_solution(
-                    problem,
-                    &shapes,
-                    DirectRoots {
-                        blocks: &leaf_blocks,
-                        roots: &roots,
-                        bin: size,
-                        max_bins,
-                        explored,
-                        note: "rotation-aware scarce-face slicing recovery",
-                    },
-                ) && accept(s, &mut max_bins)
-                {
-                    return best_recovered
-                        .filter(|s| incumbent.is_none_or(|old| s.is_better_than(old)));
-                }
-                if roots.len() < n
-                    && (rot_compressed_well || roots.len() <= max_bins.saturating_mul(2) + 16)
-                    && roots.len() <= max_bins + 96
-                    && min_bins <= max_bins
-                    && let Some(s) = recover_on_compressed(
-                        problem,
-                        &shapes,
-                        &leaf_blocks,
-                        &roots,
-                        RecoveryMode {
-                            bin: size,
-                            min_bins,
-                            max_bins,
-                            use_rotations: true,
-                            s3_mode: all_rot_free,
-                        },
-                    )
-                    && accept(s, &mut max_bins)
-                {
-                    return best_recovered
-                        .filter(|s| incumbent.is_none_or(|old| s.is_better_than(old)));
-                }
-                if rot_compressed_well {
-                    saved_rot = Some((leaf_blocks, roots, explored));
-                }
-            }
-            if min_bins <= max_bins && (exact_vol || rot_compressed_well) {
-                let mut cons_blocks = build_leaf_blocks(&shapes, n);
-                let mut budget = MAX_PAIRS;
-                if let Some(roots) =
-                    compress(&mut cons_blocks, size, true, all_rot_free, true, &mut budget)
-                    && roots.len() < n
-                    && roots.len() <= max_bins + 128
-                    && let Some(s) = recover_on_compressed(
-                        problem,
-                        &shapes,
-                        &cons_blocks,
-                        &roots,
-                        RecoveryMode {
-                            bin: size,
-                            min_bins,
-                            max_bins,
-                            use_rotations: true,
-                            s3_mode: all_rot_free,
-                        },
-                    )
-                    && accept(s, &mut max_bins)
-                {
-                    return best_recovered
-                        .filter(|s| incumbent.is_none_or(|old| s.is_better_than(old)));
-                }
-            }
-            if min_bins <= max_bins
-                && (exact_vol || rot_compressed_well || (shapes.len() > 8 && shapes.len() <= 16))
-                && shapes.len() <= 256
-                && let Some(s) = recover_multiset(
-                    problem,
-                    &shapes,
-                    RecoveryMode {
-                        bin: size,
-                        min_bins,
-                        max_bins,
-                        use_rotations: true,
-                        s3_mode: all_rot_free,
-                    },
-                    if exact_vol || rot_compressed_well { MAX_PROBES } else { MAX_PROBES / 16 },
-                )
-                && accept(s, &mut max_bins)
-            {
-                return best_recovered
-                    .filter(|s| incumbent.is_none_or(|old| s.is_better_than(old)));
-            }
+            break;
         }
     }
 
@@ -2042,7 +1846,7 @@ pub(super) fn candidate(
     };
 
     let mut ep_best: Option<ThreeDSolution> = None;
-    for saved in [saved_canon, saved_rot].into_iter().flatten() {
+    for saved in saved {
         if let Some(sol) = pack_compressed(&saved.0, &saved.1, saved.2)
             && ep_best.as_ref().is_none_or(|old| sol.is_better_than(old))
         {
@@ -2086,12 +1890,27 @@ mod tests {
     }
 
     fn verify_layout(p: &ThreeDProblem, s: &ThreeDSolution) {
-        let bin = &p.bins[0];
+        assert!(s.unplaced.is_empty());
+        verify_inventory(p, s);
+    }
+
+    fn verify_inventory(p: &ThreeDProblem, s: &ThreeDSolution) {
         let mut expected = vec![0usize; p.demands.len()];
         for (i, d) in p.demands.iter().enumerate() {
             expected[i] = d.quantity;
         }
+        for unplaced in &s.unplaced {
+            let id = unplaced.name.parse::<usize>().expect("unplaced demand index");
+            expected[id] -= unplaced.quantity;
+        }
+        let mut supply =
+            p.bins.iter().map(|bin| bin.quantity.unwrap_or(usize::MAX)).collect::<Vec<_>>();
         for layout in &s.layouts {
+            let index =
+                p.bins.iter().position(|bin| bin.name == layout.bin_name).expect("source bin");
+            let bin = &p.bins[index];
+            assert!(supply[index] > 0);
+            supply[index] -= 1;
             for (i, item) in layout.placements.iter().enumerate() {
                 let id = item.name.parse::<usize>().expect("demand index");
                 let d = &p.demands[id];
@@ -2111,6 +1930,222 @@ mod tests {
             }
         }
         assert!(expected.into_iter().all(|q| q == 0));
+    }
+
+    #[test]
+    fn recovery_preserves_planted_partitions_and_rotation_masks() {
+        use crate::three_d::spaces;
+        use rand::{Rng, SeedableRng, rngs::SmallRng};
+
+        let mut rng = SmallRng::seed_from_u64(0x534c_4142);
+        let mut recovered = 0;
+        for case in 0..32 {
+            // Split one or two bins, permute the source axes, and sometimes
+            // remove a leaf. The original partition witnesses feasibility.
+            let bins = 1 + case % 2;
+            let mut leaves = vec![[10, 10, 9]; bins];
+            while leaves.len() < 9 + case % 9 {
+                let i = rng.next_u32() as usize % leaves.len();
+                let axis = rng.next_u32() as usize % 3;
+                let span = leaves[i][axis];
+                if span < 2 {
+                    continue;
+                }
+                let mut right = leaves[i];
+                leaves[i][axis] = 1 + rng.next_u32() % (span - 1);
+                right[axis] -= leaves[i][axis];
+                leaves.push(right);
+            }
+            if case % 3 == 0 {
+                leaves.swap_remove(0);
+            }
+            let mut p = problem(&leaves);
+            p.bins[0].quantity = Some(bins);
+            for d in &mut p.demands {
+                let rot = ALL_ROTATIONS[rng.next_u32() as usize % 6];
+                (d.width, d.height, d.depth) = inv(rot).apply(d.width, d.height, d.depth);
+                d.allowed_rotations = if case % 4 < 2 {
+                    RotationMask3D::ALL
+                } else {
+                    RotationMask3D::from_bits((1 << rot.bit()) | 1)
+                };
+            }
+            let options =
+                ThreeDOptions { guillotine_required: case % 3 == 1, ..Default::default() };
+            if let Some(s) = candidate(&p, &options, None) {
+                verify_layout(&p, &s);
+                assert!(s.bin_count <= bins && s.unplaced.is_empty());
+                assert!(!options.guillotine_required || s.guillotine);
+                recovered += 1;
+            }
+            if case < 8 {
+                p.bins[0].quantity = None;
+                let inc = solve_extreme_points(&p, &ThreeDOptions::default()).expect("incumbent");
+                let packed = if options.guillotine_required {
+                    spaces::guillotine_candidate(&p, &options, &inc, 1)
+                } else {
+                    spaces::candidate(&p, &options, &inc, 1)
+                };
+                if let Some(s) = packed {
+                    assert!(s.bin_count < inc.bin_count);
+                    verify_layout(&p, &s);
+                }
+            }
+        }
+        assert!(recovered > 0);
+    }
+
+    #[test]
+    fn slack_block_recovery_only_returns_complete_improvements() {
+        use rand::{Rng, SeedableRng, rngs::SmallRng};
+        let mut rng = SmallRng::seed_from_u64(0x424c_4f43);
+        let mut wins = 0;
+        for case in 0..48 {
+            let mut sizes = Vec::new();
+            for _ in 0..(3 + case % 8) {
+                let x = 1 + rng.next_u32() % 9;
+                let y = 3 + rng.next_u32() % 8;
+                let z = 1 + rng.next_u32() % 9;
+                sizes.extend([[x, y, z], [10 - x, y, z]]);
+            }
+            let mut p = problem(&sizes);
+            for (i, d) in p.demands.iter_mut().enumerate() {
+                d.allowed_rotations = match case % 3 {
+                    0 => RotationMask3D::ALL,
+                    1 if i % 2 == 0 => RotationMask3D::UPRIGHT,
+                    _ => RotationMask3D::XYZ,
+                };
+            }
+            let options = ThreeDOptions::default();
+            let inc = solve_extreme_points(&p, &options).expect("baseline");
+            if let Some(s) = candidate(&p, &options, Some(&inc)) {
+                assert!(s.is_better_than(&inc));
+                verify_layout(&p, &s);
+                wins += 1;
+            }
+            p.bins[0].quantity = Some(1);
+            if let Some(s) = candidate(&p, &options, None) {
+                verify_layout(&p, &s);
+                assert!(s.unplaced.is_empty());
+                assert_eq!(s.bin_count, 1);
+            }
+        }
+        assert!(wins > 0);
+    }
+
+    #[test]
+    fn mixed_inventory_survives_local_search_and_automatic_portfolios() {
+        use crate::three_d::{auto, local_search};
+        use rand::{Rng, SeedableRng, rngs::SmallRng};
+        let mut rng = SmallRng::seed_from_u64(0x4d49_5845);
+        for seed in 0..12 {
+            let sizes: Vec<_> = (0..9)
+                .map(|_| [2 + rng.next_u32() % 7, 2 + rng.next_u32() % 7, 2 + rng.next_u32() % 6])
+                .collect();
+            let mut p = problem(&sizes);
+            for (i, d) in p.demands.iter_mut().enumerate() {
+                d.quantity = 1 + (i + seed) % 3;
+                d.allowed_rotations = match i % 3 {
+                    0 => RotationMask3D::XYZ,
+                    1 => RotationMask3D::UPRIGHT,
+                    _ => RotationMask3D::ALL,
+                };
+            }
+            let options = ThreeDOptions {
+                seed: Some(seed as u64),
+                multistart_runs: 2,
+                improvement_rounds: 3,
+                ..Default::default()
+            };
+            for solve in [local_search::solve_local_search, auto::solve_auto] {
+                let s = solve(&p, &options).expect("mixed boxes");
+                verify_layout(&p, &s);
+                assert!(s.unplaced.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_bin_constructors_obey_rotation_masks_and_limited_stock() {
+        use crate::three_d::{ThreeDAlgorithm::*, solve_3d};
+        let mut p = problem(&[[9, 7, 8], [3, 2, 5], [7, 6, 4], [3, 3, 4], [2, 3, 7]]);
+        p.bins[0].quantity = Some(1);
+        p.bins.push(Bin3D {
+            name: "narrow".into(),
+            width: 3,
+            height: 8,
+            depth: 6,
+            quantity: Some(2),
+            cost: 0.5,
+        });
+        p.demands[0].quantity = 2;
+        p.demands[1].quantity = 3;
+        p.demands[2].allowed_rotations = RotationMask3D::ALL;
+        p.demands[4].allowed_rotations = RotationMask3D::UPRIGHT;
+        for algorithm in [
+            Auto,
+            LayerBuilding,
+            WallBuilding,
+            ColumnBuilding,
+            DeepestBottomLeft,
+            DeepestBottomLeftFill,
+            ExtremePoints,
+            Grasp,
+            LocalSearch,
+        ] {
+            let options = ThreeDOptions {
+                algorithm,
+                seed: Some(14),
+                multistart_runs: 2,
+                ..Default::default()
+            };
+            let result = solve_3d(p.clone(), options).expect("limited stock");
+            verify_inventory(&p, &result);
+            assert!(!result.unplaced.is_empty());
+            assert!(result.bin_count <= 3);
+        }
+    }
+
+    #[test]
+    fn reused_rotated_slab_can_continue_on_the_requested_face() {
+        use Rotation3D::{Xyz, Yzx};
+        let bin = [4, 2, 1];
+        let cubes = ShapeInfo { size: [1; 3], allowed: RotSet::ALL, items: vec![(0, Xyz); 8] };
+        let mut forest = MultisetForest::new(&[cubes], 32, true);
+        let pair = forest.try_join(0, Xyz, 0, Xyz, 0, bin).expect("pair");
+        let triple = forest.try_join(pair, Xyz, 0, Xyz, 0, bin).expect("triple");
+        // Two triples and three pairs have the same inventory and sorted dimensions.
+        let two_triples = forest.try_join(triple, Yzx, triple, Yzx, 0, bin).expect("two triples");
+        let square = forest.try_join(pair, Yzx, pair, Yzx, 0, bin).expect("square");
+        let join = JoinPair { left: square, g_left: Xyz, right: pair, g_right: Yzx, axis: 0 };
+        let (root, rotation) = forest.try_join_inner(join, bin, true).expect("reused slab");
+        assert_eq!(root, two_triples);
+        let full = forest
+            .try_join(root, rotation, pair, Yzx, 0, bin)
+            .expect("extend three pairs with one more pair");
+        assert_eq!(forest.blocks[full].leaves, 8);
+        assert_eq!(forest.blocks[full].size, [4, 1, 2]);
+    }
+
+    #[test]
+    fn multiset_search_obeys_probe_and_inventory_caps() {
+        let mut p = problem(&[[5, 10, 9], [5, 10, 9]]);
+        let size = [10, 10, 9];
+        let (shapes, _) = build_shapes(&p, size).expect("two halves");
+        for (min, max, budget) in [(2, 1, 10), (1, 1, 0), (MAX_COVER_BINS + 1, 100, 100)] {
+            assert!(search_multiset_cover(&shapes, size, min, max, false, false, budget).is_none());
+        }
+        let (_, roots, used) =
+            search_multiset_cover(&shapes, size, 1, 1, false, false, 100).expect("exact join");
+        assert_eq!(roots.len(), 1);
+        assert!(used <= 100);
+        let mut single = shapes;
+        single[0].items.truncate(1);
+        let (blocks, roots, _) =
+            search_multiset_cover(&single, size, 1, 1, false, false, 100).expect("single half");
+        assert_eq!(blocks[roots[0].0].leaves, 1);
+        p.demands[0].quantity = MAX_BOXES;
+        assert!(build_shapes(&p, size).is_none());
     }
 
     #[test]

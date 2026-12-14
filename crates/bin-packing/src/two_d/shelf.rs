@@ -157,24 +157,16 @@ fn solve_shelf(
 
 fn sheet_shelves_are_guillotine(sheet: &SheetState, stock: &super::model::Sheet2D) -> bool {
     let (eff_w, eff_h) = super::model::effective_bounds(stock);
-    let kerf = stock.kerf;
-    let mut min_next_y: Option<u32> = Some(0);
+    let kerf = u64::from(stock.kerf);
+    let mut min_next_y = 0;
     for shelf in &sheet.shelves {
-        let Some(expected_y) = min_next_y else {
-            return false;
-        };
-        if shelf.height == 0 || shelf.y < expected_y {
+        let end_y = u64::from(shelf.y) + u64::from(shelf.height);
+        if shelf.height == 0 || u64::from(shelf.y) < min_next_y || end_y > u64::from(eff_h) {
             return false;
         }
-        let Some(end_y) = shelf.y.checked_add(shelf.height) else {
-            return false;
-        };
-        if end_y > eff_h {
-            return false;
-        }
-        min_next_y = end_y.checked_add(kerf);
+        min_next_y = end_y + kerf;
     }
-    let mut next_x: Vec<Option<u32>> = vec![Some(0); sheet.shelves.len()];
+    let mut next_x = vec![0; sheet.shelves.len()];
     for p in &sheet.placements {
         if p.width == 0 || p.height == 0 {
             return false;
@@ -185,19 +177,11 @@ fn sheet_shelves_are_guillotine(sheet: &SheetState, stock: &super::model::Sheet2
         if p.height > sheet.shelves[si].height {
             return false;
         }
-        let Some(min_x) = next_x[si] else {
-            return false;
-        };
-        if p.x < min_x {
+        let end_x = u64::from(p.x) + u64::from(p.width);
+        if u64::from(p.x) < next_x[si] || end_x > u64::from(eff_w) {
             return false;
         }
-        let Some(end_x) = p.x.checked_add(p.width) else {
-            return false;
-        };
-        if end_x > eff_w {
-            return false;
-        }
-        next_x[si] = end_x.checked_add(kerf);
+        next_x[si] = end_x + kerf;
     }
     true
 }
@@ -295,14 +279,11 @@ fn existing_shelf_candidate(
     shelf: &Shelf,
     item: &ItemInstance2D,
 ) -> Option<ExistingShelfCandidate> {
-    // A non-empty shelf already has at least one placement, so the next
-    // placement needs a kerf gap. An empty shelf (used_width == 0) is
-    // flush against the sheet's left edge — no kerf there per D3.
-    let gap = if shelf.used_width == 0 { 0 } else { sheet_kerf };
+    // Both constructors place the first item when they open a shelf.
+    let x = shelf.used_width.saturating_add(sheet_kerf);
     item.orientations()
         .filter(|(width, height, _)| {
-            *height <= shelf.height
-                && shelf.used_width.saturating_add(gap).saturating_add(*width) <= sheet_width
+            *height <= shelf.height && x.saturating_add(*width) <= sheet_width
         })
         .map(|(width, height, rotated)| ExistingShelfCandidate {
             sheet_index,
@@ -310,8 +291,7 @@ fn existing_shelf_candidate(
             width,
             height,
             rotated,
-            remaining_width: sheet_width
-                .saturating_sub(shelf.used_width.saturating_add(gap).saturating_add(width)),
+            remaining_width: sheet_width.saturating_sub(x.saturating_add(width)),
         })
         .min_by(compare_existing_candidates)
 }
@@ -361,11 +341,7 @@ fn new_shelf_candidate(
     item: &ItemInstance2D,
 ) -> Option<NewShelfCandidate> {
     let sheet_def = &problem.sheets[sheet.stock_index];
-    let base_y = sheet_height(sheet);
-    // First shelf sits flush against the sheet's top edge; every
-    // subsequent shelf needs a kerf gap above it.
-    let gap = if base_y == 0 { 0 } else { sheet_def.kerf };
-    let y = base_y.saturating_add(gap);
+    let y = sheet_height(sheet).saturating_add(sheet_def.kerf);
 
     let (eff_w, eff_h) = crate::two_d::model::effective_bounds(sheet_def);
     item.orientations_on(sheet_def)
@@ -421,10 +397,7 @@ fn recompute_max_rem_w(sheet: &mut SheetState, stock: &super::model::Sheet2D) {
     sheet.max_rem_w = sheet
         .shelves
         .iter()
-        .map(|s| {
-            let gap = if s.used_width == 0 { 0 } else { kerf };
-            eff_w.saturating_sub(s.used_width.saturating_add(gap))
-        })
+        .map(|s| eff_w.saturating_sub(s.used_width.saturating_add(kerf)))
         .max()
         .unwrap_or(0);
 }
@@ -436,8 +409,7 @@ fn place_on_existing_shelf(
     candidate: ExistingShelfCandidate,
 ) {
     let shelf = &mut sheet.shelves[candidate.shelf_index];
-    let gap = if shelf.used_width == 0 { 0 } else { stock.kerf };
-    let x = shelf.used_width.saturating_add(gap);
+    let x = shelf.used_width.saturating_add(stock.kerf);
     shelf.used_width = x.saturating_add(candidate.width);
     let y = shelf.y;
 
@@ -555,7 +527,51 @@ fn sort_items_descending(items: &mut [ItemInstance2D]) {
 mod tests {
     use crate::two_d::{RectDemand2D, Sheet2D, TwoDOptions, TwoDProblem};
 
-    use super::{solve_bfdh, solve_ffdh, solve_nfdh};
+    use super::{
+        Placement2D, SheetState, Shelf, sheet_shelves_are_guillotine, solve_bfdh, solve_ffdh,
+        solve_nfdh,
+    };
+
+    #[test]
+    fn shelf_certificate_rejects_bad_strips_and_parts_independently() {
+        let stock = Sheet2D {
+            name: "sheet".into(),
+            width: 11,
+            height: 11,
+            kerf: 1,
+            cost: 1.,
+            quantity: None,
+            edge_kerf_relief: false,
+        };
+        let part =
+            |x, y| Placement2D { name: "part".into(), x, y, width: 5, height: 5, rotated: false };
+        let sheet = SheetState {
+            stock_index: 0,
+            shelves: [0, 6].map(|y| Shelf { y, height: 5, used_width: 11 }).to_vec(),
+            placements: vec![part(0, 0), part(0, 6), part(6, 0), part(6, 6)],
+            max_rem_w: 0,
+            max_shelf_h: 5,
+            rem_h: 0,
+        };
+        assert!(sheet_shelves_are_guillotine(&sheet, &stock));
+        for (y, height) in [(6, 0), (5, 5), (6, u32::MAX)] {
+            let mut bad = sheet.clone();
+            bad.shelves[1] = Shelf { y, height, used_width: 11 };
+            assert!(!sheet_shelves_are_guillotine(&bad, &stock));
+        }
+        for (x, y, width, height) in [
+            (6, 6, 0, 5),
+            (6, 6, 5, 0),
+            (6, 5, 5, 5),
+            (6, 6, 5, 6),
+            (5, 6, 5, 5),
+            (6, 6, u32::MAX, 5),
+        ] {
+            let mut bad = sheet.clone();
+            bad.placements[3] = Placement2D { width, height, ..part(x, y) };
+            assert!(!sheet_shelves_are_guillotine(&bad, &stock));
+        }
+    }
 
     #[test]
     fn ffdh_and_bfdh_choose_different_shelves() {

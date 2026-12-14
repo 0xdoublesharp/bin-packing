@@ -26,7 +26,7 @@ mod refinement;
 #[cfg(test)]
 use super::bounds::best_dff_guide;
 use super::contour;
-use super::maxrects::{SWAR_LANE_MAX, pack_rect_overlap_dual, pack_rect_swar, swar_contains};
+use super::maxrects::{pack_rect_overlap_dual, pack_rect_swar, swar_contains};
 use super::model::{Rect, gcd};
 use super::{Placement2D, SolverMetrics2D, TwoDOptions, TwoDProblem, TwoDSolution};
 
@@ -37,20 +37,6 @@ const MAX_RR_PROBES_GUILL: usize = 1_200_000;
 const MAX_RR_PROBES_FREE: usize = 800_000;
 const NO_NODE: u32 = u32::MAX;
 
-fn isqrt_u64(n: u64) -> u64 {
-    if n < 2 {
-        return n;
-    }
-    let mut x = 1u64 << ((64 - n.leading_zeros()).div_ceil(2));
-    loop {
-        let next = (x + n / x) >> 1;
-        if next >= x {
-            return x;
-        }
-        x = next;
-    }
-}
-
 /// Free rectangle paired with its 4-lane 32-bit SWAR `u128` dominance key.
 #[derive(Clone, Copy)]
 struct FreeRect {
@@ -60,101 +46,68 @@ struct FreeRect {
 
 impl FreeRect {
     #[inline(always)]
-    fn new(rect: Rect, can_swar: bool) -> Self {
-        Self { rect, key: if can_swar { pack_rect_swar(rect) } else { 0 } }
+    fn new(rect: Rect) -> Self {
+        Self { rect, key: pack_rect_swar(rect) }
     }
 }
 
-/// 128-bit reachable-length bitsets (GCD-scaled per axis) for O(1) dead-strip pricing.
+/// Reachable lengths in multiples of the axis GCD. A grid wider than
+/// the mask can only certify the empty sum. No residue is an exact fit.
 #[derive(Clone, Copy)]
-struct Rays2D {
-    rx: u128,
-    ry: u128,
+struct AxisSums {
+    bits: u128,
+    unit: u32,
+    limit: u32,
+}
+impl AxisSums {
+    fn new(cap: u32, unit: u32) -> Self {
+        let limit = cap / unit;
+        Self { bits: 1, unit, limit: if limit < 128 { limit } else { 0 } }
+    }
+    fn add(&mut self, length: u32, copies: usize) {
+        if self.limit == 0 {
+            return;
+        }
+        let steps = length / self.unit;
+        let mut left = copies.min((self.limit / steps) as usize);
+        let mut chunk = 1;
+        while left > 0 {
+            let take = chunk.min(left);
+            // take * steps <= limit < 128.
+            self.bits |= self.bits << (steps as usize * take);
+            left -= take;
+            chunk *= 2;
+        }
+    }
+    fn fits(self, gap: u32) -> bool {
+        gap == 0
+            || (gap.is_multiple_of(self.unit)
+                && self.bits.checked_shr(gap / self.unit).unwrap_or(0) & 1 != 0)
+    }
+}
+
+fn axis_sums(
+    shapes: &[Shape],
+    counts: &[usize],
+    width: u32,
+    height: u32,
     gx: u32,
     gy: u32,
-    exact_x: bool,
-    exact_y: bool,
-}
-
-impl Rays2D {
-    fn from_counts(
-        shapes: &[Shape],
-        counts: &[usize],
-        cap_w: u32,
-        cap_h: u32,
-        gx: u32,
-        gy: u32,
-    ) -> Self {
-        let exact_x = cap_w / gx < u128::BITS;
-        let exact_y = cap_h / gy < u128::BITS;
-        let mut rx = 1u128;
-        let mut ry = 1u128;
-
-        let add_axis = |mask: u128, step: u32, exact: bool| -> u128 {
-            if step == 0 {
-                return mask;
-            }
-            if exact {
-                if step < u128::BITS { mask | (mask << step) } else { mask }
-            } else {
-                mask | mask.rotate_left(step % u128::BITS)
-            }
-        };
-
-        for (row, &cnt) in counts.iter().enumerate() {
-            if cnt == 0 {
-                continue;
-            }
-            let sh = &shapes[row];
-            for &(w, h, _) in &sh.orients[..sh.orient_count] {
-                let max_x = cap_w.checked_div(w).unwrap_or(0) as usize;
-                let max_y = cap_h.checked_div(h).unwrap_or(0) as usize;
-                let wx = w / gx;
-                let hy = h / gy;
-                let mut rem_x = cnt.min(max_x);
-                let mut bit = 1usize;
-                while rem_x > 0 {
-                    let take = bit.min(rem_x);
-                    rx = add_axis(rx, wx.saturating_mul(take as u32), exact_x);
-                    rem_x -= take;
-                    bit <<= 1;
-                }
-                let mut rem_y = cnt.min(max_y);
-                bit = 1;
-                while rem_y > 0 {
-                    let take = bit.min(rem_y);
-                    ry = add_axis(ry, hy.saturating_mul(take as u32), exact_y);
-                    rem_y -= take;
-                    bit <<= 1;
-                }
-            }
-        }
-        Self { rx, ry, gx, gy, exact_x, exact_y }
+) -> [AxisSums; 2] {
+    let mut sums = [AxisSums::new(width, gx), AxisSums::new(height, gy)];
+    if sums.iter().all(|s| s.limit == 0) {
+        return sums;
     }
-
-    #[inline(always)]
-    fn exact_fit_x(&self, gap: u32) -> bool {
-        if gap == 0 {
-            return true;
+    for (sh, &copies) in shapes.iter().zip(counts) {
+        if copies == 0 {
+            continue;
         }
-        if !self.exact_x || !gap.is_multiple_of(self.gx) {
-            return false;
+        for &(w, h, _) in &sh.orients[..sh.orient_count] {
+            sums[0].add(w, copies);
+            sums[1].add(h, copies);
         }
-        let s = gap / self.gx;
-        s < u128::BITS && ((self.rx >> s) & 1 != 0)
     }
-
-    #[inline(always)]
-    fn exact_fit_y(&self, gap: u32) -> bool {
-        if gap == 0 {
-            return true;
-        }
-        if !self.exact_y || !gap.is_multiple_of(self.gy) {
-            return false;
-        }
-        let s = gap / self.gy;
-        s < u128::BITS && ((self.ry >> s) & 1 != 0)
-    }
+    sums
 }
 
 #[derive(Clone, Copy)]
@@ -433,7 +386,6 @@ struct SwarsMaxRects {
     free: Vec<FreeRect>,
     unchanged: Vec<FreeRect>,
     fragments: Vec<FreeRect>,
-    can_swar: bool,
     min_w: u32,
     min_h: u32,
     cap_area: u64,
@@ -444,12 +396,11 @@ struct SwarsMaxRects {
 }
 
 impl SwarsMaxRects {
-    fn new(can_swar: bool, min_w: u32, min_h: u32) -> Self {
+    fn new(min_w: u32, min_h: u32) -> Self {
         Self {
             free: Vec::with_capacity(64),
             unchanged: Vec::with_capacity(64),
             fragments: Vec::with_capacity(64),
-            can_swar,
             min_w,
             min_h,
             cap_area: 0,
@@ -462,8 +413,7 @@ impl SwarsMaxRects {
 
     fn reset(&mut self, cap_w: u32, cap_h: u32) {
         self.free.clear();
-        self.free
-            .push(FreeRect::new(Rect { x: 0, y: 0, width: cap_w, height: cap_h }, self.can_swar));
+        self.free.push(FreeRect::new(Rect { x: 0, y: 0, width: cap_w, height: cap_h }));
         self.cap_area = area_u64(cap_w, cap_h);
         self.used_area = 0;
         self.max_w = cap_w;
@@ -492,12 +442,11 @@ impl SwarsMaxRects {
         self.used_area = self.used_area.saturating_add(area_u64(used.width, used.height));
         self.unchanged.clear();
         self.fragments.clear();
-        let can_swar = self.can_swar;
-        let dual = if can_swar { pack_rect_overlap_dual(used) } else { 0 };
+        let dual = pack_rect_overlap_dual(used);
         let ux2 = used.x + used.width;
         let uy2 = used.y + used.height;
         for &f in &self.free {
-            let hits = if can_swar { swar_contains(f.key, dual) } else { f.rect.intersects(used) };
+            let hits = swar_contains(f.key, dual);
             if !hits {
                 self.unchanged.push(f);
                 continue;
@@ -506,44 +455,47 @@ impl SwarsMaxRects {
             let rx2 = r.x + r.width;
             let ry2 = r.y + r.height;
             if used.x > r.x && used.x - r.x >= self.min_w {
-                self.fragments.push(FreeRect::new(
-                    Rect { x: r.x, y: r.y, width: used.x - r.x, height: r.height },
-                    can_swar,
-                ));
+                self.fragments.push(FreeRect::new(Rect {
+                    x: r.x,
+                    y: r.y,
+                    width: used.x - r.x,
+                    height: r.height,
+                }));
             }
             if rx2 > ux2 && rx2 - ux2 >= self.min_w {
-                self.fragments.push(FreeRect::new(
-                    Rect { x: ux2, y: r.y, width: rx2 - ux2, height: r.height },
-                    can_swar,
-                ));
+                self.fragments.push(FreeRect::new(Rect {
+                    x: ux2,
+                    y: r.y,
+                    width: rx2 - ux2,
+                    height: r.height,
+                }));
             }
             if used.y > r.y && used.y - r.y >= self.min_h {
-                self.fragments.push(FreeRect::new(
-                    Rect { x: r.x, y: r.y, width: r.width, height: used.y - r.y },
-                    can_swar,
-                ));
+                self.fragments.push(FreeRect::new(Rect {
+                    x: r.x,
+                    y: r.y,
+                    width: r.width,
+                    height: used.y - r.y,
+                }));
             }
             if ry2 > uy2 && ry2 - uy2 >= self.min_h {
-                self.fragments.push(FreeRect::new(
-                    Rect { x: r.x, y: uy2, width: r.width, height: ry2 - uy2 },
-                    can_swar,
-                ));
+                self.fragments.push(FreeRect::new(Rect {
+                    x: r.x,
+                    y: uy2,
+                    width: r.width,
+                    height: ry2 - uy2,
+                }));
             }
         }
         let u_len = self.unchanged.len();
         let f_len = self.fragments.len();
-        let swar_div = if can_swar { 8 } else { 1 };
-        let cut_cost = (f_len.saturating_mul(u_len + f_len) / swar_div).max(1);
+        let cut_cost = (f_len.saturating_mul(u_len + f_len) / 8).max(1);
         *budget = budget.checked_sub(cut_cost)?;
 
         let mut kept = 0usize;
         for i in 0..f_len {
             let g = self.fragments[i];
-            let covered = if can_swar {
-                self.unchanged[..u_len].iter().any(|u| swar_contains(u.key, g.key))
-            } else {
-                self.unchanged[..u_len].iter().any(|u| u.rect.contains(g.rect))
-            };
+            let covered = self.unchanged[..u_len].iter().any(|u| swar_contains(u.key, g.key));
             if !covered {
                 self.fragments[kept] = g;
                 kept += 1;
@@ -553,14 +505,10 @@ impl SwarsMaxRects {
 
         for i in 0..self.fragments.len() {
             let g = self.fragments[i];
-            let dominated = self.fragments.iter().enumerate().any(|(j, o)| {
-                j != i
-                    && if can_swar {
-                        swar_contains(o.key, g.key) && (o.key != g.key || j < i)
-                    } else {
-                        o.rect.contains(g.rect) && (o.rect != g.rect || j < i)
-                    }
-            });
+            let dominated =
+                self.fragments.iter().enumerate().any(|(j, o)| {
+                    j != i && swar_contains(o.key, g.key) && (o.key != g.key || j < i)
+                });
             if !dominated {
                 self.unchanged.push(g);
             }
@@ -608,7 +556,7 @@ struct RrMove {
     blink: bool,
 }
 
-/// Space-Driven Niche-Best-Fit Skyline (Wei et al. 2011) enhanced with `Rays2D`
+/// Space-Driven Niche-Best-Fit Skyline (Wei et al. 2011) enhanced with `AxisSums`
 /// exact-completion tie-breaking, transpose symmetry, cumulative-waste early abort,
 /// O(n) in-place skyline merge, and SWO priority boosts.
 fn pack_niche_skyline(
@@ -623,7 +571,6 @@ fn pack_niche_skyline(
     let NicheCtx { shapes, cap_w: cap_w_orig, cap_h: cap_h_orig, gx: gx_orig, gy: gy_orig } = *ctx;
     let (cap_w, cap_h) =
         if transposed { (cap_h_orig, cap_w_orig) } else { (cap_w_orig, cap_h_orig) };
-    let (gx, gy) = if transposed { (gy_orig, gx_orig) } else { (gx_orig, gy_orig) };
     let cap_area = area_u64(cap_w_orig, cap_h_orig);
     let mut counts = counts_init.to_vec();
     let mut rem_total: usize = counts.iter().sum();
@@ -642,32 +589,21 @@ fn pack_niche_skyline(
     let mut active: Vec<usize> =
         counts.iter().enumerate().filter_map(|(r, &c)| (c > 0).then_some(r)).collect();
 
-    while rem_total > 0 && bins.len() < target {
-        let rays_raw =
-            Rays2D::from_counts(shapes, &counts, cap_w_orig, cap_h_orig, gx_orig, gy_orig);
-        let rays = if transposed {
-            Rays2D {
-                rx: rays_raw.ry,
-                ry: rays_raw.rx,
-                gx,
-                gy,
-                exact_x: rays_raw.exact_y,
-                exact_y: rays_raw.exact_x,
-            }
-        } else {
-            rays_raw
-        };
+    for _ in 0..target {
+        let mut sums = axis_sums(shapes, &counts, cap_w_orig, cap_h_orig, gx_orig, gy_orig);
+        if transposed {
+            sums.swap(0, 1);
+        }
         sky.clear();
         sky.push((0, 0, cap_w));
         let mut placed = Vec::new();
         let mut sheet_used = 0u64;
 
         while rem_total > 0 {
-            let Some((best_si, &(sx, sy, sw))) =
-                sky.iter().enumerate().min_by_key(|&(_, &(x, y, w))| (y, w, x))
-            else {
-                break;
-            };
+            // A new sheet starts with one segment. Coalescing always
+            // retains the first segment.
+            let (best_si, &(sx, sy, sw)) =
+                sky.iter().enumerate().min_by_key(|&(_, &(x, y, w))| (y, w, x))?;
             if sy >= cap_h {
                 break;
             }
@@ -688,7 +624,7 @@ fn pack_niche_skyline(
                         continue;
                     }
                     let spectral_bonus =
-                        u8::from(rays.exact_fit_x(sw - pw) && rays.exact_fit_y(max_h - ph));
+                        u8::from(sums[0].fits(sw - pw) && sums[1].fits(max_h - ph));
                     for right_side in [false, true] {
                         if right_side && pw == sw {
                             continue;
@@ -766,9 +702,7 @@ fn pack_niche_skyline(
                 let left_y = if best_si > 0 { sky[best_si - 1].1 } else { cap_h };
                 let right_y = if best_si + 1 < sky.len() { sky[best_si + 1].1 } else { cap_h };
                 let new_y = left_y.min(right_y).min(cap_h);
-                if new_y <= sy {
-                    break;
-                }
+                debug_assert!(new_y > sy, "minimum has strictly higher neighbors after coalescing");
                 sky[best_si].1 = new_y;
             }
             if sky.len() > 1 {
@@ -785,24 +719,19 @@ fn pack_niche_skyline(
             }
         }
 
-        if placed.is_empty() {
-            return Some((None, Vec::new()));
-        }
+        // Every active shape has an orientation that fits a fresh sheet.
+        debug_assert!(!placed.is_empty());
         bins.push(placed);
+        if rem_total == 0 {
+            return Some((Some(bins), Vec::new()));
+        }
         active.retain(|&r| counts[r] > 0);
         waste_so_far += u128::from(cap_area.saturating_sub(sheet_used));
-        if rem_total > 0 && waste_so_far > total_slack {
+        if waste_so_far > total_slack {
             break;
         }
     }
-
-    if rem_total == 0 {
-        Some((Some(bins), Vec::new()))
-    } else {
-        let stranded: Vec<usize> =
-            counts.iter().enumerate().filter_map(|(r, &c)| (c > 0).then_some(r)).collect();
-        Some((None, stranded))
-    }
+    Some((None, active))
 }
 
 #[derive(Clone, Copy)]
@@ -1077,10 +1006,10 @@ fn recreate_k_maxrects(
     max_left_val: u128,
     st: &mut RrScratch,
 ) -> RebuildOutcome {
-    let Rr2DConfig { cap_w, cap_h, can_swar, min_w, min_h, shapes, .. } = *cfg;
+    let Rr2DConfig { cap_w, cap_h, min_w, min_h, shapes, .. } = *cfg;
     let RrMove { k, rule, blink } = mv;
     if sheets.len() < k {
-        sheets.resize_with(k, || SwarsMaxRects::new(can_swar, min_w, min_h));
+        sheets.resize_with(k, || SwarsMaxRects::new(min_w, min_h));
     }
     for s in sheets.iter_mut().take(k) {
         s.reset(cap_w, cap_h);
@@ -1160,24 +1089,26 @@ fn recreate_k_maxrects(
     RebuildOutcome::Accepted(left_val)
 }
 
-/// Ultra-fast multi-order constructive Lazy Slicing-Tree seed for single-stock
-/// 2D orders (`guillotine = true`). Runs 4 deterministic orderings in microseconds
-/// and only materializes `Placement2D` strings and drop metrics for the winner.
-pub(super) fn fast_slicing_seed(
-    problem: &TwoDProblem,
-    options: &TwoDOptions,
-) -> Option<TwoDSolution> {
+fn single_stock(problem: &TwoDProblem) -> Option<(&super::Sheet2D, usize)> {
     let [sheet] = problem.sheets.as_slice() else { return None };
-    if sheet.edge_kerf_relief || problem.demands.is_empty() {
+    if sheet.edge_kerf_relief {
         return None;
     }
     let count: usize = problem.demands.iter().map(|d| d.quantity).sum();
     if !(2..=MAX_PARTS).contains(&count) {
         return None;
     }
-    let k = sheet.kerf;
-    let cap_w = sheet.width.checked_add(k)?;
-    let cap_h = sheet.height.checked_add(k)?;
+    Some((sheet, count))
+}
+
+// Both searches need the same padded orientations. Only the repair search
+// needs the more expensive grid divisors and square-root weights.
+fn fitting_shapes(
+    problem: &TwoDProblem,
+    k: u32,
+    cap_w: u32,
+    cap_h: u32,
+) -> Option<(Vec<Shape>, u32, u32)> {
     let mut shapes = Vec::with_capacity(problem.demands.len());
     let (mut min_w, mut min_h) = (cap_w, cap_h);
     for d in &problem.demands {
@@ -1213,6 +1144,22 @@ pub(super) fn fast_slicing_seed(
             max_side: pw.max(ph),
         });
     }
+
+    Some((shapes, min_w, min_h))
+}
+
+/// Ultra-fast multi-order constructive Lazy Slicing-Tree seed for single-stock
+/// 2D orders (`guillotine = true`). Runs 4 deterministic orderings in microseconds
+/// and only materializes `Placement2D` strings and drop metrics for the winner.
+pub(super) fn fast_slicing_seed(
+    problem: &TwoDProblem,
+    options: &TwoDOptions,
+) -> Option<TwoDSolution> {
+    let (sheet, count) = single_stock(problem)?;
+    let k = sheet.kerf;
+    let cap_w = sheet.width.checked_add(k)?;
+    let cap_h = sheet.height.checked_add(k)?;
+    let (shapes, min_w, min_h) = fitting_shapes(problem, k, cap_w, cap_h)?;
 
     let mut base_rows: Vec<usize> = Vec::with_capacity(count);
     for (row, d) in problem.demands.iter().enumerate() {
@@ -1392,7 +1339,6 @@ struct Rr2DConfig<'a> {
     cap_w: u32,
     cap_h: u32,
     kerf: u32,
-    can_swar: bool,
     min_w: u32,
     min_h: u32,
     shapes: &'a [Shape],
@@ -1614,19 +1560,11 @@ fn challenge(
     guide: &(usize, Vec<u64>),
     work: Option<&mut SolverMetrics2D>,
 ) -> Option<TwoDSolution> {
-    let [sheet] = problem.sheets.as_slice() else { return None };
-    if sheet.edge_kerf_relief || problem.demands.is_empty() {
-        return None;
-    }
-    let count: usize = problem.demands.iter().map(|d| d.quantity).sum();
-    if !(2..=MAX_PARTS).contains(&count) {
-        return None;
-    }
+    let (sheet, count) = single_stock(problem)?;
     let k = sheet.kerf;
     let cap_w = sheet.width.checked_add(k)?;
     let cap_h = sheet.height.checked_add(k)?;
     let cap_area = area_u64(cap_w, cap_h);
-    let can_swar = cap_w <= SWAR_LANE_MAX && cap_h <= SWAR_LANE_MAX;
     let (lower, dff_weights) = (guide.0, &guide.1);
 
     let mut target = sheet.quantity.unwrap_or(count).min(count);
@@ -1640,54 +1578,23 @@ fn challenge(
         return None;
     }
 
-    let mut shapes = Vec::with_capacity(problem.demands.len());
-    let mut counts = Vec::with_capacity(problem.demands.len());
+    let (mut shapes, min_w, min_h) = fitting_shapes(problem, k, cap_w, cap_h)?;
+    let mut counts = Vec::with_capacity(shapes.len());
     let (mut gx, mut gy) = (0u32, 0u32);
-    let (mut min_w, mut min_h) = (cap_w, cap_h);
     let mut total_padded_area = 0u128;
-    for (row, d) in problem.demands.iter().enumerate() {
-        let pw = d.width.checked_add(k)?;
-        let ph = d.height.checked_add(k)?;
-        let mut orients = [(0, 0, false); 2];
-        let mut oc = 0usize;
-        if pw <= cap_w && ph <= cap_h {
-            orients[oc] = (pw, ph, false);
-            oc += 1;
-            gx = gcd(gx, pw);
-            gy = gcd(gy, ph);
-            min_w = min_w.min(pw);
-            min_h = min_h.min(ph);
+    for (row, shape) in shapes.iter_mut().enumerate() {
+        for &(w, h, _) in &shape.orients[..shape.orient_count] {
+            gx = gcd(gx, w);
+            gy = gcd(gy, h);
         }
-        if d.can_rotate && pw != ph && ph <= cap_w && pw <= cap_h {
-            orients[oc] = (ph, pw, true);
-            oc += 1;
-            gx = gcd(gx, ph);
-            gy = gcd(gy, pw);
-            min_w = min_w.min(ph);
-            min_h = min_h.min(pw);
-        }
-        if oc == 0 {
-            return None;
-        }
-        let area = area_u64(pw, ph);
-        let dff_w = dff_weights.get(row).copied().unwrap_or(area);
-        let dff_blend = area.saturating_add(dff_w) / 2;
-        total_padded_area += u128::from(area) * d.quantity as u128;
-        shapes.push(Shape {
-            orients,
-            orient_count: oc,
-            area,
-            sqrt_area: isqrt_u64(area).max(1),
-            dff_blend: dff_blend.max(1),
-            sqrt_dff: isqrt_u64(dff_blend).max(1),
-            width: pw,
-            height: ph,
-            max_side: pw.max(ph),
-        });
-        counts.push(d.quantity);
+        let qty = problem.demands[row].quantity;
+        let dff_w = dff_weights.get(row).copied().unwrap_or(shape.area);
+        shape.dff_blend = (shape.area.saturating_add(dff_w) / 2).max(1);
+        shape.sqrt_area = shape.area.isqrt().max(1);
+        shape.sqrt_dff = shape.dff_blend.isqrt();
+        total_padded_area += u128::from(shape.area) * qty as u128;
+        counts.push(qty);
     }
-    gx = gx.max(1);
-    gy = gy.max(1);
 
     let mut iterations = 0usize;
     let mut explored = 0usize;
@@ -1711,7 +1618,7 @@ fn challenge(
     }
 
     // Phase 0 (Microsecond fast path, unrestricted): Space-Driven Niche-Best-Fit Skyline
-    // with Rays2D exact-completion tie-breaking and SWO priority boosts.
+    // with exact-completion tie-breaking and SWO priority boosts.
     if !options.guillotine_required
         && cur_target >= lower.max(1)
         && problem.demands.len() <= MAX_NICHE_DEMANDS
@@ -1780,7 +1687,6 @@ fn challenge(
             cap_w,
             cap_h,
             kerf: k,
-            can_swar,
             min_w,
             min_h,
             shapes: &shapes,
@@ -1882,6 +1788,7 @@ mod tests {
             assert_eq!(swar_contains(ka, pack_rect_overlap_dual(b)), a.intersects(b));
             assert_eq!(swar_contains(kb, pack_rect_overlap_dual(a)), b.intersects(a));
         }
+        use super::super::maxrects::SWAR_LANE_MAX;
         let max_rect = Rect { x: 0, y: 0, width: SWAR_LANE_MAX, height: SWAR_LANE_MAX };
         let corner = Rect { x: SWAR_LANE_MAX - 10, y: SWAR_LANE_MAX - 10, width: 10, height: 10 };
         let origin = Rect { x: 0, y: 0, width: 10, height: 10 };
@@ -1954,6 +1861,108 @@ mod tests {
         assert!(refine(&problem, &opts, &repaired, &weak, &mut work).is_none());
         assert!(work.iterations >= 2 * 350 + 2 * 300);
         assert!(work.explored_states <= 4 * MAX_RR_PROBES_GUILL);
+    }
+
+    #[test]
+    fn dense_sheet_repairs_validate_every_returned_placement() {
+        use crate::two_d::bounds::best_dff_guide;
+        let mut rng = SmallRng::seed_from_u64(0x5348_4545_5453);
+        let mut improved = 0;
+        for seed in 0..12 {
+            let kerf = (seed % 3) as u32;
+            let problem = TwoDProblem {
+                sheets: vec![Sheet2D {
+                    name: "stock".into(),
+                    width: 72,
+                    height: 60,
+                    kerf,
+                    edge_kerf_relief: false,
+                    cost: 1.,
+                    quantity: None,
+                }],
+                demands: (0..12)
+                    .map(|i| RectDemand2D {
+                        name: i.to_string(),
+                        quantity: 2,
+                        can_rotate: i % 3 != 0,
+                        width: 5 + rng.next_u32() % 19,
+                        height: 6 + rng.next_u32() % 21,
+                    })
+                    .collect(),
+            };
+            let opts =
+                TwoDOptions { seed: Some(seed), guillotine_required: true, ..Default::default() };
+            let inc = solve_guillotine(&problem, &opts).expect("complete baseline");
+            let guide = best_dff_guide(&problem).expect("single stock");
+            let mut work = inc.metrics.clone();
+            let free = TwoDOptions { guillotine_required: false, ..opts };
+            let trial = refine(&problem, &opts, &inc, &guide, &mut work);
+            let challenge = challenger(&problem, &free, Some(&inc), &guide);
+            for result in [trial, challenge].into_iter().flatten() {
+                assert!(result.sheet_count < inc.sheet_count && result.unplaced.is_empty());
+                validate_solution(&problem, &result).expect("valid layout");
+                if result.guillotine {
+                    crate::two_d::geometry::assert_slicing(&result);
+                }
+                improved += 1;
+            }
+        }
+        assert!(improved > 0);
+    }
+
+    #[test]
+    fn challenger_respects_nonstandard_stock_and_quantity_boundaries() {
+        let mut p = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "stock".into(),
+                width: 30,
+                height: 20,
+                cost: 1.,
+                kerf: 0,
+                quantity: Some(1),
+                edge_kerf_relief: false,
+            }],
+            demands: vec![RectDemand2D {
+                name: "panel".into(),
+                width: 20,
+                height: 10,
+                quantity: 3,
+                can_rotate: true,
+            }],
+        };
+        let opts = TwoDOptions::default();
+        let guide = (1, vec![200]);
+        let exact = challenger(&p, &opts, None, &guide).expect("rotate three panels");
+        validate_solution(&p, &exact).expect("one-sheet fit");
+        assert_eq!(exact.sheet_count, 1);
+        assert!(challenger(&p, &opts, Some(&exact), &guide).is_none());
+        for count in [1, MAX_PARTS + 1] {
+            p.demands[0].quantity = count;
+            assert!(fast_slicing_seed(&p, &opts).is_none());
+            assert!(challenger(&p, &opts, None, &guide).is_none());
+        }
+        p.demands[0].quantity = 4;
+        assert!(challenger(&p, &opts, None, &(2, vec![200])).is_none());
+        p.sheets[0].quantity = Some(3);
+        p.demands[0].width = 10;
+        p.demands[0].height = 30;
+        let two_sheets = (2, vec![300]);
+        for plan in [fast_slicing_seed(&p, &opts), challenger(&p, &opts, None, &two_sheets)] {
+            let plan = plan.expect("two rotated panels per sheet");
+            validate_solution(&p, &plan).expect("complete layout");
+            assert_eq!(plan.sheet_count, 2);
+            assert!(plan.layouts.iter().flat_map(|l| &l.placements).all(|part| part.rotated));
+        }
+        p.demands[0].can_rotate = false;
+        assert!(fast_slicing_seed(&p, &opts).is_none());
+        assert!(challenger(&p, &opts, None, &two_sheets).is_none());
+        p.demands[0].can_rotate = true;
+        p.sheets[0].edge_kerf_relief = true;
+        assert!(fast_slicing_seed(&p, &opts).is_none());
+        assert!(challenger(&p, &opts, None, &guide).is_none());
+        p.sheets.push(p.sheets[0].clone());
+        assert!(fast_slicing_seed(&p, &opts).is_none());
+        assert!(challenger(&p, &opts, None, &guide).is_none());
     }
 
     #[test]
@@ -2157,10 +2166,17 @@ mod tests {
             height: 30,
             max_side: 30,
         };
-        let rays = Rays2D::from_counts(&[shape], &[4], 105, 125, 20, 30);
-        assert!(rays.exact_fit_x(80) && rays.exact_fit_y(120));
-        assert!(!rays.exact_fit_x(85));
-        assert!(!rays.exact_fit_y(125));
-        assert!(!rays.exact_fit_x(1));
+        let [x, y] = axis_sums(&[shape], &[4], 105, 125, 20, 30);
+        for gap in 0..=130 {
+            assert_eq!(x.fits(gap), gap <= 80 && gap % 20 == 0);
+            assert_eq!(y.fits(gap), gap <= 120 && gap % 30 == 0);
+        }
+        for cap in [127, 128, 129] {
+            let mut sums = AxisSums::new(cap, 1);
+            sums.add(1, cap as usize);
+            for gap in 0..=129 {
+                assert_eq!(sums.fits(gap), gap == 0 || (cap == 127 && gap <= 127));
+            }
+        }
     }
 }

@@ -344,75 +344,22 @@ fn candidate_with(
     search: impl FnOnce(&mut Builder, u32, u64) -> bool,
 ) -> Option<(TwoDSolution, bool)> {
     let [sheet] = problem.sheets.as_slice() else { return None };
-    if sheet.quantity == Some(0) || sheet.edge_kerf_relief || problem.demands.len() > MAX_PARTS {
+    if sheet.quantity == Some(0) || problem.demands.len() > MAX_PARTS {
         return None;
     }
-    let n: usize = problem.demands.iter().map(|d| d.quantity).sum();
-    if !(2..=MAX_PARTS).contains(&n) {
-        return None;
-    }
-    // Padding every rectangle and the sheet once enforces kerf on either
-    // separating axis, without charging it against the outer boundary.
-    let k = sheet.kerf;
-    let (width, height) = (sheet.width + k, sheet.height + k);
-    let capacity = area_u64(width, height);
-    let mut spare = capacity;
-    let mut pieces = Vec::with_capacity(n);
-    let (mut gx, mut gy) = (0, 0);
-    for (i, d) in problem.demands.iter().enumerate() {
-        let (w, h) = (d.width + k, d.height + k);
-        spare = spare.checked_sub(area_u64(w, h).checked_mul(d.quantity as u64)?)?;
-        let mut tiles = [Tile::default(); 2];
-        if w <= width && h <= height {
-            tiles[0] = Tile { w, h, rotated: false };
-        }
-        if d.can_rotate && w != h && h <= width && w <= height {
-            tiles[1] = Tile { w: h, h: w, rotated: true };
-        }
-        for t in tiles {
-            gx = gcd(gx, t.w);
-            gy = gcd(gy, t.h);
-        }
-        pieces.extend(std::iter::repeat_n(Piece { demand: i, tiles }, d.quantity));
-    }
-    // Sparse jobs generally need no interlocking, so leave them to the
-    // ordinary constructors. Each prepared item has a fitting orientation.
-    if spare > capacity / 8 || gx == 0 || gy == 0 {
-        return None;
-    }
-    for piece in &mut pieces {
-        for t in &mut piece.tiles {
-            t.w /= gx;
-            t.h /= gy;
-        }
-    }
-    // Every line's occupied length is a multiple of its axis unit.
-    let (w, h) = (width / gx, height / gy);
-    let slack = area_u64(w, h).checked_sub((capacity - spare) / area_u64(gx, gy))?;
-    let mut builder = Builder { pieces, path: Vec::with_capacity(n), height: h, probes: 0 };
-    if !search(&mut builder, w, slack) {
-        return None;
-    }
-    let mut placements: Vec<_> = builder
-        .path
-        .into_iter()
-        .map(|(index, x, y, t)| Placement2D {
-            name: problem.demands[builder.pieces[index].demand].name.clone(),
-            x: x.saturating_mul(gx),
-            y: y.saturating_mul(gy),
-            width: t.w.saturating_mul(gx),
-            height: t.h.saturating_mul(gy),
-            rotated: t.rotated,
-        })
-        .collect();
-    let guillotine = geometry::is_slicing(&placements, width, height);
+    let n = problem.demands.iter().map(|d| d.quantity).sum();
+    let groups = problem.demands.iter().enumerate().map(|(i, d)| (i, d.quantity));
+    let fit = fit_padded(sheet, &problem.demands, n, groups, true, search)?;
+    let guillotine = fit.slicing();
     if options.guillotine_required && !guillotine {
         return None;
     }
-    for part in &mut placements {
-        part.width -= k;
-        part.height -= k;
-    }
+    let k = sheet.kerf;
+    // In an exact padded tiling the last cell of every (k+1)-square
+    // lies within k cells of material in both axes, excluding larger drops.
+    let optimal = fit.spare == 0 && (k == 0 || options.min_usable_side > k);
+    let explored_states = fit.probes;
+    let placements = fit.unpad(k);
     let solution = TwoDSolution::from_layouts(
         "contour",
         guillotine,
@@ -421,28 +368,48 @@ fn candidate_with(
         Vec::new(),
         SolverMetrics2D {
             iterations: 1,
-            explored_states: builder.probes,
+            explored_states,
             notes: vec!["one sheet proves the minimum sheet count".into()],
         },
         options.min_usable_side,
     )
     .ok()?;
-    // In an exact padded tiling every (k+1)-square contains material:
-    // the tile at its last cell has material at most k cells up and left.
-    let optimal = spare == 0 && (k == 0 || options.min_usable_side > k);
     Some((solution, optimal))
 }
 
-/// Try to pack a subset of demand rows (`rows`, length `2..=24`) onto a single
-/// sheet using exact contour projection (handling kerf, rotations, and optional
-/// guillotine validation). Used by 2-to-1 sheet consolidation in `adaptive_spaces`.
-pub(super) fn pack_one_sheet(
+struct PaddedFit {
+    placements: Vec<Placement2D>,
+    width: u32,
+    height: u32,
+    spare: u64,
+    probes: usize,
+}
+
+impl PaddedFit {
+    fn slicing(&self) -> bool {
+        geometry::is_slicing(&self.placements, self.width, self.height)
+    }
+
+    fn unpad(mut self, kerf: u32) -> Vec<Placement2D> {
+        for p in &mut self.placements {
+            p.width -= kerf;
+            p.height -= kerf;
+        }
+        self.placements
+    }
+}
+
+// Pad once on each axis. A blade-wide corridor must exist before removing
+// the padding, including when packing just a subset of the demand rows.
+fn fit_padded(
     sheet: &super::Sheet2D,
     demands: &[super::RectDemand2D],
-    rows: &[usize],
-    guillotine_required: bool,
-) -> Option<Vec<Placement2D>> {
-    if sheet.edge_kerf_relief || !(2..=MAX_PARTS).contains(&rows.len()) {
+    n: usize,
+    groups: impl Iterator<Item = (usize, usize)>,
+    dense_only: bool,
+    search: impl FnOnce(&mut Builder, u32, u64) -> bool,
+) -> Option<PaddedFit> {
+    if sheet.edge_kerf_relief || !(2..=MAX_PARTS).contains(&n) {
         return None;
     }
     let k = sheet.kerf;
@@ -450,13 +417,13 @@ pub(super) fn pack_one_sheet(
     let height = sheet.height.checked_add(k)?;
     let capacity = area_u64(width, height);
     let mut spare = capacity;
-    let mut pieces = Vec::with_capacity(rows.len());
+    let mut pieces = Vec::with_capacity(n);
     let (mut gx, mut gy) = (0u32, 0u32);
-    for &row in rows {
+    for (row, quantity) in groups {
         let d = &demands[row];
         let w = d.width.checked_add(k)?;
         let h = d.height.checked_add(k)?;
-        spare = spare.checked_sub(area_u64(w, h))?;
+        spare = spare.checked_sub(area_u64(w, h).checked_mul(quantity as u64)?)?;
         let mut tiles = [Tile::default(); 2];
         if w <= width && h <= height {
             tiles[0] = Tile { w, h, rotated: false };
@@ -471,44 +438,54 @@ pub(super) fn pack_one_sheet(
             gx = gcd(gx, t.w);
             gy = gcd(gy, t.h);
         }
-        pieces.push(Piece { demand: row, tiles });
+        pieces.extend(std::iter::repeat_n(Piece { demand: row, tiles }, quantity));
     }
-    if gx == 0 || gy == 0 {
+    if dense_only && spare > capacity / 8 {
         return None;
     }
+    // At least two pieces with positive dimensions and a fitting orientation.
     for piece in &mut pieces {
-        for t in &mut piece.tiles {
-            t.w /= gx;
-            t.h /= gy;
+        for tile in &mut piece.tiles {
+            tile.w /= gx;
+            tile.h /= gy;
         }
     }
     let (w, h) = (width / gx, height / gy);
     let slack = area_u64(w, h).checked_sub((capacity - spare) / area_u64(gx, gy))?;
-    let mut builder =
-        Builder { pieces, path: Vec::with_capacity(rows.len()), height: h, probes: 0 };
-    if !builder.search(w, slack) {
+    let mut builder = Builder { pieces, path: Vec::with_capacity(n), height: h, probes: 0 };
+    if !search(&mut builder, w, slack) {
         return None;
     }
-    let mut placements: Vec<_> = builder
+    let placements = builder
         .path
         .into_iter()
         .map(|(index, x, y, t)| Placement2D {
             name: demands[builder.pieces[index].demand].name.clone(),
-            x: x.saturating_mul(gx),
-            y: y.saturating_mul(gy),
-            width: t.w.saturating_mul(gx),
-            height: t.h.saturating_mul(gy),
+            x: x * gx,
+            y: y * gy,
+            width: t.w * gx,
+            height: t.h * gy,
             rotated: t.rotated,
         })
         .collect();
-    if guillotine_required && !geometry::is_slicing(&placements, width, height) {
+    Some(PaddedFit { placements, width, height, spare, probes: builder.probes })
+}
+
+/// Try to pack a subset of demand rows (`rows`, length `2..=24`) onto a single
+/// sheet using exact contour projection (handling kerf, rotations, and optional
+/// guillotine validation). Used by 2-to-1 sheet consolidation in `adaptive_spaces`.
+pub(super) fn pack_one_sheet(
+    sheet: &super::Sheet2D,
+    demands: &[super::RectDemand2D],
+    rows: &[usize],
+    guillotine_required: bool,
+) -> Option<Vec<Placement2D>> {
+    let groups = rows.iter().map(|&row| (row, 1));
+    let fit = fit_padded(sheet, demands, rows.len(), groups, false, Builder::search)?;
+    if guillotine_required && !fit.slicing() {
         return None;
     }
-    for part in &mut placements {
-        part.width -= k;
-        part.height -= k;
-    }
-    Some(placements)
+    Some(fit.unpad(sheet.kerf))
 }
 
 #[cfg(test)]
@@ -635,6 +612,23 @@ mod tests {
             assert!(adaptive.count_optimal && adaptive.stopped_on_bound);
             assert_eq!(adaptive.solution.sheet_count, 1);
         }
+    }
+
+    #[test]
+    fn subset_contours_preserve_rotation_and_kerf_corridors() {
+        let mut p = ring(10, 1);
+        let s = &mut p.sheets[0];
+        let rows = [0; 4];
+        assert!(pack_one_sheet(s, &p.demands, &rows, false).is_some());
+        assert!(pack_one_sheet(s, &p.demands, &rows, true).is_none());
+        s.height = 19;
+        s.width = 59;
+        assert!(pack_one_sheet(s, &p.demands, &[0, 0], true).is_some());
+        std::mem::swap(&mut s.height, &mut s.width);
+        let vertical = pack_one_sheet(s, &p.demands, &[0, 0], true).expect("forced rotation");
+        assert!(vertical.iter().all(|p| p.rotated && p.width == 19 && p.height == 29));
+        p.demands[0].can_rotate = false;
+        assert!(pack_one_sheet(s, &p.demands, &[0, 0], true).is_none());
     }
 
     #[test]

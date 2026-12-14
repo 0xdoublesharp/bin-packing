@@ -215,6 +215,15 @@ mod tests {
             forged.explored_states = count;
             assert!(validate_irregular(&problem, &forged).is_err());
         }
+        for field in 0..3 {
+            let mut invalid = compact.clone();
+            match field {
+                0 => invalid.feasible = false,
+                1 => invalid.construction_probes = 1,
+                _ => invalid.options.objective = IrregularObjective::BinCount,
+            }
+            assert!(validate_irregular(&problem, &invalid).is_err());
+        }
         let mut overlap = compact;
         let layout = &mut overlap.layouts[0];
         let repeated = layout.placements[0].clone();
@@ -372,11 +381,69 @@ mod tests {
         let mut tight = base.clone();
         tight.bins[0].shape = rectangle(3., 3.);
         compare(tight, open.clone());
+        let mut single = base.clone();
+        single.demands[0].quantity = 1;
+        compare(single, open.clone());
+        let mut triangle = base.clone();
+        triangle.bins[0].shape = polygon(&[(0., 0.), (5., 0.), (0., 5.)]);
+        compare(triangle, open.clone());
+        for (w, h) in [(2., 7.), (7., 2.), (3., 7.), (7., 3.)] {
+            let mut blocked = base.clone();
+            blocked.bins[0].shape = rectangle(w, h);
+            compare(blocked, IrregularOptions { bin_spacing: 1., ..open.clone() });
+        }
         let invalid = IrregularOptions { beam_width: 0, ..open };
         assert!(matches!(
             solve_irregular_strip(base, invalid),
             Err(crate::BinPackingError::InvalidConstraint { .. })
         ));
+    }
+
+    #[test]
+    fn strip_profiles_handle_rotated_fits_and_repeated_rows_at_budget_edges() {
+        for (count, angle) in [(2, 5.), (3, 5.), (20, 90.), (21, 90.), (22, 90.)] {
+            let p = IrregularProblem {
+                bins: vec![bin(rectangle(160., 3.))],
+                demands: vec![demand(rectangle(2., 6.), count)],
+            };
+            let options = IrregularOptions {
+                objective: IrregularObjective::OpenDimensionX,
+                rotation_step_degrees: angle,
+                max_states: 64,
+                ..Default::default()
+            };
+            let result = solve_irregular_strip(p.clone(), options).expect("rotated strip");
+            validate_irregular(&p, &result).expect("source replay");
+            assert!(result.feasible);
+            assert!(result.layouts[0].used_width + 1e-9 >= count as f64 * 4.);
+        }
+    }
+
+    #[test]
+    fn circles_ignore_redundant_angles_but_still_avoid_defects_and_zero_profit_items() {
+        let mut stock = bin(rectangle(10., 10.));
+        stock.defects.push(circle(1.5, 1.5, 1.));
+        let mut disk = demand(circle(0., 0., 1.), 2);
+        disk.allowed_rotations.push(RotationRange2D { start: 30., end: 90. });
+        disk.can_mirror = true;
+        let mut free = fixed_demand(rectangle(1., 1.), 1);
+        free.profit = 0.;
+        let p = IrregularProblem { bins: vec![stock], demands: vec![disk, free] };
+        let result = assert_valid(
+            &p,
+            IrregularOptions {
+                objective: IrregularObjective::Knapsack,
+                max_states: 0,
+                max_orientations: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(result.unplaced_quantities, [0, 1]);
+        for item in &result.layouts[0].placements {
+            assert_eq!(item.demand_index, 0);
+            assert!(!item.mirrored);
+            assert!((item.x - 1.5).hypot(item.y - 1.5) >= 2.);
+        }
     }
 
     #[test]

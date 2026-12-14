@@ -229,7 +229,6 @@ struct RawPlacement {
 
 struct FastSheet {
     stock_index: usize,
-    can_swar: bool,
     free_rects: Vec<Rect>,
     free_keys: Vec<u128>,
     placements: Vec<RawPlacement>,
@@ -378,61 +377,29 @@ fn carve_fast_in_place(
         return FreeBounds::default();
     }
 
-    let can_swar = sheet.can_swar && carved.width > 0 && carved.height > 0;
-    let dual = if can_swar { pack_rect_overlap_dual(carved) } else { 0 };
+    let dual = pack_rect_overlap_dual(carved);
     scratch.rects.clear();
     scratch.keys.clear();
     scratch.fragments.clear();
 
     let multi = sheet.free_rects.len() > 1;
     for (idx, &free_rect) in sheet.free_rects.iter().enumerate() {
-        let hits = if can_swar {
-            swar_contains(sheet.free_keys[idx], dual)
-        } else {
-            free_rect.intersects(carved)
-        };
-        if !hits {
+        if !swar_contains(sheet.free_keys[idx], dual) {
             scratch.rects.push(free_rect);
-            if sheet.can_swar {
-                scratch.keys.push(sheet.free_keys[idx]);
-            }
+            scratch.keys.push(sheet.free_keys[idx]);
             continue;
         }
         let start = scratch.rects.len();
         split_free_rect(free_rect, carved, &mut scratch.rects, min_side);
-        if sheet.can_swar {
-            for &r in &scratch.rects[start..] {
-                scratch.keys.push(pack_rect_swar(r));
-            }
-        }
+        scratch.keys.extend(scratch.rects[start..].iter().copied().map(pack_rect_swar));
         if multi {
             scratch.fragments.extend(start..scratch.rects.len());
         }
     }
 
     if !scratch.fragments.is_empty() {
-        let rects = &scratch.rects;
         let keys = &scratch.keys;
-        if sheet.can_swar {
-            scratch.fragments.retain(|&index| {
-                let rect = rects[index];
-                if rect.width == 0 || rect.height == 0 {
-                    return true;
-                }
-                let k = keys[index];
-                keys[..index].iter().any(|&rk| swar_contains(rk, k))
-                    || keys[index + 1..].iter().any(|&rk| rk != k && swar_contains(rk, k))
-            });
-        } else {
-            scratch.fragments.retain(|&index| {
-                let rect = rects[index];
-                if rect.width == 0 || rect.height == 0 {
-                    return true;
-                }
-                rects[..index].iter().any(|r| r.contains(rect))
-                    || rects[index + 1..].iter().any(|r| r.contains(rect) && *r != rect)
-            });
-        }
+        scratch.fragments.retain(|&index| contained(keys, index));
         if !scratch.fragments.is_empty() {
             let mut rem_idx = 0usize;
             let mut write = 0usize;
@@ -443,15 +410,11 @@ fn carve_fast_in_place(
                     continue;
                 }
                 scratch.rects[write] = scratch.rects[read];
-                if sheet.can_swar {
-                    scratch.keys[write] = scratch.keys[read];
-                }
+                scratch.keys[write] = scratch.keys[read];
                 write += 1;
             }
             scratch.rects.truncate(write);
-            if sheet.can_swar {
-                scratch.keys.truncate(write);
-            }
+            scratch.keys.truncate(write);
         }
     }
 
@@ -615,13 +578,11 @@ fn pack_fast_raw(
         ) {
             let stock = &problem.sheets[candidate.stock_index];
             let (eff_w, eff_h) = crate::two_d::model::effective_bounds(stock);
-            let can_swar = eff_w <= SWAR_LANE_MAX && eff_h <= SWAR_LANE_MAX;
             let init_rect = Rect { x: 0, y: 0, width: eff_w, height: eff_h };
             let mut state = FastSheet {
                 stock_index: candidate.stock_index,
-                can_swar,
                 free_rects: vec![init_rect],
-                free_keys: if can_swar { vec![pack_rect_swar(init_rect)] } else { Vec::new() },
+                free_keys: vec![pack_rect_swar(init_rect)],
                 placements: Vec::new(),
                 placed_rects: Vec::new(),
             };
@@ -788,9 +749,13 @@ pub(super) fn pack_with_order(
     iterations: usize,
     strategy: MaxRectsStrategy,
 ) -> Result<TwoDSolution> {
-    if strategy != MaxRectsStrategy::DemandAware
-        && let Some(raw) = pack_fast_raw(problem, items, "", iterations, strategy, None)
-    {
+    if strategy != MaxRectsStrategy::DemandAware {
+        let raw =
+            pack_fast_raw(problem, items, "", iterations, strategy, None).ok_or_else(|| {
+                crate::BinPackingError::Unsupported(
+                    "maxrects stopped without a sheet-count limit".into(),
+                )
+            })?;
         let mut sol = raw.into_solution(problem, items, options.min_usable_side)?;
         sol.algorithm = algorithm.to_string();
         return Ok(sol);
@@ -817,7 +782,6 @@ pub(super) fn pack_with_order(
             &sheets,
             first_possible_sheet,
             item,
-            strategy,
             &items[item_index + 1..],
             &mut opportunity_evaluations,
         ) {
@@ -909,7 +873,6 @@ fn choose_existing_candidate(
     sheets: &[SheetState],
     first_possible_sheet: usize,
     item: &ItemInstance2D,
-    strategy: MaxRectsStrategy,
     remaining_items: &[ItemInstance2D],
     opportunity_evaluations: &mut usize,
 ) -> Option<PlacementCandidate> {
@@ -924,8 +887,6 @@ fn choose_existing_candidate(
                     .filter(move |(width, height, _)| free.fits(*width, *height))
                     .map(move |(width, height, rotated)| {
                         build_candidate(
-                            strategy,
-                            problem,
                             sheet,
                             sheet_index,
                             free_index,
@@ -934,9 +895,6 @@ fn choose_existing_candidate(
                     })
             })
         });
-    if strategy != MaxRectsStrategy::DemandAware {
-        return candidates.min_by(|left, right| compare_candidates(strategy, left, right));
-    }
     let shortlist = bounded_shortlist(candidates, |a, b| {
         compare_candidates(MaxRectsStrategy::BestAreaFit, a, b)
     });
@@ -1094,8 +1052,6 @@ struct Oriented {
 }
 
 fn build_candidate(
-    strategy: MaxRectsStrategy,
-    problem: &TwoDProblem,
     sheet: &SheetState,
     sheet_index: usize,
     free_index: usize,
@@ -1118,12 +1074,7 @@ fn build_candidate(
         long_side_fit: free.width.saturating_sub(width).max(free.height.saturating_sub(height)),
         bottom: y.saturating_add(height),
         left: x,
-        // Only the contact strategy uses this O(placements) scan.
-        contact_score: if strategy == MaxRectsStrategy::ContactPoint {
-            contact_score(problem, sheet, x, y, width, height)
-        } else {
-            0
-        },
+        contact_score: 0,
     }
 }
 
@@ -1283,6 +1234,10 @@ fn split_free_rect(free: Rect, used: Rect, target: &mut Vec<Rect>, min_side: u32
 /// Every validated 2D coordinate (`<= 1 << 30`, plus kerf) fits in `0..=LANE_MAX`,
 /// leaving bit 31 of each 32-bit lane free as a borrow-preventing guard bit.
 pub(super) const SWAR_LANE_MAX: u32 = (1u32 << 31) - 1;
+// Sheet validation caps each dimension and requires 2 * kerf < min(width, height).
+// This also bounds every coordinate after padding or edge relief.
+const _: () =
+    assert!(super::model::MAX_DIMENSION + super::model::MAX_DIMENSION / 2 <= SWAR_LANE_MAX);
 const SWAR_GUARD: u128 = 0x8000_0000_8000_0000_8000_0000_8000_0000;
 
 /// Pack `[right, bottom, LANE_MAX - x, LANE_MAX - y]` into four 32-bit lanes of a `u128`.
@@ -1318,6 +1273,12 @@ pub(super) fn pack_rect_overlap_dual(b: Rect) -> u128 {
 
 // `fragments` lists the indices to check in increasing order. Reuse that
 // buffer for deletions and retain the original free-index tie order.
+fn contained(keys: &[u128], index: usize) -> bool {
+    let key = keys[index];
+    keys[..index].iter().any(|&k| swar_contains(k, key))
+        || keys[index + 1..].iter().any(|&k| k != key && swar_contains(k, key))
+}
+
 fn prune_contained_rects(rects: &mut Vec<Rect>, mut fragments: Vec<usize>) {
     // Drop a rect if some *other* rect strictly contains it, OR if an earlier
     // rect in the list is equal to it (deduplication). The earlier-index
@@ -1327,46 +1288,15 @@ fn prune_contained_rects(rects: &mut Vec<Rect>, mut fragments: Vec<usize>) {
     if fragments.is_empty() {
         return;
     }
-    let can_swar = rects.iter().all(|r| {
-        r.x.saturating_add(r.width) <= SWAR_LANE_MAX
-            && r.y.saturating_add(r.height) <= SWAR_LANE_MAX
-    });
-    if can_swar && rects.len() <= 64 {
+    if rects.len() <= 64 {
         let mut keys = [0u128; 64];
         for (dst, &r) in keys.iter_mut().zip(rects.iter()) {
             *dst = pack_rect_swar(r);
         }
-        let keys = &keys[..rects.len()];
-        fragments.retain(|&index| {
-            let rect = rects[index];
-            if rect.width == 0 || rect.height == 0 {
-                return true;
-            }
-            let k = keys[index];
-            keys[..index].iter().any(|&rk| swar_contains(rk, k))
-                || keys[index + 1..].iter().any(|&rk| rk != k && swar_contains(rk, k))
-        });
-    } else if can_swar {
-        fragments.retain(|&index| {
-            let rect = rects[index];
-            if rect.width == 0 || rect.height == 0 {
-                return true;
-            }
-            let k = pack_rect_swar(rect);
-            rects[..index].iter().any(|&r| swar_contains(pack_rect_swar(r), k))
-                || rects[index + 1..]
-                    .iter()
-                    .any(|&r| r != rect && swar_contains(pack_rect_swar(r), k))
-        });
+        fragments.retain(|&index| contained(&keys[..rects.len()], index));
     } else {
-        fragments.retain(|&index| {
-            let rect = rects[index];
-            if rect.width == 0 || rect.height == 0 {
-                return true;
-            }
-            rects[..index].iter().any(|r| r.contains(rect))
-                || rects[index + 1..].iter().any(|r| r.contains(rect) && *r != rect)
-        });
+        let keys: Vec<_> = rects.iter().copied().map(pack_rect_swar).collect();
+        fragments.retain(|&index| contained(&keys, index));
     }
     if fragments.is_empty() {
         return;
@@ -1379,50 +1309,6 @@ fn prune_contained_rects(rects: &mut Vec<Rect>, mut fragments: Vec<usize>) {
         index += 1;
         keep
     });
-}
-
-fn contact_score(
-    problem: &TwoDProblem,
-    sheet: &SheetState,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-) -> u32 {
-    let sheet_def = &problem.sheets[sheet.stock_index];
-    let mut score = 0_u32;
-
-    if x == 0 || x.saturating_add(width) == sheet_def.width {
-        score = score.saturating_add(height);
-    }
-    if y == 0 || y.saturating_add(height) == sheet_def.height {
-        score = score.saturating_add(width);
-    }
-
-    for placement in &sheet.placements {
-        if placement.x == x.saturating_add(width)
-            || placement.x.saturating_add(placement.width) == x
-        {
-            score = score.saturating_add(overlap_len(
-                y,
-                y.saturating_add(height),
-                placement.y,
-                placement.y.saturating_add(placement.height),
-            ));
-        }
-        if placement.y == y.saturating_add(height)
-            || placement.y.saturating_add(placement.height) == y
-        {
-            score = score.saturating_add(overlap_len(
-                x,
-                x.saturating_add(width),
-                placement.x,
-                placement.x.saturating_add(placement.width),
-            ));
-        }
-    }
-
-    score
 }
 
 fn overlap_len(start_a: u32, end_a: u32, start_b: u32, end_b: u32) -> u32 {
@@ -1989,65 +1875,27 @@ mod tests {
     /// silently losing that region of free space.
     #[test]
     fn prune_contained_rects_keeps_first_of_each_duplicate() {
-        fn prune_contained_rects(rects: &mut Vec<Rect>) {
+        let outer = Rect { x: 1, y: 1, width: 10, height: 10 };
+        let inner = Rect { x: 2, y: 2, width: 3, height: 3 };
+        let other = Rect { x: 11, ..outer };
+        for mut rects in [
+            vec![outer, outer],
+            vec![inner, outer],
+            vec![outer, inner],
+            vec![outer, outer, inner],
+            vec![outer; 64],
+            vec![outer; 65],
+        ] {
             let indices = (0..rects.len()).collect();
-            super::prune_contained_rects(rects, indices);
+            super::prune_contained_rects(&mut rects, indices);
+            assert_eq!(rects, [outer]);
         }
-        // Two identical rects — the fix must keep exactly one.
-        let mut identical = vec![
-            Rect { x: 0, y: 0, width: 10, height: 10 },
-            Rect { x: 0, y: 0, width: 10, height: 10 },
-        ];
-        prune_contained_rects(&mut identical);
-        assert_eq!(identical.len(), 1, "identical duplicates must collapse to one entry");
-        assert_eq!(identical[0], Rect { x: 0, y: 0, width: 10, height: 10 });
-
-        // Three identical rects — still collapse to one.
-        let mut triple = vec![
-            Rect { x: 4, y: 4, width: 6, height: 6 },
-            Rect { x: 4, y: 4, width: 6, height: 6 },
-            Rect { x: 4, y: 4, width: 6, height: 6 },
-        ];
-        prune_contained_rects(&mut triple);
-        assert_eq!(triple.len(), 1);
-
-        // Strict containment is still handled: the inner rect is dropped.
-        let mut containment = vec![
-            Rect { x: 0, y: 0, width: 10, height: 10 },
-            Rect { x: 2, y: 2, width: 3, height: 3 },
-        ];
-        prune_contained_rects(&mut containment);
-        assert_eq!(containment.len(), 1);
-        assert_eq!(containment[0].width, 10);
-
-        // Disjoint rects are both kept.
-        let mut disjoint = vec![
-            Rect { x: 0, y: 0, width: 5, height: 5 },
-            Rect { x: 10, y: 0, width: 5, height: 5 },
-        ];
-        prune_contained_rects(&mut disjoint);
-        assert_eq!(disjoint.len(), 2);
-
-        // A mix of strict containment and a duplicate: the duplicate is kept
-        // once, the strictly-contained rect is dropped.
-        let mut mixed = vec![
-            Rect { x: 0, y: 0, width: 10, height: 10 },
-            Rect { x: 0, y: 0, width: 10, height: 10 },
-            Rect { x: 3, y: 3, width: 2, height: 2 },
-        ];
-        prune_contained_rects(&mut mixed);
-        assert_eq!(mixed.len(), 1);
-        assert_eq!(mixed[0].width, 10);
-
-        // Zero-dimension rects are always pruned.
-        let mut zero_dim = vec![
-            Rect { x: 0, y: 0, width: 10, height: 10 },
-            Rect { x: 2, y: 2, width: 0, height: 5 },
-            Rect { x: 2, y: 2, width: 5, height: 0 },
-        ];
-        prune_contained_rects(&mut zero_dim);
-        assert_eq!(zero_dim.len(), 1);
-        assert_eq!(zero_dim[0].width, 10);
+        let mut disjoint = vec![outer, other];
+        super::prune_contained_rects(&mut disjoint, vec![0, 1]);
+        assert_eq!(disjoint, [outer, other]);
+        let mut both = vec![outer, other, outer, inner];
+        super::prune_contained_rects(&mut both, vec![2, 3]);
+        assert_eq!(both, [outer, other]);
     }
 
     #[test]

@@ -92,7 +92,7 @@ impl Tree<'_> {
                 .iter()
                 .enumerate()
                 .filter(|(_, r)| r.fits(item.width, item.height))
-                .map(|(i, _)| build_candidate(strategy, self.problem, &node.sheet, 0, i, item))
+                .map(|(i, _)| build_candidate(&node.sheet, 0, i, item))
                 .min_by(|a, b| compare_candidates(strategy, a, b));
             *edge = winner.map_or(Edge::Blocked, |c| Edge::Fits {
                 score: (c.area_waste, c.short_side_fit, c.long_side_fit),

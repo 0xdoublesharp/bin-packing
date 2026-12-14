@@ -429,7 +429,7 @@ pub(super) fn projected_fresh_sheet_fit_count(
     count
 }
 
-const MAX_DIMENSION: u32 = 1 << 30;
+pub(super) const MAX_DIMENSION: u32 = 1 << 30;
 
 /// Maximum allowed per-demand quantity and total expanded item count. Keeps the
 /// total piece count within `usize` on 32-bit targets (e.g. `wasm32`) and
@@ -1047,6 +1047,14 @@ mod tests {
                 .expect("sheet");
         assert_eq!(sheet.cost, 1.0);
         assert_eq!(sheet.quantity, None);
+        assert_eq!(sheet.kerf, 0);
+        assert!(!sheet.edge_kerf_relief);
+        let custom: Sheet2D = serde_json::from_value(
+            json!({"name":"sheet","width":12,"height":8,"kerf":3,"edge_kerf_relief":true}),
+        )
+        .expect("custom stock");
+        assert_eq!(custom.kerf, 3);
+        assert!(custom.edge_kerf_relief);
 
         let demand: RectDemand2D = serde_json::from_value(
             json!({ "name": "panel", "width": 5, "height": 4, "quantity": 1 }),
@@ -1056,6 +1064,10 @@ mod tests {
 
         let options: TwoDOptions = serde_json::from_value(json!({})).expect("options");
         assert_eq!(options, TwoDOptions::default());
+        assert_eq!(options.min_usable_side, 0);
+        let custom: TwoDOptions =
+            serde_json::from_value(json!({"min_usable_side":12})).expect("custom threshold");
+        assert_eq!(custom.min_usable_side, 12);
     }
 
     #[test]
@@ -1516,19 +1528,6 @@ mod tests {
     }
 
     #[test]
-    fn sheet_kerf_defaults_to_zero_when_absent_from_json() {
-        let sheet: Sheet2D =
-            serde_json::from_value(json!({ "name": "s", "width": 10, "height": 10 }))
-                .expect("sheet");
-        assert_eq!(sheet.kerf, 0);
-
-        let sheet_with_kerf: Sheet2D =
-            serde_json::from_value(json!({ "name": "s", "width": 10, "height": 10, "kerf": 3 }))
-                .expect("sheet");
-        assert_eq!(sheet_with_kerf.kerf, 3);
-    }
-
-    #[test]
     fn validation_rejects_kerf_that_consumes_entire_sheet() {
         let bad = TwoDProblem {
             sheets: vec![Sheet2D {
@@ -1588,16 +1587,6 @@ mod tests {
         .expect("fixture totals must fit");
         assert_eq!(solution.layouts[0].kerf_area, 0);
         assert_eq!(solution.total_kerf_area, 0);
-    }
-
-    #[test]
-    fn two_d_options_min_usable_side_defaults_to_zero_when_absent_from_json() {
-        let options: TwoDOptions = serde_json::from_value(json!({})).expect("options");
-        assert_eq!(options.min_usable_side, 0);
-
-        let options_with_threshold: TwoDOptions =
-            serde_json::from_value(json!({ "min_usable_side": 12 })).expect("options");
-        assert_eq!(options_with_threshold.min_usable_side, 12);
     }
 
     #[test]
@@ -1726,23 +1715,6 @@ mod tests {
 
         assert!(a.is_better_than(&b), "lower waste_area must beat better consolidation");
         assert!(!b.is_better_than(&a), "better consolidation must not override lower waste_area");
-    }
-
-    #[test]
-    fn sheet_edge_kerf_relief_defaults_to_false_when_absent() {
-        let sheet: Sheet2D =
-            serde_json::from_value(json!({ "name": "s", "width": 10, "height": 10 }))
-                .expect("sheet");
-        assert!(!sheet.edge_kerf_relief);
-
-        let sheet_with_relief: Sheet2D = serde_json::from_value(json!({
-            "name": "s",
-            "width": 10,
-            "height": 10,
-            "edge_kerf_relief": true
-        }))
-        .expect("sheet");
-        assert!(sheet_with_relief.edge_kerf_relief);
     }
 
     #[test]

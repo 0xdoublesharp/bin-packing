@@ -2674,6 +2674,43 @@ mod tests {
     }
 
     #[test]
+    fn repairs_preserve_the_baseline_across_stock_types_and_effort_limits() {
+        for (rows, copies) in [(3, 2), (4, 2), (16, 1), (17, 1), (1, 65)] {
+            let mut small = sheet("stock", 9, 7, 0.8);
+            small.quantity = Some(1);
+            let mut large = sheet("stock", 10, 10, 1.);
+            large.quantity = Some(2);
+            let p = ConstrainedProblem2D {
+                problem: TwoDProblem {
+                    sheets: vec![small, large],
+                    demands: (0..rows)
+                        .map(|i| demand("part", 2 + (3 * i) % 5, 3 + i % 3, copies))
+                        .collect(),
+                },
+                constraints: Vec::new(),
+            };
+            let run = |max_states| {
+                let result = solve_2d_constrained(
+                    p.clone(),
+                    ConstrainedOptions2D { max_states, ..Default::default() },
+                )
+                .expect("bounded solve");
+                validate_2d_constrained(&p, &result).expect("independent replay");
+                assert!(result.explored_states <= max_states);
+                result.solution
+            };
+            let base = run(0);
+            for max_states in [5, 200] {
+                let trial = run(max_states);
+                let rank = |s: &TwoDSolution| {
+                    (s.unplaced.iter().map(|u| u.quantity).sum::<usize>(), s.sheet_count)
+                };
+                assert!(rank(&trial) <= rank(&base));
+            }
+        }
+    }
+
+    #[test]
     fn repair_allocation_charges_profiles_and_respects_stock_and_budget() {
         let mut problem = simple_problem();
         problem.problem.demands[0].quantity = 2;

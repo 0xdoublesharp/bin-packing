@@ -25,6 +25,7 @@ const MAX_RR_PROBES: usize = 262_144;
 /// Each 21-bit lane stores a payload in `0..=SWAR3_LANE_MAX` with bit 20 reserved
 /// as a borrow-preventing guard bit (`6 * 21 = 126 <= 128`).
 pub(super) const SWAR3_LANE_MAX: u32 = (1u32 << 20) - 1;
+const _: () = assert!(super::model::MAX_DIMENSION_3D <= SWAR3_LANE_MAX);
 const SWAR3_GUARD: u128 =
     (1u128 << 20) | (1u128 << 41) | (1u128 << 62) | (1u128 << 83) | (1u128 << 104) | (1u128 << 125);
 
@@ -62,20 +63,6 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
     a
 }
 
-fn isqrt_u64(n: u64) -> u64 {
-    if n < 2 {
-        return n;
-    }
-    let mut x = 1u64 << ((64 - n.leading_zeros()).div_ceil(2));
-    loop {
-        let next = (x + n / x) >> 1;
-        if next >= x {
-            return x;
-        }
-        x = next;
-    }
-}
-
 fn icbrt_u64(n: u64) -> u64 {
     if n < 2 {
         return n;
@@ -102,19 +89,14 @@ struct Space {
 
 impl Space {
     #[inline(always)]
-    fn new(lo: [u32; 3], hi: [u32; 3], can_swar: bool) -> Self {
-        let key = if can_swar { pack_space_swar(lo, hi) } else { 0 };
+    fn new(lo: [u32; 3], hi: [u32; 3]) -> Self {
+        let key = pack_space_swar(lo, hi);
         Self { lo, hi, key }
     }
 
     #[inline(always)]
     fn contains(self, other: Self) -> bool {
         (0..3).all(|a| self.lo[a] <= other.lo[a] && other.hi[a] <= self.hi[a])
-    }
-
-    #[inline(always)]
-    fn overlaps(self, other: Self) -> bool {
-        (0..3).all(|a| self.lo[a] < other.hi[a] && other.lo[a] < self.hi[a])
     }
 }
 
@@ -178,10 +160,8 @@ impl Rays3D {
                     let mut k = 1usize;
                     while rem > 0 {
                         let take = k.min(rem);
-                        let shift = (s as usize).saturating_mul(take);
-                        if shift < 128 {
-                            bits[a] |= bits[a] << shift;
-                        }
+                        // take <= rem <= mask_lim / s and mask_lim <= 127.
+                        bits[a] |= bits[a] << (s as usize * take);
                         rem -= take;
                         k <<= 1;
                     }
@@ -205,9 +185,7 @@ impl Rays3D {
         }
         let mask = if s == 127 { u128::MAX } else { (1u128 << (s + 1)) - 1 };
         let masked = self.bits[axis] & mask;
-        if masked == 0 {
-            return gap;
-        }
+        // Every mask retains bit zero, the empty sum.
         let best_s = 127 - masked.leading_zeros();
         gap.saturating_sub(best_s.saturating_mul(self.step[axis]))
     }
@@ -241,7 +219,6 @@ struct Search<'a> {
     bin: [u32; 3],
     bin_vol: u64,
     step: [u32; 3],
-    can_swar: bool,
     shapes: &'a [Shape],
     unchanged: Vec<Space>,
     fragments: Vec<Space>,
@@ -260,15 +237,12 @@ struct RrMove3D {
 
 impl<'a> Search<'a> {
     fn new(bin: [u32; 3], step: [u32; 3], shapes: &'a [Shape], budget: usize) -> Self {
-        let can_swar =
-            bin[0] <= SWAR3_LANE_MAX && bin[1] <= SWAR3_LANE_MAX && bin[2] <= SWAR3_LANE_MAX;
-        let stock = Space::new([0; 3], bin, can_swar);
+        let stock = Space::new([0; 3], bin);
         Self {
             stock,
             bin,
             bin_vol: volume_u64(bin[0], bin[1], bin[2]),
             step,
-            can_swar,
             shapes,
             unchanged: Vec::with_capacity(64),
             fragments: Vec::with_capacity(64),
@@ -282,10 +256,9 @@ impl<'a> Search<'a> {
     fn subtract(&mut self, spaces: &mut Vec<Space>, used: Space, min_side: [u32; 3]) -> Option<()> {
         self.unchanged.clear();
         self.fragments.clear();
-        let can_swar = self.can_swar;
-        let dual = if can_swar { pack_space_overlap_dual(used) } else { 0 };
+        let dual = pack_space_overlap_dual(used);
         for &s in spaces.iter() {
-            let hits = if can_swar { swar3_contains(s.key, dual) } else { s.overlaps(used) };
+            let hits = swar3_contains(s.key, dual);
             if !hits {
                 self.unchanged.push(s);
                 continue;
@@ -294,29 +267,24 @@ impl<'a> Search<'a> {
                 if used.lo[a].saturating_sub(s.lo[a]) >= min_side[a] {
                     let mut hi = s.hi;
                     hi[a] = used.lo[a];
-                    self.fragments.push(Space::new(s.lo, hi, can_swar));
+                    self.fragments.push(Space::new(s.lo, hi));
                 }
                 if s.hi[a].saturating_sub(used.hi[a]) >= min_side[a] {
                     let mut lo = s.lo;
                     lo[a] = used.hi[a];
-                    self.fragments.push(Space::new(lo, s.hi, can_swar));
+                    self.fragments.push(Space::new(lo, s.hi));
                 }
             }
         }
         let u_len = self.unchanged.len();
         let f_len = self.fragments.len();
-        let swar_div = if can_swar { 6 } else { 1 };
-        let sub_cost = (f_len.saturating_mul(u_len + f_len) / swar_div).max(1);
+        let sub_cost = (f_len.saturating_mul(u_len + f_len) / 6).max(1);
         self.budget = self.budget.checked_sub(sub_cost)?;
 
         let mut kept = 0usize;
         for i in 0..f_len {
             let g = self.fragments[i];
-            let covered = if can_swar {
-                self.unchanged[..u_len].iter().any(|u| swar3_contains(u.key, g.key))
-            } else {
-                self.unchanged[..u_len].iter().any(|u| u.contains(g))
-            };
+            let covered = self.unchanged[..u_len].iter().any(|u| swar3_contains(u.key, g.key));
             if !covered {
                 self.fragments[kept] = g;
                 kept += 1;
@@ -326,14 +294,10 @@ impl<'a> Search<'a> {
 
         for i in 0..self.fragments.len() {
             let g = self.fragments[i];
-            let dominated = self.fragments.iter().enumerate().any(|(j, o)| {
-                j != i
-                    && if can_swar {
-                        swar3_contains(o.key, g.key) && (o.key != g.key || j < i)
-                    } else {
-                        o.contains(g) && (o.lo != g.lo || o.hi != g.hi || j < i)
-                    }
-            });
+            let dominated =
+                self.fragments.iter().enumerate().any(|(j, o)| {
+                    j != i && swar3_contains(o.key, g.key) && (o.key != g.key || j < i)
+                });
             if !dominated {
                 self.unchanged.push(g);
             }
@@ -377,11 +341,7 @@ impl<'a> Search<'a> {
                 let sc = (loss, 0u64, gap);
                 if sc < best_score {
                     best_score = sc;
-                    best = Some(Placed {
-                        row,
-                        rotation,
-                        occupied: Space::new(lo, occ_hi, self.can_swar),
-                    });
+                    best = Some(Placed { row, rotation, occupied: Space::new(lo, occ_hi) });
                 }
             }
         }
@@ -519,11 +479,8 @@ impl<'a> Search<'a> {
                         };
                         if sc < best_k {
                             best_k = sc;
-                            let occ = Space::new(
-                                lo,
-                                [lo[0] + size[0], lo[1] + size[1], lo[2] + size[2]],
-                                self.can_swar,
-                            );
+                            let occ =
+                                Space::new(lo, [lo[0] + size[0], lo[1] + size[1], lo[2] + size[2]]);
                             best = Some((bi, Placed { row, rotation, occupied: occ }));
                         }
                     }
@@ -1015,7 +972,7 @@ fn prepare_shapes(
     bin_dims: [u32; 3],
 ) -> (Vec<Shape>, Vec<usize>, [u32; 3], [u32; 3]) {
     let count: usize = problem.demands.iter().map(|d| d.quantity).sum();
-    let stock = Space::new([0; 3], bin_dims, false);
+    let stock = Space::new([0; 3], bin_dims);
     let mut step = [0u32; 3];
     let mut min_side = bin_dims;
     let mut shapes = Vec::with_capacity(problem.demands.len());
@@ -1032,7 +989,7 @@ fn prepare_shapes(
         let mut rotations = Vec::new();
         for (r, x, y, z) in item.orientations() {
             let size = [x, y, z];
-            if stock.contains(Space::new([0; 3], size, false)) {
+            if stock.contains(Space::new([0; 3], size)) {
                 for a in 0..3 {
                     step[a] = gcd(step[a], size[a]);
                     min_side[a] = min_side[a].min(size[a]);
@@ -1050,7 +1007,7 @@ fn prepare_shapes(
             volume,
             area,
             cbrt_vol: icbrt_u64(volume).max(1),
-            sqrt_max_face: isqrt_u64(max_face).max(1),
+            sqrt_max_face: max_face.isqrt().max(1),
             max_side: u64::from(x.max(y).max(z)),
             sum_sides: u64::from(x) + u64::from(y) + u64::from(z),
         });
@@ -1233,6 +1190,12 @@ mod tests {
         extreme_points::solve_extreme_points,
     };
 
+    impl Space {
+        fn overlaps(self, other: Self) -> bool {
+            (0..3).all(|a| self.lo[a] < other.hi[a] && other.lo[a] < self.hi[a])
+        }
+    }
+
     #[test]
     fn swar3_u128_containment_and_overlap_match_scalar_geometry() {
         let mut rng = SmallRng::seed_from_u64(0x3D57_4152);
@@ -1258,16 +1221,16 @@ mod tests {
                 lo2[1] + 1 + (rng.next_u32() % (max_c - lo2[1])),
                 lo2[2] + 1 + (rng.next_u32() % (max_c - lo2[2])),
             ];
-            let a = Space::new(lo1, hi1, true);
-            let b = Space::new(lo2, hi2, true);
+            let a = Space::new(lo1, hi1);
+            let b = Space::new(lo2, hi2);
             assert_eq!(swar3_contains(a.key, b.key), a.contains(b));
             assert_eq!(swar3_contains(b.key, a.key), b.contains(a));
             assert_eq!(swar3_contains(a.key, pack_space_overlap_dual(b)), a.overlaps(b));
             assert_eq!(swar3_contains(b.key, pack_space_overlap_dual(a)), b.overlaps(a));
         }
-        let full = Space::new([0, 0, 0], [SWAR3_LANE_MAX; 3], true);
-        let corner = Space::new([SWAR3_LANE_MAX - 1; 3], [SWAR3_LANE_MAX; 3], true);
-        let origin = Space::new([0, 0, 0], [1, 1, 1], true);
+        let full = Space::new([0, 0, 0], [SWAR3_LANE_MAX; 3]);
+        let corner = Space::new([SWAR3_LANE_MAX - 1; 3], [SWAR3_LANE_MAX; 3]);
+        let origin = Space::new([0, 0, 0], [1, 1, 1]);
         assert!(swar3_contains(full.key, corner.key));
         assert!(swar3_contains(full.key, origin.key));
         assert!(!swar3_contains(corner.key, pack_space_overlap_dual(origin)));
@@ -1365,14 +1328,47 @@ mod tests {
     }
 
     #[test]
+    fn three_axis_gaps_match_bounded_sums_through_the_top_bit() {
+        let mut p = mixed();
+        p.demands.truncate(3);
+        p.demands[0].width = 129;
+        for d in &mut p.demands {
+            d.allowed_rotations = RotationMask3D::XYZ;
+        }
+        let bin = [512; 3];
+        let (shapes, _, step, _) = prepare_shapes(&p, bin);
+        for counts in [[0, 1, 3], [1, 35, 0], [1, 1, 1]] {
+            let rays = Rays3D::from_counts(&shapes, &counts, bin, step);
+            for (axis, &unit) in step.iter().enumerate() {
+                let mut sums = std::collections::BTreeSet::from([0]);
+                for (shape, &copies) in shapes.iter().zip(&counts) {
+                    let side = shape.rotations[0].1[axis];
+                    for _ in 0..copies {
+                        let new = sums.iter().map(|s| s + side).collect::<Vec<_>>();
+                        sums.extend(new);
+                    }
+                }
+                for gap in 0..128 * unit {
+                    let nearest = sums.range(..=gap).next_back().expect("empty sum");
+                    assert_eq!(rays.deficit(axis, gap), gap - nearest);
+                }
+                assert_eq!(rays.deficit(axis, 128 * unit), 0, "beyond the ray, charge no loss");
+            }
+        }
+    }
+
+    #[test]
     fn skips_unsupported_modes_and_never_returns_a_partial() {
         let mut p = mixed();
         let opts = ThreeDOptions::default();
         let first = solve_extreme_points(&p, &opts).expect("ordinary construction");
         let slicing = ThreeDOptions { guillotine_required: true, ..Default::default() };
         assert!(candidate(&p, &slicing, &first, 1).is_none());
+        assert!(guillotine_candidate(&p, &opts, &first, 1).is_none());
+        assert!(guillotine_candidate(&p, &slicing, &first, first.bin_count as u64).is_none());
         let extra = Bin3D { name: "other".into(), ..p.bins[0].clone() };
         p.bins.push(extra);
+        assert!(guillotine_candidate(&p, &slicing, &first, 1).is_none());
         assert!(candidate(&p, &opts, &first, 1).is_none());
         p.bins.truncate(1);
         p.demands[0].quantity = 3;

@@ -87,7 +87,10 @@ def test_scope(core):
             masked[index] = character
         code = ''.join(masked)
         spans = []
-        for marker in re.finditer(r'^([ \t]*)#\[cfg\(test\)\][ \t]*\n', code, re.MULTILINE):
+        # A conjunctive feature gate still requires test. any(test, feature)
+        # can compile into the shipping library and must stay in scope.
+        test_only = r'(?:test|all\(test,\s*feature\s*=\s*\))'
+        for marker in re.finditer(rf'^([ \t]*)#\[cfg\({test_only}\)\][ \t]*\n', code, re.MULTILINE):
             offset = marker.end()
             start = text.count('\n', 0, marker.start()) + 1
             explicit = re.match(r'#\[path = "([^"\n]+)"\]\n', text[offset:])
@@ -277,8 +280,8 @@ def main():
     parser.add_argument('--target-dir', required=True, type=Path)
     parser.add_argument('--toolchain', default='nightly-2026-10-12')
     parser.add_argument('--jobs', type=int, default=4)
-    parser.add_argument('--min-lines', type=float, default=0)
-    parser.add_argument('--min-branches', type=float, default=0)
+    parser.add_argument('--min-lines', type=float, default=97)
+    parser.add_argument('--min-branches', type=float, default=90)
     args = parser.parse_args()
     if args.jobs < 1 or not 0 <= args.min_lines <= 100 or not 0 <= args.min_branches <= 100:
         parser.error('jobs must be positive and coverage minimums must be between 0 and 100')

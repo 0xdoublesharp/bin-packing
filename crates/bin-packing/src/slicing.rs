@@ -1101,6 +1101,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn master_prices_bound_every_pattern_and_reject_incomplete_catalogues() {
+        for (rows, cols) in [(0, 1), (1, 0), (1, 9), (1025, 1)] {
+            assert!(solve_master_lp(&vec![1; rows], &vec![1; cols]).is_none());
+        }
+        assert!(solve_master_lp(&[1], &[1, 1]).is_none());
+        for types in 2..=MAX_TYPES {
+            // Every pair and singleton is legal, so the relaxed cost is
+            // half the demand. Check the actual integer prices independently.
+            let patterns: Vec<_> = (0..types)
+                .flat_map(|i| (i..types).map(move |j| (1u64 << (8 * i)) + (1u64 << (8 * j))))
+                .collect();
+            let demand: Vec<_> = (1..=types).collect();
+            let lp = solve_master_lp(&patterns, &demand).expect("pair patterns");
+            let total = demand.iter().sum::<usize>();
+            assert!((lp.objective - total as f64 / 2.).abs() < 1e-8);
+            let (prices, cap) = integer_prices(&lp, &patterns, types);
+            assert!(cap > 0);
+            for &p in &patterns {
+                let load = (0..types).map(|i| lane(p, i) as u64 * prices[i]).sum::<u64>();
+                assert!(load <= cap);
+            }
+            let value = (0..types).map(|i| demand[i] as u64 * prices[i]).sum::<u64>();
+            assert_eq!(value.div_ceil(cap), total.div_ceil(2) as u64);
+        }
+    }
+
+    #[test]
+    fn slicing_replays_mixed_pattern_counts_and_respects_stock_limits() {
+        let run = |parts: &[Part<[u32; 3]>], size, limit| {
+            pack(parts, size, 1, limit, true, |i, p, d| (i, p, d))
+        };
+        let mut recovered = 0;
+        for n in 2..=MAX_TYPES {
+            let parts: Vec<_> = (0..n)
+                .map(|i| {
+                    let w = 2 + (i as u32 * 3 + n as u32) % 7;
+                    let h = 2 + (i as u32 * 5) % 6;
+                    Part {
+                        quantity: 8 + i,
+                        orientations: [[w, h, 1], [h, w, 1]].map(|d| (d, d)).to_vec(),
+                    }
+                })
+                .collect();
+            let size = [12, 10, 1];
+            let Some(result) = run(&parts, size, 100) else { continue };
+            let mut count = vec![0; n];
+            for (_, sheet) in &result.layouts {
+                let mut used = [[false; 12]; 10];
+                for &(id, [x, y, z], [w, h, d]) in sheet {
+                    assert!(parts[id].orientations.iter().any(|&(s, _)| s == [w, h, d]));
+                    assert_eq!((z, d), (0, 1));
+                    count[id] += 1;
+                    for y in y..y + h {
+                        for x in x..x + w {
+                            assert!(!std::mem::replace(&mut used[y as usize][x as usize], true));
+                        }
+                    }
+                }
+            }
+            assert!(count.into_iter().eq(parts.iter().map(|p| p.quantity)));
+            assert!(run(&parts, size, result.layouts.len() - 1).is_none());
+            recovered += 1;
+        }
+        assert!(recovered > 0);
+        let mut parts: Vec<_> = (0..=MAX_TYPES)
+            .map(|_| Part { quantity: 12, orientations: vec![([2, 2, 1], [2, 2, 1])] })
+            .collect();
+        assert!(run(&parts, [10, 10, 1], 64).is_none());
+        parts.truncate(2);
+        assert!(run(&parts, [1 << 16, 1 << 16, 1 << 16], 64).is_none());
+        assert!(run(&parts, [32, 32, 1], 64).is_none());
+        parts[0].quantity = 0;
+        parts[1].quantity = 16;
+        assert!(run(&parts, [10, 10, 1], 64).is_none());
+    }
+
+    #[test]
     fn raster_keeps_a_dominating_split_for_every_attainable_pair() {
         for cap in 1..=18 {
             for a in 1..=cap {

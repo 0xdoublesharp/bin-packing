@@ -35,9 +35,6 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
 /// shortfall below h. Evaluate all observed breakpoints in O(n log n)
 /// time using prefix sums. No assumptions on the number of cuts per bar.
 fn shortfall_bound(cuts: &[Cut], cap: u32) -> usize {
-    if cuts.is_empty() || cap == 0 {
-        return 0;
-    }
     let mut prefix = Vec::with_capacity(cuts.len() + 1);
     let mut total = 0u64;
     let mut lower = 0u64;
@@ -65,9 +62,6 @@ fn shortfall_bound(cuts: &[Cut], cap: u32) -> usize {
 /// ceil(sum / C)) additional bars. O(n log n) time, exact u64 arithmetic.
 fn l2_bound(cuts: &[Cut], cap: u32) -> usize {
     let n = cuts.len();
-    if n == 0 || cap == 0 {
-        return 0;
-    }
     let mut prefix = Vec::with_capacity(n + 1);
     let mut total = 0u64;
     prefix.push(0u64);
@@ -113,9 +107,6 @@ fn l2_bound(cuts: &[Cut], cap: u32) -> usize {
 /// Every feasible bar has sum f_k(w) <= 1, verified in Bounds.lean.
 /// O(n) time with exact u128 arithmetic.
 fn fs_bound(cuts: &[Cut], cap: u32) -> usize {
-    if cuts.is_empty() || cap == 0 {
-        return 0;
-    }
     let c = u128::from(cap);
     let mut lower = 0u128;
     for k in 1..=8u128 {
@@ -139,9 +130,8 @@ fn fs_bound(cuts: &[Cut], cap: u32) -> usize {
 /// bar has adjusted load at most C − 3d. Longer patterns pay at least
 /// three discounts. Find the fullest pair by a linear two-pointer scan.
 fn pair_gap_bound(cuts: &[Cut], cap: u32, total: u64) -> usize {
-    let Some(last) = cuts.last() else { return 0 };
-    let mut discount = ((cap - last.weight) / 2).min(cuts[0].weight).min((cap - 1) / 3);
     let (mut i, mut j) = (0, cuts.len() - 1);
+    let mut discount = ((cap - cuts[j].weight) / 2).min(cuts[i].weight).min((cap - 1) / 3);
     while i < j && discount > 0 {
         if let Some(gap) = (cap - cuts[j].weight).checked_sub(cuts[i].weight) {
             discount = discount.min(gap);
@@ -156,7 +146,7 @@ fn pair_gap_bound(cuts: &[Cut], cap: u32, total: u64) -> usize {
 
 /// Combined exact integer lower bound on a sorted multiset of cuts.
 fn combined_bound(cuts: &[Cut], cap: u32) -> usize {
-    if cuts.is_empty() || cap == 0 {
+    if cuts.is_empty() {
         return 0;
     }
     let mut step = 0u32;
@@ -204,75 +194,47 @@ fn dominance_reduce(cuts: &[Cut], cap: u32) -> (Vec<Vec<Cut>>, Vec<Cut>) {
         if a > b {
             break;
         }
+        // Earlier iterations can only have removed keys smaller than a or
+        // larger than b. Drain tails in reverse to preserve copy order.
         if a == b {
-            if let Some(list) = map.get_mut(&a) {
-                while list.len() >= 2 {
-                    if let (Some(x), Some(y)) = (list.pop(), list.pop()) {
-                        fixed.push(vec![x, y]);
-                    }
-                }
-                if list.is_empty() {
-                    map.remove(&a);
-                }
+            let list = map.entry(a).or_default();
+            while let [.., y, x] = list.as_slice() {
+                fixed.push(vec![*x, *y]);
+                list.truncate(list.len() - 2);
             }
-        } else if map.contains_key(&a) && map.contains_key(&b) {
-            let pairs = map[&a].len().min(map[&b].len());
-            for _ in 0..pairs {
-                let x = map.get_mut(&a).and_then(Vec::pop);
-                let y = map.get_mut(&b).and_then(Vec::pop);
-                if let (Some(x), Some(y)) = (x, y) {
-                    fixed.push(vec![x, y]);
-                }
-            }
-            if map.get(&a).is_some_and(Vec::is_empty) {
+            if list.is_empty() {
                 map.remove(&a);
             }
-            if map.get(&b).is_some_and(Vec::is_empty) {
-                map.remove(&b);
+        } else if let Some(mut right) = map.remove(&b) {
+            let left = map.entry(a).or_default();
+            let pairs = left.len().min(right.len());
+            let xs = left.drain(left.len() - pairs..).rev();
+            let ys = right.drain(right.len() - pairs..).rev();
+            fixed.extend(xs.zip(ys).map(|(x, y)| vec![x, y]));
+            if left.is_empty() {
+                map.remove(&a);
+            }
+            if !right.is_empty() {
+                map.insert(b, right);
             }
         }
     }
 
     // Rule 3: iterative largest-cut single-partner dominance.
-    while let Some((&max_w, _)) = map.last_key_value() {
-        let Some(anchor) = pop_weight(&mut map, max_w) else {
+    while let Some(anchor) = take_largest(&mut map, cap) {
+        let room = cap - anchor.weight;
+        // Stop once even the two smallest remaining cuts can share this bar.
+        let mut smallest = map.iter().flat_map(|(&w, list)| std::iter::repeat_n(w, list.len()));
+        if let (Some(a), Some(b)) = (smallest.next(), smallest.next())
+            && u64::from(a) + u64::from(b) <= u64::from(room)
+        {
+            map.entry(anchor.weight).or_default().push(anchor);
             break;
-        };
-        let room = cap - max_w;
-        // Find the two smallest remaining weights.
-        let mut iter = map.iter();
-        let Some((&w1, list1)) = iter.next() else {
-            fixed.push(vec![anchor]);
-            break;
-        };
-        if w1 > room {
-            fixed.push(vec![anchor]);
-            continue;
         }
-        let w2 = if list1.len() >= 2 { Some(w1) } else { iter.next().map(|(&w, _)| w) };
-        match w2 {
-            None => {
-                if let Some(partner) = pop_weight(&mut map, w1) {
-                    fixed.push(vec![anchor, partner]);
-                } else {
-                    fixed.push(vec![anchor]);
-                }
-                break;
-            }
-            Some(w2) if u64::from(w1) + u64::from(w2) > u64::from(room) => {
-                let partner_w = map.range(..=room).next_back().map(|(&w, _)| w);
-                if let Some(pw) = partner_w
-                    && let Some(partner) = pop_weight(&mut map, pw)
-                {
-                    fixed.push(vec![anchor, partner]);
-                    continue;
-                }
-                fixed.push(vec![anchor]);
-            }
-            Some(_) => {
-                map.entry(max_w).or_default().push(anchor);
-                break;
-            }
+        if let Some(partner) = take_largest(&mut map, room) {
+            fixed.push(vec![anchor, partner]);
+        } else {
+            fixed.push(vec![anchor]);
         }
     }
 
@@ -283,11 +245,11 @@ fn dominance_reduce(cuts: &[Cut], cap: u32) -> (Vec<Vec<Cut>>, Vec<Cut>) {
     (fixed, remaining)
 }
 
-fn pop_weight(map: &mut BTreeMap<u32, Vec<Cut>>, w: u32) -> Option<Cut> {
-    let list = map.get_mut(&w)?;
+fn take_largest(map: &mut BTreeMap<u32, Vec<Cut>>, limit: u32) -> Option<Cut> {
+    let (&weight, list) = map.range_mut(..=limit).next_back()?;
     let cut = list.pop();
     if list.is_empty() {
-        map.remove(&w);
+        map.remove(&weight);
     }
     cut
 }
@@ -337,7 +299,7 @@ fn triples(mut cuts: Vec<Cut>, cap: u32, budget: &mut usize) -> Vec<Vec<Cut>> {
     let mut deferred = cuts.split_off(keep);
     let mut bars = Vec::new();
     while cuts.len() >= 3 && *budget > 0 {
-        let Some(anchor) = cuts.pop() else { break };
+        let anchor = cuts.remove(cuts.len() - 1);
         let room = cap - anchor.weight;
         if cuts[0].weight > room.saturating_sub(cuts[1].weight) {
             deferred.push(anchor);
@@ -610,7 +572,7 @@ fn mbs_prime(
         let room = cap - anchor.weight;
         let mut bar = vec![anchor];
         let fit_len = rows.partition_point(|r| r.weight <= room);
-        if room > 0 && fit_len > 0 && *budget > 0 {
+        if fit_len > 0 && *budget > 0 {
             prefix_sum.clear();
             let mut acc = 0u64;
             prefix_sum.push(0);
@@ -636,11 +598,8 @@ fn mbs_prime(
             *budget = budget.saturating_sub(spent);
             let mut depleted = false;
             for &(row_idx, take) in &best_chosen {
-                for _ in 0..take {
-                    if let Some(c) = rows[row_idx].items.pop() {
-                        bar.push(c);
-                    }
-                }
+                let items = &mut rows[row_idx].items;
+                bar.extend(items.drain(items.len() - take..).rev());
                 depleted |= rows[row_idx].items.is_empty();
             }
             if depleted {
@@ -786,7 +745,7 @@ fn repartition_pair(
 ) -> Option<(Bin, Bin)> {
     let extra_len = usize::from(extra.is_some());
     let total_len = a.cuts.len() + b.cuts.len() + extra_len;
-    if total_len > SUBSET_MAX_CUTS || total_len == 0 {
+    if total_len > SUBSET_MAX_CUTS {
         return None;
     }
     let total_w = u64::from(a.load) + u64::from(b.load) + extra.map_or(0, |c| u64::from(c.weight));
@@ -801,9 +760,6 @@ fn repartition_pair(
     }
     pool.sort_unstable_by_key(|c| std::cmp::Reverse(c.weight));
     let first = pool[0];
-    if first.weight > cap {
-        return None;
-    }
     let hi = cap - first.weight;
     let tail_len = total_len - 1;
     let mut weights = [0u32; SUBSET_MAX_CUTS];
@@ -821,13 +777,12 @@ fn repartition_pair(
         }
         ((cur_max + 1).saturating_sub(first.weight), false)
     };
-    if lo > hi {
-        return None;
-    }
+    // The total fits two bars and a polarization target is at most cap.
+    debug_assert!(lo <= hi);
     let (sub_sum, mask) = subset_max(&weights[..tail_len], lo, hi, stop_early, budget);
     let bin1_load = first.weight + sub_sum;
     let bin2_load = (total_w - u64::from(bin1_load)) as u32;
-    if bin1_load > cap || bin2_load > cap {
+    if bin2_load > cap {
         return None;
     }
     if extra.is_none() && bin1_load.max(bin2_load) <= a.load.max(b.load) {
@@ -850,9 +805,7 @@ fn repartition_pair(
 /// that strictly increases a.load (up to cap) and decreases b.load. O(|a| * |b|).
 fn polarize_1to1(a: &mut Bin, b: &mut Bin, cap: u32, budget: &mut usize) -> bool {
     let slack_a = cap - a.load;
-    if slack_a == 0 || b.load == 0 {
-        return false;
-    }
+    debug_assert!(slack_a > 0 && b.load > 0);
     let mut best: Option<(u32, usize, usize)> = None;
     for (ia, ca) in a.cuts.iter().enumerate() {
         for (ib, cb) in b.cuts.iter().enumerate() {
@@ -910,9 +863,6 @@ fn reduce_overflow_pair(
     }
     // Pack bin 1 as full as possible anchored by the largest cut.
     let first = pool[0];
-    if first.weight > cap {
-        return None;
-    }
     let mut weights = [0u32; SUBSET_MAX_CUTS];
     for (w, c) in weights[..total_len - 1].iter_mut().zip(&pool[1..]) {
         *w = c.weight;
@@ -920,9 +870,7 @@ fn reduce_overflow_pair(
     let hi1 = cap - first.weight;
     let lo1 =
         min_packed.saturating_sub(u64::from(cap)).saturating_sub(u64::from(first.weight)) as u32;
-    if lo1 > hi1 {
-        return None;
-    }
+    debug_assert!(lo1 <= hi1);
     let (sub1, mask1) = subset_max(&weights[..total_len - 1], lo1, hi1, false, budget);
     let load1 = first.weight + sub1;
     let mut bin1 = Vec::with_capacity(total_len);
@@ -934,13 +882,6 @@ fn reduce_overflow_pair(
         } else {
             rest.push(c);
         }
-    }
-    if rest.is_empty() {
-        return Some((
-            Bin { load: load1, cuts: bin1 },
-            Bin { load: 0, cuts: Vec::new() },
-            Vec::new(),
-        ));
     }
     // Pack bin 2 as full as possible from `rest`.
     let rlen = rest.len();
@@ -1214,8 +1155,9 @@ fn polarize_cascade(bins: &mut Vec<Bin>, cap: u32, budget: &mut usize) -> bool {
         let lo_limit = non_full.min(32);
         let hi_start = non_full.saturating_sub(32);
         for hi in (hi_start..non_full).rev() {
-            if *budget == 0 || bins[hi].load == cap {
-                continue;
+            // Earlier swaps can only have made this donor lighter.
+            if *budget == 0 {
+                break;
             }
             for lo in 0..lo_limit.min(hi) {
                 if *budget == 0 || bins[hi].load == cap {
@@ -1247,14 +1189,14 @@ fn polarize_cascade(bins: &mut Vec<Bin>, cap: u32, budget: &mut usize) -> bool {
         let scan = non_full.min(40);
         let mut moved = false;
         'pair_pol: for i in 0..scan {
-            if bins[i].load == cap || bins[i].cuts.is_empty() {
+            if bins[i].load == cap {
                 continue;
             }
             for j in (i + 1)..scan {
                 if *budget == 0 || pair_moves >= 48 {
                     break 'pair_pol;
                 }
-                if bins[j].load == cap || bins[j].cuts.is_empty() {
+                if bins[j].load == cap {
                     continue;
                 }
                 if let Some((na, nb)) = repartition_pair(&bins[i], &bins[j], None, cap, budget) {
@@ -1263,7 +1205,7 @@ fn polarize_cascade(bins: &mut Vec<Bin>, cap: u32, budget: &mut usize) -> bool {
                     moved = true;
                     any = true;
                     pair_moves += 1;
-                    if bins[i].cuts.is_empty() || bins[j].cuts.is_empty() {
+                    if bins[j].cuts.is_empty() {
                         break 'pair_pol;
                     }
                 }
@@ -1397,11 +1339,8 @@ fn tabu_eliminate_one(bins: &[Bin], cap: u32, budget: &mut usize) -> Option<Vec<
             break;
         }
         unplaced.sort_unstable_by_key(|c| std::cmp::Reverse(c.weight));
-        let Some(&u) = unplaced.first() else {
-            others.retain(|b| !b.cuts.is_empty());
-            *budget = budget.saturating_sub(before - step_budget);
-            return Some(others);
-        };
+        // A failed absorption always leaves at least one cut.
+        let u = unplaced[0];
         // Exploratory kick: swap `u` into a non-tabu bin (including full bins!),
         // choosing the move that leaves the tightest new bin.
         let mut kick: Option<(u32, usize, usize)> = None;
@@ -1465,15 +1404,8 @@ fn improve_by_rebalancing(
             if *budget == 0 {
                 break;
             }
-            let total_free: u64 = bins
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| i != donor)
-                .map(|(_, b)| u64::from(cap - b.load))
-                .sum();
-            if total_free < u64::from(bins[donor].load) {
-                continue;
-            }
+            // lower covers the total load, so the other bins already
+            // have enough aggregate room. Only fragmentation can prevent a fit.
             let mut others: Vec<Bin> = bins
                 .iter()
                 .enumerate()
@@ -1537,23 +1469,16 @@ fn improve_by_rebalancing(
             } else if target_rem > 0 {
                 let mut sub_budget = (*budget).min(16_384);
                 let before_b = sub_budget;
-                if let Some(p) = mbs_prime(&dom_rem, cap, target_rem, 512, &mut sub_budget)
-                    && p.len() <= target_rem
-                {
+                let replacement = mbs_prime(&dom_rem, cap, target_rem, 512, &mut sub_budget)
+                    .or_else(|| swo_pack(&dom_rem, cap, target_rem, &mut sub_budget))
+                    .or_else(|| {
+                        let bars = complete(dom_rem, cap, &mut sub_budget);
+                        (bars.len() <= target_rem).then_some(bars)
+                    });
+                if let Some(bars) = replacement {
                     let mut full = dom_fixed;
-                    full.extend(p);
+                    full.extend(bars);
                     sub_plan = Some(full);
-                } else if let Some(p) = swo_pack(&dom_rem, cap, target_rem, &mut sub_budget) {
-                    let mut full = dom_fixed;
-                    full.extend(p);
-                    sub_plan = Some(full);
-                } else {
-                    let p = complete(dom_rem.clone(), cap, &mut sub_budget);
-                    if p.len() <= target_rem {
-                        let mut full = dom_fixed;
-                        full.extend(p);
-                        sub_plan = Some(full);
-                    }
                 }
                 *budget = budget.saturating_sub(before_b - sub_budget);
             }
@@ -1650,9 +1575,7 @@ pub(super) fn improve(
         let mut priced = None;
         if early && best.len() > lb_rem {
             priced = pricing::improve(&rem_cuts, cap, &mut lb_rem, best.len().min(limit_rem + 1));
-            if priced.as_ref().is_some_and(|plan| plan.len() == lb_rem)
-                && let Some(plan) = priced.take()
-            {
+            if let Some(plan) = priced.take_if(|plan| plan.len() == lb_rem) {
                 best = plan;
             }
         }
@@ -1853,6 +1776,188 @@ mod tests {
         let bins = improve(&pieces, &stock, 20, &mut 10, 10).expect("exact cover");
         assert_eq!(bins.len(), 10);
         assert_eq!(bins.iter().filter(|b| b.pieces.len() == 4).count(), 2);
+    }
+
+    #[test]
+    fn two_bar_repartition_matches_an_exhaustive_subset_oracle() {
+        // Include equal weights, exact fills and impossible joins.
+        for a in 1..=8 {
+            for b in 1..=8 {
+                let left = Bin::from_cuts(vec![Cut { id: 0, weight: a }, Cut { id: 1, weight: 2 }]);
+                let right =
+                    Bin::from_cuts(vec![Cut { id: 2, weight: b }, Cut { id: 3, weight: 2 }]);
+                for w in 1..=10 {
+                    let u = Cut { id: 4, weight: w };
+                    let weights = [a, 2, b, 2, w];
+                    let total = weights.iter().sum::<u32>();
+                    let possible = (0..32).any(|mask| {
+                        let sum = weights
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| mask & (1 << i) != 0)
+                            .map(|(_, w)| *w)
+                            .sum::<u32>();
+                        sum <= 10 && total - sum <= 10
+                    });
+                    let mut budget = 1024;
+                    let result = repartition_pair(&left, &right, Some(u), 10, &mut budget);
+                    assert_eq!(result.is_some(), possible, "{weights:?}");
+                    let check = |x: Bin, y: Bin, extra: Vec<Cut>| {
+                        for bar in [&x, &y] {
+                            assert_eq!(bar.load, bar.cuts.iter().map(|c| c.weight).sum::<u32>());
+                            assert!(bar.load <= 10);
+                        }
+                        let mut ids: Vec<_> =
+                            x.cuts.iter().chain(&y.cuts).chain(&extra).map(|c| c.id).collect();
+                        ids.sort_unstable();
+                        assert_eq!(ids, [0, 1, 2, 3, 4]);
+                        assert!(extra.iter().map(|c| c.weight).sum::<u32>() < w);
+                    };
+                    if let Some((x, y)) = result {
+                        check(x, y, vec![]);
+                    }
+                    if let Some((x, y, extra)) =
+                        reduce_overflow_pair(&left, &right, u, 10, &mut budget)
+                    {
+                        check(x, y, extra);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rebalancing_never_loses_or_duplicates_cuts_at_a_budget_boundary() {
+        use rand::{Rng, SeedableRng, rngs::SmallRng};
+        let mut rng = SmallRng::seed_from_u64(0x4241_5253);
+        for case in 0..48 {
+            let mut cuts: Vec<_> = (0..32 + case)
+                .map(|id| Cut {
+                    id,
+                    weight: match case % 3 {
+                        0 => 1 + rng.next_u32() % 69,
+                        1 => 24 + rng.next_u32() % 17,
+                        _ => 5 + rng.next_u32() % 32,
+                    },
+                })
+                .collect();
+            cuts.sort_unstable_by_key(|c| c.weight);
+            let original = fast_bfd(&cuts, 100);
+            let lower = cuts.iter().map(|c| c.weight as usize).sum::<usize>().div_ceil(100);
+            let check = |bars: &[Vec<Cut>]| {
+                assert!((lower..=original.len()).contains(&bars.len()));
+                let mut expected: Vec<_> = cuts.iter().map(|c| (c.id, c.weight)).collect();
+                let mut actual = Vec::new();
+                for bar in bars {
+                    assert!(!bar.is_empty() && bar.iter().map(|c| c.weight).sum::<u32>() <= 100);
+                    actual.extend(bar.iter().map(|c| (c.id, c.weight)));
+                }
+                expected.sort_unstable();
+                actual.sort_unstable();
+                assert_eq!(actual, expected);
+            };
+            for mut budget in [case, 512, 32_768] {
+                let plan = improve_by_rebalancing(original.clone(), &cuts, 100, lower, &mut budget);
+                check(&plan);
+            }
+            // Exercise the redistribution steps independently of early wins.
+            let mut bins: Vec<_> = original.iter().cloned().map(Bin::from_cuts).collect();
+            let before = load_sq_score(&original);
+            let mut budget = 8192;
+            polarize_cascade(&mut bins, 100, &mut budget);
+            let polarized: Vec<_> = bins.iter().map(|b| b.cuts.clone()).collect();
+            check(&polarized);
+            assert!(load_sq_score(&polarized) >= before);
+            if let Some(packed) = tabu_eliminate_one(&bins, 100, &mut budget) {
+                check(&packed.into_iter().map(|b| b.cuts).collect::<Vec<_>>());
+            }
+            if let Some(plan) = swo_pack(&cuts, 100, lower, &mut budget) {
+                check(&plan);
+                assert_eq!(plan.len(), lower);
+            }
+        }
+    }
+
+    #[test]
+    fn large_orders_charge_only_complete_reorder_passes() {
+        for pairs in [150, 151, 600, 601] {
+            let cuts: Vec<_> = (0..2 * pairs)
+                .map(|id| Cut { id, weight: if id < pairs { 40 } else { 60 } })
+                .collect();
+            let mut budget = cuts.len() - 1;
+            assert!(swo_pack(&cuts, 100, pairs, &mut budget).is_none());
+            assert_eq!(budget, cuts.len() - 1);
+            budget += 1;
+            let packed =
+                swo_pack(&cuts, 100, pairs, &mut budget).expect("all complements in one pass");
+            assert_eq!(budget, 0);
+            assert_eq!(packed.len(), pairs);
+            assert!(
+                packed.iter().all(|bar| bar.len() == 2 && bar[0].weight + bar[1].weight == 100)
+            );
+            let mut ids: Vec<_> = packed.iter().flatten().map(|cut| cut.id).collect();
+            ids.sort_unstable();
+            assert!(ids.into_iter().eq(0..cuts.len()));
+        }
+    }
+
+    #[test]
+    fn completion_bounds_respect_exact_bar_partitions_across_pricing_limits() {
+        use rand::{Rng, SeedableRng, rngs::SmallRng};
+        let mut rng = SmallRng::seed_from_u64(0x4c4f_4144);
+        for (capacity, count, span) in [
+            (64, 12, 9),
+            (128, 28, 13),
+            (256, 64, 43),
+            (257, 32, 53),
+            (2049, 40, 419),
+            (100, 360, 10),
+        ] {
+            let mut cuts = Vec::new();
+            for _ in 0..count {
+                let a = capacity / 4 + rng.next_u32() % span;
+                let b = capacity / 4 + rng.next_u32() % span;
+                cuts.extend([a, b, capacity - a - b]);
+            }
+            cuts.sort_unstable();
+            let cuts: Vec<_> =
+                cuts.into_iter().enumerate().map(|(id, weight)| Cut { id, weight }).collect();
+            let mut lower = 0;
+            if let Some(plan) = pricing::improve(&cuts, capacity, &mut lower, count + 3) {
+                let mut ids: Vec<_> = plan.iter().flatten().map(|c| c.id).collect();
+                ids.sort_unstable();
+                assert!(ids.into_iter().eq(0..cuts.len()));
+                assert!(
+                    plan.iter().all(|bar| bar.iter().map(|c| c.weight).sum::<u32>() <= capacity)
+                );
+            }
+            assert!(lower <= count);
+            let stock = Stock1D {
+                name: "bar".into(),
+                length: capacity,
+                kerf: 0,
+                trim: 0,
+                cost: 1.,
+                available: Some(count),
+            };
+            let pieces: Vec<_> = cuts
+                .iter()
+                .rev()
+                .map(|c| PieceInstance {
+                    demand_index: c.id,
+                    name: "part".into(),
+                    length: c.weight,
+                })
+                .collect();
+            if let Some(bins) = improve(&pieces, &stock, capacity, &mut lower, count) {
+                assert_eq!(bins.len(), count);
+                assert!(
+                    bins.iter()
+                        .all(|bar| bar.pieces.iter().map(|c| c.length).sum::<u32>() == capacity)
+                );
+            }
+            assert_eq!(lower, count);
+        }
     }
 
     #[test]

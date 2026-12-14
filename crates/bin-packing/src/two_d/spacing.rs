@@ -245,6 +245,71 @@ mod tests {
     }
 
     #[test]
+    fn directional_sweep_finds_the_first_legal_grid_position() {
+        let stock = Sheet2D {
+            name: "s".into(),
+            width: 11,
+            height: 12,
+            kerf: 1,
+            quantity: Some(1),
+            cost: 1.,
+            edge_kerf_relief: false,
+        };
+        let gaps = [Clearance2D { left: 2, right: 3, top: 1, bottom: 0 }, Clearance2D::uniform(1)];
+        let part =
+            |x, y, rotated| Placement2D { name: "p".into(), x, y, width: 2, height: 2, rotated };
+        for (x, y) in [(0, 0), (6, 0), (3, 4), (6, 9)] {
+            for rotated in [true, false] {
+                let blockers = vec![(0, part(x, y, !rotated)), (1, part(0, 9, false))];
+                let expected =
+                    (0..=10).flat_map(|y| (0..=9).map(move |x| part(x, y, rotated))).find(|p| {
+                        blockers.iter().all(|(i, q)| separated(p, gaps[0], q, gaps[*i], stock.kerf))
+                    });
+                let mut budget = 200;
+                assert_eq!(
+                    place(&stock, &blockers, &gaps, 0, part(0, 0, rotated), &mut budget),
+                    expected
+                );
+                let mut short = blockers.len();
+                assert!(
+                    place(&stock, &blockers, &gaps, 0, part(0, 0, rotated), &mut short).is_none()
+                );
+                assert_eq!(short, 0);
+            }
+        }
+        for side in [2, 4] {
+            let order = TwoDProblem {
+                sheets: vec![stock.clone()],
+                demands: vec![
+                    RectDemand2D {
+                        name: "p".into(),
+                        width: 2,
+                        height: side,
+                        quantity: 4,
+                        can_rotate: true,
+                    },
+                    RectDemand2D {
+                        name: "q".into(),
+                        width: 2,
+                        height: 2,
+                        quantity: 2,
+                        can_rotate: true,
+                    },
+                ],
+            };
+            let packed = solve_2d_spaced(&order, &gaps, 0).expect("valid input").expect("fits");
+            let parts = &packed.solution.layouts[0].placements;
+            assert_eq!(parts.len(), 6);
+            for (i, p) in parts.iter().enumerate() {
+                let ids = &packed.demand_indices[0];
+                for (j, q) in parts[..i].iter().enumerate() {
+                    assert!(separated(p, gaps[ids[i]], q, gaps[ids[j]], stock.kerf));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shared_gap_keeps_duplicate_rows_and_obeys_stock_and_trial_limits() {
         let part = RectDemand2D {
             name: "a".into(),

@@ -46,15 +46,16 @@ pub(super) fn index_names(problem: &TwoDProblem) -> TwoDProblem {
     indexed
 }
 
+pub(super) fn source(name: &str, len: usize) -> Result<usize> {
+    name.parse::<usize>().ok().filter(|&i| i < len).ok_or_else(|| {
+        BinPackingError::InvalidSolution { reason: "solver lost a source row".into() }
+    })
+}
+
 pub(super) fn restore_indices(
     problem: &TwoDProblem,
     mut solution: TwoDSolution,
 ) -> Result<IndexedSolution2D> {
-    let source = |name: &str, len: usize| {
-        name.parse::<usize>().ok().filter(|&i| i < len).ok_or_else(|| {
-            BinPackingError::InvalidSolution { reason: "solver lost a source row".into() }
-        })
-    };
     let mut rows = Vec::with_capacity(solution.layouts.len());
     for mut layout in solution.layouts.drain(..) {
         let stock = source(&layout.sheet_name, problem.sheets.len())?;
@@ -248,9 +249,9 @@ fn inset_trial(problem: &TwoDProblem, options: &TwoDOptions) -> Result<Option<In
     restore_indices(problem, s).map(Some)
 }
 
-enum Trial {
+enum Trial<'a> {
     Solve(TwoDAlgorithm, usize),
-    Spaced,
+    Spaced(&'a TwoDProblem, &'a [super::spacing::Clearance2D]),
     Inset,
 }
 
@@ -329,7 +330,7 @@ fn visit(
     for (pass, algorithm) in uniform
         .then_some(Trial::Solve(baseline, width))
         .into_iter()
-        .chain(spaced.map(|_| Trial::Spaced))
+        .chain(spaced.map(|(stock, gaps, _)| Trial::Spaced(stock, gaps)))
         .chain(inset.then_some(Trial::Inset))
         .chain(alternate_widths)
         .chain(trials.filter(|_| uniform).map(|a| Trial::Solve(a, width)))
@@ -360,8 +361,7 @@ fn visit(
                 }
             }
             Trial::Inset => inset_trial(problem, &options)?.into_iter().collect(),
-            Trial::Spaced => {
-                let Some((stock, gaps, _)) = spaced else { continue };
+            Trial::Spaced(stock, gaps) => {
                 super::spacing::solve_2d_spaced(stock, gaps, options.min_usable_side)?
                     .into_iter()
                     .collect()
@@ -430,6 +430,42 @@ mod tests {
             can_rotate: false,
         };
         TwoDProblem { sheets: vec![stock.clone(), stock], demands: vec![part.clone(), part] }
+    }
+
+    #[test]
+    fn size_and_effort_limits_apply_before_any_candidate_trial() {
+        let base = order();
+        let mut rows = base.clone();
+        rows.demands = vec![base.demands[0].clone(); 65];
+        let mut stocks = base.clone();
+        stocks.sheets = vec![base.sheets[0].clone(); 33];
+        let mut copies = base.clone();
+        copies.demands[0].quantity = 511;
+        for p in [rows, stocks, copies] {
+            let gaps = vec![super::super::spacing::Clearance2D::default(); p.demands.len()];
+            assert!(matches!(
+                solve_2d_candidates(&p, Default::default(), &Default::default()),
+                Err(BinPackingError::Unsupported(_))
+            ));
+            assert!(matches!(
+                super::super::spacing::solve_2d_spaced(&p, &gaps, 0),
+                Err(BinPackingError::InvalidConstraint { .. })
+            ));
+        }
+        for opts in [
+            TwoDOptions { beam_width: 33, ..Default::default() },
+            TwoDOptions { multistart_runs: 17, ..Default::default() },
+            TwoDOptions { auto_rotation_search_max_types: 17, ..Default::default() },
+        ] {
+            assert!(matches!(
+                solve_2d_candidates(&base, opts, &Default::default()),
+                Err(BinPackingError::Unsupported(_))
+            ));
+        }
+        assert!(
+            solve_2d_clearance_candidates(&base, Default::default(), &Default::default(), &[])
+                .is_err()
+        );
     }
 
     #[test]

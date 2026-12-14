@@ -408,6 +408,10 @@ mod tests {
         };
         let opts = TwoDOptions { multistart_runs: 1, ..Default::default() };
         let s = solve_rotation_search(&problem, &opts).expect("one feasible trial");
+        let pruned =
+            solve_rotation_search_for_auto(&problem, &opts, 130, 129).expect("sampled improvement");
+        assert_eq!(pruned.layouts, s.layouts);
+        assert!(solve_rotation_search_for_auto(&problem, &opts, 129, 129).is_none());
         assert!(s.unplaced.is_empty());
         assert_eq!(s.sheet_count, 129);
         assert!(
@@ -568,6 +572,12 @@ mod tests {
                 }
             }
             let expected = best.expect("winning mask");
+            let count = expected.sheet_count;
+            let improved = solve_rotation_search_for_auto(&problem, &options, count + 1, count)
+                .expect("strictly better mask");
+            assert_eq!(improved.sheet_count, count);
+            assert!(improved.unplaced.is_empty());
+            assert!(solve_rotation_search_for_auto(&problem, &options, count, 1).is_none());
             assert_eq!(
                 maxrects::winning_mask(&problem, &bits, options.min_usable_side),
                 Some(expected.metrics.iterations - 1),
