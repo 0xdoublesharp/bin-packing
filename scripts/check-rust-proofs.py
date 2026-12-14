@@ -18,7 +18,7 @@ PROOFS = ROOT / 'proofs'
 LEAN_FLAGS = ('-DwarningAsError=true', '-Ddebug.skipKernelTC=false')
 LOCAL = r'_\d+'
 UINT = r'u(?:32|64|128)'
-OPTION = r'(?:std::option::)?Option<u64>'
+OPTION = r'(?:std::option::)?Option<u(?:32|64)>'
 TYPE = rf'(?:bool|{UINT}|{OPTION})'
 OPERAND = rf'(?:(?:copy|move) {LOCAL}|const (?:\d+_{UINT}|true|false))'
 DECLARATION = re.compile(rf'let (?:mut )?({LOCAL}): ({TYPE}|\({UINT}, bool\));')
@@ -46,8 +46,9 @@ GUARD = re.compile(
 )
 SWITCH = re.compile(rf'switchInt\(({OPERAND})\) -> \[([01]): bb(\d+), otherwise: bb(\d+)\];')
 GOTO = re.compile(r'goto -> bb(\d+);')
-OPTION_SOME = re.compile(rf'(?:std::option::)?Option::<u64>::Some\(({OPERAND})\)')
-OPTION_NONE = re.compile(r'(?:const )?(?:std::option::)?Option::<u64>::None')
+OPTION_SOME = re.compile(rf'(?:std::option::)?Option::<(u32|u64)>::Some\(({OPERAND})\)')
+OPTION_LITERAL = re.compile(r'const (?:std::option::)?Option::<(u32|u64)>::Some\((\d+_u(?:32|64))\)')
+OPTION_NONE = re.compile(r'(?:const )?(?:std::option::)?Option::<(u32|u64)>::None')
 COMPARISONS = dict(Le='≤', Lt='<', Ge='≥', Gt='>', Eq='=', Ne='≠')
 RAW_STRING_START = re.compile(r'r(\#*)"')
 CHARACTER_LITERAL = re.compile(r"'(?:[^'\\\n]|\\.)'")
@@ -90,11 +91,11 @@ def translate_mir(mir, name, source='end_with_gap_at_most', parameters=('u32',) 
             f'invalid generated Lean name: {name}')
     require(all(kind in ('bool', 'u32', 'u64', 'u128') for kind in parameters),
             'unsupported MIR parameter type')
-    require(result in ('bool', 'u32', 'u64', 'u128', 'Option<u64>'),
+    require(result in ('bool', 'u32', 'u64', 'u128', 'Option<u32>', 'Option<u64>'),
             'unsupported MIR result type')
     signature = {f'_{index}': kind for index, kind in enumerate(parameters, 1)}
     arguments = ', '.join(f'{var}: {kind}' for var, kind in signature.items())
-    result_pattern = OPTION if result == 'Option<u64>' else result
+    result_pattern = (r'(?:std::option::)?' if result.startswith('Option<') else '') + result
     pattern = re.compile(
         rf'^fn (?:[a-z_][a-z_0-9]*::)*{re.escape(source)}\({re.escape(arguments)}\)'
         rf' -> {result_pattern} \{{\n(.*?)^\}}', re.MULTILINE | re.DOTALL)
@@ -105,7 +106,7 @@ def translate_mir(mir, name, source='end_with_gap_at_most', parameters=('u32',) 
     index = depth = 0
     while index < len(lines) and not BLOCK.fullmatch(lines[index]):
         line = lines[index]
-        if re.fullmatch(r'scope \d+ \(inlined .+\) \{', line):
+        if re.fullmatch(r'scope \d+(?: \(inlined .+\))? \{', line):
             depth += 1
         elif line == '}' and depth:
             depth -= 1
@@ -129,7 +130,7 @@ def translate_mir(mir, name, source='end_with_gap_at_most', parameters=('u32',) 
         f'(v{var[1:]} : {"Bool" if kind == "bool" else "BitVec " + kind[1:]})'
         for var, kind in signature.items()
     )
-    lean_result = {'bool': 'Bool', 'Option<u64>': '(Option Nat)'}.get(result, 'Nat')
+    lean_result = '(Option Nat)' if result.startswith('Option<') else ('Bool' if result == 'bool' else 'Nat')
     output = [f'def {name} {lean_parameters} : Option {lean_result} := do']
     inputs = {var: Value(kind, f'v{var[1:]}' + ('' if kind == 'bool' else '.toNat'))
               for var, kind in signature.items()}
@@ -246,10 +247,13 @@ def translate_mir(mir, name, source='end_with_gap_at_most', parameters=('u32',) 
                 store(var, binary(*match.groups()))
             elif match := FIELD.fullmatch(rhs):
                 store(var, pair_field(match))
-            elif match := OPTION_SOME.fullmatch(rhs):
-                store(var, Value('Option<u64>', f'some ({operand(match[1], "u64").lean})'))
-            elif OPTION_NONE.fullmatch(rhs):
-                store(var, Value('Option<u64>', '(none : Option Nat)'))
+            elif match := OPTION_SOME.fullmatch(rhs) or OPTION_LITERAL.fullmatch(rhs):
+                kind, payload = match.groups()
+                if rhs.startswith('const '):
+                    payload = 'const ' + payload
+                store(var, Value(f'Option<{kind}>', f'some ({operand(payload, kind).lean})'))
+            elif match := OPTION_NONE.fullmatch(rhs):
+                store(var, Value(f'Option<{match[1]}>', '(none : Option Nat)'))
             elif re.fullmatch(OPERAND, rhs):
                 store(var, operand(rhs))
             else:

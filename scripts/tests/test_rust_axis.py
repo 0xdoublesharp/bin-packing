@@ -86,6 +86,31 @@ def translate_sample(mir, parameters, result):
 
 
 class RustAxisTranslatorTests(unittest.TestCase):
+    def test_option_payload_matches_its_declared_width(self):
+        def translate(expr):
+            body = f"""
+fn reuse::remaining(_1: u32) -> std::option::Option<u32> {{
+    let mut _0: std::option::Option<u32>;
+    scope 1 {{
+        debug extent => _1;
+    }}
+    bb0: {{
+        _0 = {expr};
+        return;
+    }}
+}}
+"""
+            return AXIS.translate_mir(body, 'remaining', 'remaining', ('u32',), 'Option<u32>')
+
+        self.assertIn('some (v1.toNat)', translate('Option::<u32>::Some(copy _1)'))
+        self.assertIn('some (0)', translate('const Option::<u32>::Some(0_u32)'))
+        self.assertIn('none : Option Nat', translate('const Option::<u32>::None'))
+        for invalid in ('Option::<u64>::None', 'Option::<u32>::Some(const 1_u64)',
+                        'const Option::<u32>::Some(4294967296_u32)', 'Option::<u64>::Some(copy _1)',
+                        'const Option::<u32>::Some(move _1)'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                translate(invalid)
+
     def test_comparison_preserves_operand_order_and_strictness(self):
         code = AXIS.translate_mir(COMPARISON, 'sample')
         self.assertIn('let v21 := v4.toNat', code)
