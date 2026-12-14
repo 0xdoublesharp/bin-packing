@@ -65,11 +65,12 @@ use crate::Result;
 /// one demand cannot fit any declared sheet (even with rotation). Returns
 /// [`BinPackingError::Unsupported`](crate::BinPackingError::Unsupported) when
 /// aggregate waste or cost cannot be represented by the solution fields.
-pub fn solve_2d(problem: TwoDProblem, options: TwoDOptions) -> Result<TwoDSolution> {
+pub fn solve_2d(problem: TwoDProblem, mut options: TwoDOptions) -> Result<TwoDSolution> {
     problem.validate()?;
     problem.ensure_feasible_demands()?;
     crate::check_expansion(problem.demands.iter().map(|d| d.quantity).sum())?;
 
+    options.enforce_guillotine();
     match options.algorithm {
         TwoDAlgorithm::MaxRects => maxrects::solve_maxrects(&problem, &options),
         TwoDAlgorithm::MaxRectsBestShortSideFit => {

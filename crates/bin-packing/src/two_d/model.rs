@@ -236,7 +236,8 @@ pub struct TwoDOptions {
     /// Beam width for the guillotine beam search backend.
     #[serde(default = "default_beam_width")]
     pub beam_width: usize,
-    /// Whether layouts must be guillotine-compatible.
+    /// Require guillotine layouts. Incompatible MaxRects and skyline strategies
+    /// (including multistart and rotation search) fall back to Auto.
     #[serde(default)]
     pub guillotine_required: bool,
     /// Optional seed for reproducible randomized algorithms.
@@ -261,6 +262,28 @@ pub struct TwoDOptions {
     /// is additionally capped at 16 types (65,536 assignments); larger jobs sample.
     #[serde(default = "default_auto_rotation_search_max_types")]
     pub auto_rotation_search_max_types: usize,
+}
+
+impl TwoDOptions {
+    pub(super) fn enforce_guillotine(&mut self) {
+        use TwoDAlgorithm::*;
+        if self.guillotine_required
+            && matches!(
+                self.algorithm,
+                MaxRects
+                    | MaxRectsBestShortSideFit
+                    | MaxRectsBestLongSideFit
+                    | MaxRectsBottomLeft
+                    | MaxRectsContactPoint
+                    | Skyline
+                    | SkylineMinWaste
+                    | MultiStart
+                    | RotationSearch
+            )
+        {
+            self.algorithm = Auto;
+        }
+    }
 }
 
 impl Default for TwoDOptions {

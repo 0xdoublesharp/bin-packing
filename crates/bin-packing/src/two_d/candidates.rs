@@ -310,12 +310,7 @@ fn visit(
         GuillotineMaxAreaSplit,
     ];
     // A non-slicing first trial would consume a solve but set no material ceilings.
-    if options.guillotine_required
-        && !matches!(options.algorithm, Auto | RotationSearch)
-        && !slicing.contains(&options.algorithm)
-    {
-        options.algorithm = Auto;
-    }
+    options.enforce_guillotine();
     let baseline = options.algorithm;
     let trials = general
         .into_iter()
@@ -439,19 +434,38 @@ mod tests {
 
     #[test]
     fn required_guillotine_has_a_slicing_baseline_even_with_one_trial() {
-        let options = TwoDOptions {
-            algorithm: TwoDAlgorithm::MaxRects,
-            guillotine_required: true,
-            ..Default::default()
-        };
-        let layouts = solve_2d_candidates(
-            &order(),
-            options,
-            &CandidateOptions2D { max_solves: 1, ..Default::default() },
-        )
-        .expect("valid order");
-        assert_eq!(layouts.len(), 1);
-        assert!(layouts[0].solution.guillotine);
+        use TwoDAlgorithm::*;
+        let mut p = order();
+        p.sheets[1].name = "second".into();
+        for algorithm in [
+            MaxRects,
+            MaxRectsBestShortSideFit,
+            MaxRectsBestLongSideFit,
+            MaxRectsBottomLeft,
+            MaxRectsContactPoint,
+            Skyline,
+            SkylineMinWaste,
+            MultiStart,
+            RotationSearch,
+            FirstFitDecreasingHeight,
+        ] {
+            let options =
+                TwoDOptions { algorithm, guillotine_required: true, ..Default::default() };
+            let layouts = solve_2d_candidates(
+                &p,
+                options.clone(),
+                &CandidateOptions2D { max_solves: 1, ..Default::default() },
+            )
+            .expect("valid order");
+            assert_eq!(layouts.len(), 1, "{algorithm:?}");
+            assert!(layouts[0].solution.guillotine);
+            let direct = solve_2d(p.clone(), options).expect("direct solve");
+            assert!(direct.guillotine, "{algorithm:?}");
+            if algorithm == FirstFitDecreasingHeight {
+                assert_eq!(direct.algorithm, "first_fit_decreasing_height");
+                assert_eq!(layouts[0].solution.algorithm, direct.algorithm);
+            }
+        }
     }
 
     #[test]

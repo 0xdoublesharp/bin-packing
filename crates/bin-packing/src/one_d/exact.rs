@@ -77,6 +77,15 @@ pub(super) fn solve_with_incumbent(
         ));
     }
 
+    // Auto already tried these certificates. An explicit column-generation
+    // request should also keep a verified cover before spending search work.
+    if incumbent.is_none()
+        && let Some(mut cover) = super::matching::solve(problem, options, super::SolveFor::Order)
+        && cover.exact
+    {
+        cover.algorithm = "column_generation".into();
+        return Ok(cover);
+    }
     let mut heuristic = match incumbent {
         Some(solution) => solution.clone(),
         None => heuristics::solve_local_search(problem, options)?,
@@ -1117,6 +1126,34 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn column_generation_keeps_a_certified_balanced_cover() {
+        let problem = OneDProblem {
+            stock: vec![Stock1D {
+                name: "bar".into(),
+                length: 100,
+                kerf: 0,
+                trim: 0,
+                cost: 1.,
+                available: None,
+            }],
+            demands: (21..=32)
+                .map(|length| CutDemand1D { name: length.to_string(), length, quantity: 6 })
+                .collect(),
+        };
+        let options = OneDOptions {
+            algorithm: crate::one_d::OneDAlgorithm::ColumnGeneration,
+            column_generation_rounds: 0,
+            seed: Some(1),
+            ..Default::default()
+        };
+        let plan = solve_exact(&problem, &options).expect("balanced cover");
+        assert_eq!(plan.stock_count, 20);
+        assert!(plan.exact && plan.unplaced.is_empty());
+        assert_eq!(plan.algorithm, "column_generation");
+    }
+
     #[test]
     fn interrupted_pricing_and_integer_search_cannot_certify_optimality() {
         assert!(best_pricing_pattern(&[1, 2], &[4, 3], &[0.1, 0.9], 5, &mut 6).is_none());
