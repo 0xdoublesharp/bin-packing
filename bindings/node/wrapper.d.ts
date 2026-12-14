@@ -185,8 +185,11 @@ export interface ThreeDOptions {
   beam_width?: number
   seed?: number | null
   branch_and_bound_node_limit?: number
+  /** Restricts Auto only. With an explicit algorithm, check the returned guillotine flag. */
   guillotine_required?: boolean
+  /** Reserved for compatibility. For exact search, select branch_and_bound. */
   auto_exact_max_types?: number
+  /** Reserved for compatibility. Auto skips branch_and_bound. */
   auto_exact_max_quantity?: number
 }
 
@@ -238,6 +241,7 @@ export interface ThreeDSolution {
   lower_bound: number | null
   guillotine: boolean
   bin_count: number
+  /** Above Number.MAX_SAFE_INTEGER, sum BigInt(layout.waste_volume) over layouts for an exact total. */
   total_waste_volume: number
   total_cost: number
   layouts: BinLayout3D[]

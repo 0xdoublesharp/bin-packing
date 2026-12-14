@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def markdown_files(root):
     """Visit package and repository documentation."""
     return sorted(set(root.glob('*.md')) | set(root.glob('bindings/*/README.md'))
+                  | set(root.glob('crates/*/README.md'))
                   | set(root.glob('docs/**/*.md')) | set(root.glob('.github/**/*.md')))
 
 

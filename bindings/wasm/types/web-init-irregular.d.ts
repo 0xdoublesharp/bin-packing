@@ -4,7 +4,7 @@ export type InitOutput = typeof import('./bin_packing_wasm_bg.wasm');
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 export type SyncInitInput = BufferSource | WebAssembly.Module;
 
-/** Initialize once before calling the module-level solve and cut functions. */
+/** Initialize once before calling the module-level solver functions. */
 export default function init(
   module_or_path?: { module_or_path: InitInput | Promise<InitInput> } | InitInput | Promise<InitInput>,
 ): Promise<InitOutput>;

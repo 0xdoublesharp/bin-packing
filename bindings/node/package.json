@@ -1,7 +1,25 @@
 {
   "name": "@0xdoublesharp/bin-packing",
   "version": "0.8.0",
-  "description": "Node.js bindings for the 0xdoublesharp bin-packing optimizer",
+  "description": "Optimize cutting stock, pack sheets and 3D boxes, and nest irregular shapes in Node.js with native Rust bindings.",
+  "homepage": "https://github.com/0xdoublesharp/bin-packing#readme",
+  "bugs": {
+    "url": "https://github.com/0xdoublesharp/bin-packing/issues"
+  },
+  "keywords": [
+    "bin-packing",
+    "cutting-stock",
+    "cut-list",
+    "rectangle-packing",
+    "3d-bin-packing",
+    "irregular-nesting",
+    "guillotine",
+    "maxrects",
+    "optimization",
+    "napi",
+    "nodejs",
+    "typescript"
+  ],
   "license": "MIT",
   "packageManager": "pnpm@12.29.0",
   "repository": {

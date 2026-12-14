@@ -12,6 +12,27 @@ def toml(path):
 
 
 class VersionTests(unittest.TestCase):
+    def test_registry_pages_are_self_contained(self):
+        repository = toml('Cargo.toml')['workspace']['package']['repository']
+        for directory in ['crates/bin-packing', 'bindings/node', 'bindings/wasm']:
+            with self.subTest(directory=directory):
+                base = ROOT / directory
+                if directory.startswith('crates/'):
+                    package = toml(directory + '/Cargo.toml')['package']
+                    self.assertEqual(package['readme'], 'README.md')
+                    language = 'rust'
+                else:
+                    package = json.loads((base / 'package.json').read_text())
+                    self.assertEqual(package['bugs']['url'], repository + '/issues')
+                    language = 'js'
+                self.assertTrue(package['description'].strip())
+                self.assertIn('bin-packing', package['keywords'])
+                self.assertTrue(package['homepage'].startswith('https://'))
+                self.assertEqual((base / 'LICENSE').read_bytes(), (ROOT / 'LICENSE').read_bytes())
+                page = (base / 'README.md').read_text()
+                self.assertIn('```' + language + '\n', page)
+                self.assertNotRegex(page, r'\]\((?!https://|#)')
+
     def test_npm_and_rust_packages_match_workspace(self):
         version = toml('Cargo.toml')['workspace']['package']['version']
         for directory in ['bindings/node', 'bindings/wasm']:

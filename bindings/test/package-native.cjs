@@ -28,6 +28,9 @@ try {
       const native=JSON.parse(readFileSync(path.join(dir,'package.json'),'utf8'));
       assert.equal(native.name,`${manifest.name}-${target.platformArchABI}`);
       assert.equal(native.version,manifest.version);
+      assert.deepEqual(native.keywords,manifest.keywords);
+      assert.equal(native.homepage,manifest.homepage);
+      assert.deepEqual(native.bugs,manifest.bugs);
       const readme=readFileSync(path.join(dir,'README.md'),'utf8');
       assert.ok(readme.startsWith('# '+native.name+'\n'));
       assert.ok(readme.includes('https://www.npmjs.com/package/'+manifest.name));
@@ -36,6 +39,7 @@ try {
       assert.ok(readFileSync(path.join(dir,binary)).length>0,'native artifact must be present');
       const tar=Object.values(JSON.parse(execFileSync(npm,[...npmPrefix,'--cache',path.join(work,'npm-cache'),'pack','--ignore-scripts','--json','--pack-destination',work],{cwd:dir,encoding:'utf8'})))[0];
       assert.ok(tar.files.some(file=>file.path===binary),'platform tarball must include its binary');
+      for(const file of ['README.md','LICENSE'])assert.ok(tar.files.some(f=>f.path===file),`platform tarball missing ${file}`);
       const destination=path.join(unpack,'package/node_modules',native.name);
       mkdirSync(destination,{recursive:true});
       execFileSync('tar',['-xzf',path.join(work,tar.filename),'-C',destination,'--strip-components=1']);

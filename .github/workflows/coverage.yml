@@ -1,0 +1,28 @@
+name: Rust coverage
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned coverage toolchain
+        run: |
+          toolchain=$(python3 -c 'import runpy; print(runpy.run_path("scripts/check-coverage.py")["DEFAULT_TOOLCHAIN"])')
+          rustup toolchain install "$toolchain" --profile minimal --component llvm-tools-preview --no-self-update
+      - name: Check production lines and branches
+        run: |
+          python3 -B scripts/check-coverage.py \
+            --output-dir "$RUNNER_TEMP/coverage" --target-dir "$RUNNER_TEMP/target" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
