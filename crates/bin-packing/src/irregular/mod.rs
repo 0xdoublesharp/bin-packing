@@ -22,10 +22,11 @@ pub fn solve_irregular(
 /// Try a two-sided strip search before falling back to [`solve_irregular`].
 ///
 /// This opt-in heuristic minimizes one open dimension on rectangular stock.
+/// It first tries pairing complementary edges into rectangular rows.
 /// It builds groups with complementary copy counts and slides their exposed
 /// edges together. For small orders it also tries moving one part at a time,
-/// allowing the others to slide along the open dimension. It checks both
-/// candidates against the original geometry and keeps the better valid one.
+/// allowing the others to slide along the open dimension. It checks each
+/// candidate against the original geometry and keeps the best valid one.
 /// The result can use more or less strip than the ordinary solver. To compare
 /// material use, run both and score complete layouts under the same objective.
 ///
@@ -123,6 +124,44 @@ mod tests {
         let result = solve_irregular(problem.clone(), options).expect("irregular packing");
         validate_irregular(problem, &result).expect("independent geometry validation");
         result
+    }
+
+    #[test]
+    fn complementary_rows_reach_the_area_bound_on_both_axes() {
+        for vertical in [false, true] {
+            let axes = |x, y| if vertical { (y, x) } else { (x, y) };
+            let (w, h) = axes(60., 12.);
+            let mut demands = Vec::new();
+            for height in [5., 7.] {
+                for _ in 0..3 {
+                    for vertices in [
+                        [(0., 0.), (9., 0.), (6., height), (0., height)],
+                        [(3., 0.), (5., 0.), (5., height), (0., height)],
+                    ] {
+                        let shape = polygon(&vertices.map(|(x, y)| axes(x - 4., y + 1.)));
+                        let mut part = fixed_demand(shape, 1);
+                        part.allowed_rotations = [0., 90., 180., 270.]
+                            .map(|a| RotationRange2D { start: a, end: a })
+                            .into();
+                        demands.push(part);
+                    }
+                }
+            }
+            let p = IrregularProblem { bins: vec![bin(rectangle(w, h))], demands };
+            let options = IrregularOptions {
+                objective: if vertical {
+                    IrregularObjective::OpenDimensionY
+                } else {
+                    IrregularObjective::OpenDimensionX
+                },
+                ..Default::default()
+            };
+            let s = solve_irregular_strip(p.clone(), options).expect("paired rows");
+            validate_irregular(&p, &s).expect("original shapes");
+            assert_eq!(s.algorithm, "native_irregular_strip");
+            assert_eq!(s.layouts[0].placements.len(), 12);
+            assert_eq!(axes(s.layouts[0].used_width, s.layouts[0].used_height), (33., 12.));
+        }
     }
 
     #[test]

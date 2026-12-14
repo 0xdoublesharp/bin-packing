@@ -94,6 +94,69 @@ fn flush_contacts(left: &Piece, right: &Piece, dy: f64) -> f64 {
     best
 }
 
+/// Join two complementary profiles into a rectangle before searching individual
+/// placements. A matching bounding area is only a hint. The original geometry
+/// must still pass the solver's placement validator.
+pub(super) fn paired_rows(
+    pieces: &[Piece],
+    areas: &[f64],
+    counts: &[usize],
+    height: f64,
+    gap: f64,
+) -> Option<Vec<Position>> {
+    let mut left = counts.to_vec();
+    let mut shelves = Vec::<(f64, f64, f64)>::new();
+    let mut result = Vec::new();
+    let mut top = 0.;
+    while let Some(row) = left.iter().position(|&n| n > 0) {
+        left[row] -= 1;
+        let mut pair = None;
+        'search: for (i, a) in pieces.iter().enumerate().filter(|(_, p)| p.row == row) {
+            if !shelves.iter().any(|s| s.0 == a.h) && top + a.h > height {
+                continue;
+            }
+            for (j, b) in pieces.iter().enumerate() {
+                if left[b.row] == 0 || b.h != a.h {
+                    continue;
+                }
+                let width = (areas[row] + areas[b.row]) / a.h;
+                if width < a.w.max(b.w) || width >= a.w + b.w {
+                    continue;
+                }
+                for (l, r) in [(i, j), (j, i)] {
+                    let (p, q) = (&pieces[l], &pieces[r]);
+                    let offset = flush_contacts(p, q, 0.);
+                    if offset >= 0. && (offset + q.w - width).abs() <= width * 1e-12 {
+                        let x = if gap == 0. {
+                            offset
+                        } else {
+                            vertex_contacts(p, q, 0., gap, 1.)
+                                .max(vertex_contacts(q, p, 0., gap, -1.))
+                        };
+                        if x.is_finite() {
+                            pair = Some((l, r, b.row, x));
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        let (l, r, mate, dx) = pair?;
+        left[mate] -= 1;
+        let h = pieces[l].h;
+        let idx = shelves.iter().position(|s| s.0 == h).unwrap_or_else(|| {
+            shelves.push((h, 0., top));
+            top += h + gap;
+            shelves.len() - 1
+        });
+        let (_, x, y) = &mut shelves[idx];
+        result.push(Position { variant: l, x: *x, y: *y });
+        result.push(Position { variant: r, x: *x + dx, y: *y });
+        *x += pieces[l].w.max(dx + pieces[r].w) + gap;
+    }
+    Some(result)
+}
+
 /// Contact of a vertex with a segment at fixed transverse offset. For
 /// clearance g and vertical distance t, the longitudinal exclusion radius
 /// is sqrt(g² - t²). On a segment x = m*y + c the unconstrained maximum
