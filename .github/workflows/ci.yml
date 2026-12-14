@@ -174,9 +174,6 @@ jobs:
       - name: Test wasm package
         run: npm --prefix bindings/wasm test
 
-      - name: Test packed WASM entry points
-        run: node bindings/test/package-wasm.mjs
-
       - name: Run WASM API examples
         run: node bindings/test/docs-examples.cjs wasm
 
@@ -188,8 +185,13 @@ jobs:
 
       - name: Install declaration and browser test tools
         run: |
-          npm install --prefix "$RUNNER_TEMP/bin-packing-doc-tools" --no-audit --no-fund --no-package-lock "typescript@$DOCS_TYPESCRIPT_VERSION" "playwright@$DOCS_PLAYWRIGHT_VERSION"
+          npm install --prefix "$RUNNER_TEMP/bin-packing-doc-tools" --no-audit --no-fund --no-package-lock "typescript@$DOCS_TYPESCRIPT_VERSION" "playwright@$DOCS_PLAYWRIGHT_VERSION" webpack@5.111.1
           node "$RUNNER_TEMP/bin-packing-doc-tools/node_modules/playwright/cli.js" install --with-deps chromium --only-shell
+
+      - name: Test packed WASM entry points and production bundles
+        env:
+          WEBPACK_PATH: ${{ runner.temp }}/bin-packing-doc-tools/node_modules/webpack
+        run: node bindings/test/package-wasm.mjs
 
       - name: Verify declarations, generated cases and browser APIs
         run: |

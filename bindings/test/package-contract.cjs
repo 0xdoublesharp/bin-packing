@@ -218,6 +218,13 @@ function extendedContract(api,dimensions,results) {
     const shape=vertices=>({components:[{exterior:{kind:'polygon',vertices:vertices.map(([x,y])=>({x,y}))}}]});
     const problem={bins:[{name:'stock',shape:shape([[0,0],[2,0],[2,3],[0,3]]),quantity:1}],demands:[{name:'L',shape:shape([[0,0],[2,0],[2,1],[1,1],[1,2],[0,2]]),quantity:2,allowed_rotations:[{start:0,end:180}]}]};
     const nested=api.solveIrregular(problem);
+    // Keep the exact input extent when the packed layout is replayed by Cut Planning.
+    const width=190.66666666666666;
+    const decimal={
+      bins:[{name:'sheet',shape:shape([[0,0],[300,0],[300,100],[0,100]]),quantity:1}],
+      demands:[{name:'part',shape:shape([[0,0],[width,0],[width,20],[0,20]]),quantity:1,allowed_rotations:[{start:0,end:0}]}]
+    };
+    check(api.solveIrregular(decimal,{max_states:0}).layouts[0].used_width===width,'decimal polygon width changed at the JSON boundary');
     check(nested.feasible&&nested.layouts.length===1&&nested.layouts[0].placements.length===2,'concave L material must interlock in one bin');
     check(nested.layouts[0].used_area===6&&nested.unplaced_quantities[0]===0,'irregular material/source conservation');
     for(const placement of nested.layouts[0].placements) {

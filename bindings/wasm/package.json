@@ -110,7 +110,8 @@
     "access": "public"
   },
   "sideEffects": [
-    "*.wasm"
+    "*.wasm",
+    "./dist/**/bundler/bin_packing_wasm.js"
   ],
   "files": [
     "dist/",

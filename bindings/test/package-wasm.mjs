@@ -12,6 +12,13 @@ try {
   const unpack=join(work,'unpack');await mkdir(unpack);execFileSync('tar',['-xzf',join(work,packed.filename),'-C',unpack]);
   const root=join(unpack,'package'),metadata=JSON.parse(await readFile(join(root,'package.json'),'utf8'));
   for(const entry of Object.values(metadata.exports))if(entry.types)await readFile(join(root,entry.types));
+  if (process.env.WEBPACK_PATH) {
+    const {bundle}=await import('./bundle.mjs');
+    await bundle(root, ['', '/one-d', '/two-d', '/three-d', '/irregular'].map((sub,i)=>`
+      import {version as version${i}} from '${metadata.name}${sub}';
+      if (version${i}() !== '${metadata.version}') throw new Error('Wrong bundled version for ${sub}');
+    `).join('\n'));
+  }
   const probe=join(root,'probe.mjs');
   await writeFile(probe,`
 import {readFile} from 'node:fs/promises';

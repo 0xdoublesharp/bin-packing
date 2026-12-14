@@ -32,9 +32,13 @@ function stringify(value) {
     return item;
   });
 }
-function solveExtended(name, problem, options) {
+function solveExtended(name, problem, options, limits) {
   if (typeof native[name] !== 'function') throw new Error(`${name} is not available in this build`);
-  return JSON.parse(native[name](stringify(problem), stringify(options ?? {})));
+  const input = stringify(problem);
+  const settings = stringify(options ?? {});
+  return JSON.parse(limits === undefined
+    ? native[name](input, settings)
+    : native[name](input, settings, stringify(limits)));
 }
 function solve1dOptimized(problem, options) { return solveExtended('solve1DOptimized', problem, options); }
 function solve2dOptimized(problem, options) { return solveExtended('solve2DOptimized', problem, options); }
@@ -100,11 +104,11 @@ function solve2dIndexed(problem, options) {
 }
 
 function solve2dCandidates(problem, options, limits) {
-  return JSON.parse(native.solve2DCandidates(stringify(problem), stringify(options ?? {}), stringify(limits ?? {})));
+  return solveExtended('solve2DCandidates', problem, options, limits ?? {});
 }
 
 function solve2dGridRefined(problem, options, limits) {
-  return JSON.parse(native.solve2DGridRefined(stringify(problem), stringify(options ?? {}), stringify(limits ?? {})));
+  return solveExtended('solve2DGridRefined', problem, options, limits ?? {});
 }
 
 module.exports = {
