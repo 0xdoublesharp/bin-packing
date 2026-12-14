@@ -103,7 +103,7 @@ pub fn slicing_tree(
             reason: "invalid slicing region or placement".into(),
         });
     }
-    Ok(reconstruct_cut_tree(placements, 0, 0, width, height))
+    Ok(reconstruct_cut_tree(placements, width, height, 0))
 }
 
 /// Nodes in preorder. An explicit work stack keeps both construction and
@@ -124,21 +124,25 @@ pub enum CutTreeNode {
 /// Test slicing on the full, kerf-padded footprints before the solver
 /// removes their trailing margins to emit physical part dimensions.
 pub(super) fn is_slicing(placements: &[Placement2D], width: u32, height: u32) -> bool {
-    reconstruct_cut_tree(placements, 0, 0, width, height).is_some()
+    reconstruct_cut_tree(placements, width, height, 0).is_some()
 }
 
-/// Partition borrowed placements in place. Only disjoint child slices stay
+/// Partition footprints in place. Only disjoint child slices stay
 /// live, so scratch space is O(n). Each region takes O(k log k) worst case
 /// for k parts. A row of n strips needs one sort and O(n) split work.
 fn reconstruct_cut_tree(
     placements: &[Placement2D],
-    region_x: u32,
-    region_y: u32,
-    region_width: u32,
-    region_height: u32,
+    width: u32,
+    height: u32,
+    kerf: u32,
 ) -> Option<Vec<CutTreeNode>> {
-    let mut parts: Vec<_> = placements.iter().collect();
-    let region = Rect { x: region_x, y: region_y, width: region_width, height: region_height };
+    // Pad physical parts on their high sides only. Extending the enclosing
+    // region by the same distance preserves exact factory-edge fits.
+    let mut parts: Vec<_> = placements
+        .iter()
+        .map(|p| Rect { x: p.x, y: p.y, width: p.width + kerf, height: p.height + kerf })
+        .collect();
+    let region = Rect { x: 0, y: 0, width: width + kerf, height: height + kerf };
     let mut pending = vec![(region, parts.as_mut_slice(), None)];
     let mut nodes = Vec::new();
     while let Some((region, inside, sorted)) = pending.pop() {
@@ -177,7 +181,7 @@ fn reconstruct_cut_tree(
 /// connected run of overlapping projections crosses at least one part.
 /// Touching endpoints are separable. A leading waste strip comes first.
 fn first_cut(
-    parts: &mut [&Placement2D],
+    parts: &mut [Rect],
     region: Rect,
     axis: CutAxis,
     sorted: Option<CutAxis>,
@@ -186,7 +190,7 @@ fn first_cut(
         CutAxis::Vertical => (region.x, region.width),
         CutAxis::Horizontal => (region.y, region.height),
     };
-    let span = |p: &Placement2D| match axis {
+    let span = |p: &Rect| match axis {
         CutAxis::Vertical => (p.x, p.width),
         CutAxis::Horizontal => (p.y, p.height),
     };
@@ -232,6 +236,9 @@ pub struct IndexedLayout2D {
 /// bounds. Unplaced rows are grouped, so a large unfilled order is never expanded.
 /// The output is sorted by used area then stock name as in the ordinary solver.
 /// Each sheet is checked in O(n²) time, including pairwise clearances.
+/// Guillotine compatibility checks geometric separation of blade-width
+/// footprints and necessary trim clearances. A machine schedule still
+/// needs a feasible order of cuts on the resulting workpieces.
 ///
 /// # Errors
 /// Rejects invalid input, inventory or demand overruns, illegal rotations,
@@ -271,19 +278,32 @@ pub fn evaluate_layouts(
             {
                 return Err(invalid("invalid dimensions, orientation or placement"));
             }
-            let before = |a, b, c| crate::axis::end_with_gap_at_most(a, b, stock.kerf, c);
-            if parts.iter().any(|q| {
-                !(before(p.x, p.width, q.x)
-                    || before(q.x, q.width, p.x)
-                    || before(p.y, p.height, q.y)
-                    || before(q.y, q.height, p.y))
-            }) {
-                return Err(invalid("overlapping placements or insufficient clearance"));
+            let k = stock.kerf;
+            let trimmable = |margin| stock.edge_kerf_relief || margin == 0 || margin >= k;
+            slicing &= [p.x, p.y, stock.width - p.x - p.width, stock.height - p.y - p.height]
+                .into_iter()
+                .all(trimmable);
+            for q in &parts {
+                // A separating band consumes one kerf. Any material still
+                // between the parts must admit at least one more trim.
+                let gaps = [
+                    q.x.checked_sub(p.x + p.width),
+                    p.x.checked_sub(q.x + q.width),
+                    q.y.checked_sub(p.y + p.height),
+                    p.y.checked_sub(q.y + q.height),
+                ];
+                let mut margins = gaps.into_iter().flatten().filter_map(|gap| gap.checked_sub(k));
+                let Some(first) = margins.next() else {
+                    return Err(invalid("overlapping placements or insufficient clearance"));
+                };
+                slicing &= trimmable(first) || margins.any(trimmable);
             }
             p.name.clone_from(&demand.name);
             parts.push(p);
         }
-        slicing &= is_slicing(&parts, stock.width, stock.height);
+        if slicing {
+            slicing = reconstruct_cut_tree(&parts, stock.width, stock.height, stock.kerf).is_some();
+        }
         verified.push((index, parts));
     }
     let mut solution = super::TwoDSolution::from_layouts(
@@ -371,6 +391,48 @@ mod tests {
                 }])
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn external_slicing_requires_room_for_a_whole_kerf_between_groups() {
+        // Each pair clears a two-unit blade, but the only vertical corridor
+        // between the left and right groups is one unit wide.
+        let placements: Vec<_> = [(0, 0, 4, 4), (6, 0, 4, 6), (5, 8, 5, 4), (0, 6, 3, 6)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (x, y, width, height))| (i, Placement2D { x, y, width, height, ..part(x) }))
+            .collect();
+        for edge_kerf_relief in [false, true] {
+            for kerf in 0..=2 {
+                let problem = TwoDProblem {
+                    sheets: vec![Sheet2D {
+                        name: "s".into(),
+                        width: 10,
+                        height: 12,
+                        cost: 1.,
+                        quantity: Some(1),
+                        kerf,
+                        edge_kerf_relief,
+                    }],
+                    demands: placements
+                        .iter()
+                        .map(|(i, p)| RectDemand2D {
+                            name: i.to_string(),
+                            width: p.width,
+                            height: p.height,
+                            quantity: 1,
+                            can_rotate: false,
+                        })
+                        .collect(),
+                };
+                let layouts =
+                    vec![IndexedLayout2D { stock_index: 0, placements: placements.clone() }];
+                let result = evaluate_layouts(&problem, layouts, 1).expect("legal clearances");
+                assert_eq!(result.guillotine, kerf <= 1);
+                assert_eq!(result.layouts[0].placements[0].width, 4);
+                assert_eq!(result.total_waste_area, 42);
+            }
         }
     }
 
