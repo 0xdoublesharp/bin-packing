@@ -58,7 +58,7 @@ class GraphicsTests(unittest.TestCase):
         for key in G.CHARTS:
             svg = G.render(key, scores, 'v1.0.0', 'A & B', 'abc')
             ElementTree.fromstring(svg)
-            self.assertIn('𝄪 Condor', svg)
+            self.assertIn('𝄪 3D boxes', svg)
             self.assertIn('A &amp; B', svg)
             self.assertIn('0.50×' if key == 'speed' else 'losses 24', svg)
         self.assertIn('—', svg)

@@ -38,6 +38,34 @@ For stock lengths use `solve1d`. For cartons use `solve3d`. For contours
 use `solveIrregular`. See [runnable examples](bindings/test/docs-examples.cjs)
 and the [TypeScript declarations](bindings/node/wrapper.d.ts).
 
+## Material use and solve time
+
+We ran Bin Packing and [PackingSolver](https://github.com/fontanf/packingsolver)
+on 106 synthetic jobs. On the 105 both completed, Bin Packing used less
+material on 20 jobs, the same amount on 69 and more on 16. It had a
+shorter median solve time in each workload.
+
+![Jobs using less, equal or more material and totals by workload](docs/benchmark-material.svg)
+![Median speed ratios for all paired jobs and for jobs with equal material use](docs/benchmark-speed.svg)
+
+<details>
+<summary>How to read and reproduce the results</summary>
+
+Bars, sheets and boxes count stock units. Irregular shapes use metres of strip.
+The rightmost speed column compares only jobs with equal material use.
+A ratio of 2× means Bin Packing took half the time.
+
+Each job ran once to warm up and five times per solver in alternating order
+with one worker. PackingSolver used its sequential, non-anytime mode.
+Times cover the Rust solve and PackingSolver’s Python optimization call,
+including binding overhead. Startup and independent layout checks are
+excluded. We report the median of per-job time ratios. Search budgets,
+hardware and part mix affect the results.
+
+[Stock cases](scripts/release_bench.py) · [Strip cases](scripts/release_strip.py) · [Run the comparison](scripts/release_graphics.py)
+
+</details>
+
 ## Moving from 0.7
 
 Version 0.8 moves machine schedules, CNC routing and physical offcut reuse
@@ -54,10 +82,5 @@ using a dependency alias.
 [dependencies]
 bin-packing = { package = "cut-planning", version = "0.1", features = ["three-d", "irregular", "parallel"] }
 ```
-
-## Material use and solve time
-
-![Material used by each solver on jobs both completed](docs/benchmark-material.svg)
-![Relative solve speed across the same benchmark suites](docs/benchmark-speed.svg)
 
 [Checks](AGENTS.md) · [Release operations](docs/releasing.md) · [Security](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [MIT license](LICENSE)

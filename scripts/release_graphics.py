@@ -19,8 +19,8 @@ from xml.sax.saxutils import escape
 ROOT = Path(__file__).resolve().parents[1]
 CHARTS = ('material', 'speed')
 # Order, labels and expected sample sizes are deliberately independent of the runner.
-SUITES = {'1D': ('Harrier', 'Bars', 24), '2D': ('Kestrel', 'Sheets', 24),
-          '3D': ('Condor', 'Bins', 22), 'Strip': ('Osprey', 'Strip · m', 36)}
+SUITES = {'1D': ('1D bars', 'Bars', 24), '2D': ('2D sheets', 'Sheets', 24),
+          '3D': ('3D boxes', 'Bins', 22), 'Strip': ('Irregular', 'Strip · m', 36)}
 PEER = 'PackingSolver 0.1.1438'
 INK, MUTED, RULE = '#102a43', '#425972', '#d9e2ec'
 OUR, SAME, OTHER = '#007565', '#ccd9e5', '#b74415'
@@ -149,20 +149,20 @@ def factor(ratio):
 def render(chart, scores, build, host, digest):
     """Standalone SVG with explicit counts, an accessible text alternative and no external assets."""
     material = chart == 'material'
-    title = 'Who used less material?' if material else 'Relative solve speed'
-    caption = ('Jobs by result   ·   Lower totals win' if material else
-               'PackingSolver time ÷ our time   ·   Above 1× favors us')
+    title = 'Material use' if material else 'Solve time'
+    caption = ('Totals across jobs both solvers completed' if material else
+               'PackingSolver time ÷ Bin Packing time')
     lines = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 358" role="img" '
              f'aria-labelledby="title details" font-family="Arial, Helvetica, sans-serif">',
              f'<!-- {build} {digest} -->', f'<title id="title">{title}</title>']
     details = []
     body = [rect(0, 0, 960, 358, '#f7fafc', 16), label(24, 37, title, 26, bold=True),
-            label(936, 36, caption, 17, MUTED, align='end'), label(24, 80, 'Our solver', 16, MUTED),
+            label(936, 36, caption, 17, MUTED, align='end'), label(24, 80, 'Workload', 16, MUTED),
             label(199, 80, 'Paired', 16, MUTED, align='middle')]
     if material:
-        for x, text, color in [(260, 'We used less', OUR), (400, 'Same', SAME), (484, 'They used less', OTHER)]:
+        for x, text, color in [(260, 'Ours lower', OUR), (400, 'Same', SAME), (484, 'Peer lower', OTHER)]:
             body += [rect(x, 68, 12, 12, color, 2), label(x + 18, 80, text, 16, MUTED)]
-        body += [label(715, 80, 'Ours', 16, MUTED, align='end'),
+        body += [label(715, 80, 'Bin Packing', 16, MUTED, align='end'),
                  label(860, 80, 'PackingSolver', 16, MUTED, align='end')]
     else:
         # A reciprocal change gets the same distance on either side of parity.
