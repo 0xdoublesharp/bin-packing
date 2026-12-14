@@ -6,10 +6,10 @@ use bin_packing::three_d::{
     Bin3D, BinLayout3D, BoxDemand3D, Placement3D, RotationMask3D, ThreeDAlgorithm, ThreeDOptions,
     ThreeDProblem, ThreeDSolution, solve_3d,
 };
+use bin_packing_fuzz::{MAX_DEMAND_TYPES, demands_match};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_BIN_TYPES: usize = 3;
-const MAX_DEMAND_TYPES: usize = 7;
 const MAX_DIMENSION: u32 = 72;
 const MAX_QUANTITY: usize = 4;
 const MAX_AVAILABLE: usize = 5;
@@ -215,8 +215,6 @@ fn fits_some_bin(
 }
 
 fn assert_three_d_solution(problem: &ThreeDProblem, solution: &ThreeDSolution) {
-    let mut remaining_by_demand =
-        problem.demands.iter().map(|demand| demand.quantity).collect::<Vec<_>>();
     let mut layout_counts = vec![0_usize; problem.bins.len()];
     let mut total_waste_volume = 0_u64;
     let mut total_cost = 0.0_f64;
@@ -248,8 +246,6 @@ fn assert_three_d_solution(problem: &ThreeDProblem, solution: &ThreeDSolution) {
                 "zero-dimension placement: {placement:?}",
             );
 
-            let demand_index = matching_demand_index(problem, &mut remaining_by_demand, placement);
-            remaining_by_demand[demand_index] = remaining_by_demand[demand_index].saturating_sub(1);
             used_volume = used_volume.saturating_add(volume(
                 placement.width,
                 placement.height,
@@ -267,19 +263,10 @@ fn assert_three_d_solution(problem: &ThreeDProblem, solution: &ThreeDSolution) {
         total_waste_volume = total_waste_volume.saturating_add(layout.waste_volume);
     }
 
-    for item in &solution.unplaced {
-        let demand_index = matching_unplaced_demand_index(problem, &remaining_by_demand, item);
-        assert!(
-            remaining_by_demand[demand_index] >= item.quantity,
-            "unplaced demand exceeds remaining quantity: {item:?}",
-        );
-        remaining_by_demand[demand_index] =
-            remaining_by_demand[demand_index].saturating_sub(item.quantity);
-    }
-
+    let placements = solution.layouts.iter().flat_map(|layout| &layout.placements);
     assert!(
-        remaining_by_demand.iter().all(|count| *count == 0),
-        "not every demand was accounted for: {remaining_by_demand:?}",
+        demands_match(&problem.demands, placements, &solution.unplaced),
+        "placements and unplaced copies do not match demands: {problem:?} {solution:?}",
     );
     assert_eq!(solution.layouts.len(), solution.bin_count);
     assert_eq!(solution.total_waste_volume, total_waste_volume);
@@ -312,47 +299,6 @@ fn matching_bin_index(problem: &ThreeDProblem, layout: &BinLayout3D) -> usize {
         }
     }
     panic!("layout references an undeclared bin: {layout:?}");
-}
-
-fn matching_demand_index(
-    problem: &ThreeDProblem,
-    remaining_by_demand: &mut [usize],
-    placement: &Placement3D,
-) -> usize {
-    for (index, demand) in problem.demands.iter().enumerate() {
-        if remaining_by_demand[index] > 0 && placement_matches_demand(placement, demand) {
-            return index;
-        }
-    }
-    panic!("placement does not match a remaining demand: {placement:?}");
-}
-
-fn matching_unplaced_demand_index(
-    problem: &ThreeDProblem,
-    remaining_by_demand: &[usize],
-    item: &BoxDemand3D,
-) -> usize {
-    for (index, demand) in problem.demands.iter().enumerate() {
-        if remaining_by_demand[index] >= item.quantity
-            && demand.name == item.name
-            && demand.width == item.width
-            && demand.height == item.height
-            && demand.depth == item.depth
-            && demand.allowed_rotations == item.allowed_rotations
-        {
-            return index;
-        }
-    }
-    panic!("unplaced item does not match a remaining demand: {item:?}");
-}
-
-fn placement_matches_demand(placement: &Placement3D, demand: &BoxDemand3D) -> bool {
-    if placement.name != demand.name || !demand.allowed_rotations.contains(placement.rotation) {
-        return false;
-    }
-    let (width, height, depth) =
-        placement.rotation.apply(demand.width, demand.height, demand.depth);
-    (placement.width, placement.height, placement.depth) == (width, height, depth)
 }
 
 fn assert_non_overlapping(placements: &[Placement3D]) {

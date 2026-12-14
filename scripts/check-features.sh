@@ -22,4 +22,5 @@ for features in '' json one-d two-d three-d one-d,json two-d,json three-d,json i
   cargo clippy -p bin-packing-wasm --all-targets "${args[@]}" -- -D warnings
 done
 cargo fmt --manifest-path fuzz/Cargo.toml -- --check
-cargo clippy --manifest-path fuzz/Cargo.toml --locked --bins -- -D warnings
+cargo test --manifest-path fuzz/Cargo.toml --locked --lib
+cargo clippy --manifest-path fuzz/Cargo.toml --locked --all-targets -- -D warnings
