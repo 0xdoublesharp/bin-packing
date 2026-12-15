@@ -40,6 +40,15 @@ class PolicyTests(unittest.TestCase):
         files['guide.md'] = 'x' * 16384
         self.assertEqual(len(POLICY.errors(files)), 2)
 
+    def test_registry_readmes_share_a_separate_budget_and_still_require_links(self):
+        pages = {'AGENTS.md': '', 'README.md': '[node](bindings/node) [wasm](bindings/wasm)',
+                 'bindings/node/README.md': 'x' * 4096, 'bindings/wasm/README.md': 'é' * 2048}
+        self.assertEqual(POLICY.errors(pages), [])
+        pages['bindings/node/README.md'] += 'x'
+        self.assertEqual(POLICY.errors(pages), ['registry READMEs exceed 8 KiB'])
+        pages['README.md'] = ''
+        self.assertEqual(len(POLICY.errors(pages)), 3)
+
     def test_links_to_source_folders_and_directory_readmes(self):
         pages = {'AGENTS.md': '[tests](crates/test)', 'README.md': '[node](bindings/node/)',
                  'crates/test/example.rs': None, 'bindings/node/README.md': 'Install with npm.'}

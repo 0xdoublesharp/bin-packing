@@ -13,6 +13,17 @@ def toml(path):
 
 
 class VersionTests(unittest.TestCase):
+    def test_solver_illustrations_are_portable_and_small(self):
+        base = 'https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/'
+        for bird in ('harrier', 'kestrel', 'condor', 'osprey'):
+            path = f'docs/solvers/{bird}.png'
+            image = (ROOT / path).read_bytes()
+            self.assertEqual(image[:8], b'\x89PNG\r\n\x1a\n')
+            self.assertEqual(int.from_bytes(image[16:20], 'big'), 96)
+            self.assertIn(f']({path})', (ROOT / 'README.md').read_text())
+            for folder in ('crates/bin-packing', 'bindings/node', 'bindings/wasm'):
+                self.assertIn(f']({base}{path})', (ROOT / folder / 'README.md').read_text())
+
     def test_registry_pages_are_self_contained(self):
         repository = toml('Cargo.toml')['workspace']['package']['repository']
         for directory in ['crates/bin-packing', 'bindings/node', 'bindings/wasm']:

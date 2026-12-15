@@ -32,7 +32,11 @@ def errors(files):
     pages = {p: text for p, text in files.items() if text is not None}
     if len(pages.get('AGENTS.md', '').encode()) > 1024:
         failures.append('AGENTS.md exceeds the 1 KiB router budget')
-    if sum(len(text.encode()) for text in pages.values()) > 16 * 1024:
+    # Registry pages must each stand alone, including examples and absolute image URLs.
+    registry = {'crates/bin-packing/README.md', 'bindings/node/README.md', 'bindings/wasm/README.md'}
+    if sum(len(pages.get(name, '').encode()) for name in registry) > 8 * 1024:
+        failures.append('registry READMEs exceed 8 KiB')
+    if sum(len(text.encode()) for name, text in pages.items() if name not in registry) > 16 * 1024:
         failures.append('tracked guidance exceeds 16 KiB')
     folders = {str(d) for p in files for d in PurePosixPath(p).parents}
     seen = set()

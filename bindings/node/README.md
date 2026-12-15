@@ -25,6 +25,17 @@ console.log(demand_indices[0]) // [0, 0, 0, 0]
 Four panels from row 0 plus three 3 mm blade gaps (`kerf`) fill one sheet.
 Check `unplaced` before quoting. Draw `solution.layouts[0].placements`.
 
-Use `solve1d` for bars, `solve3d` for boxes, and `solveIrregular` for contours.
+## Choose a solver
+
+| Solver | How it packs |
+| --- | --- |
+| ![Harrier](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/harrier.png) | **Harrier** · `solve1d` groups cuts on bars, allowing for trim and blade width. It can rearrange cuts from three bars to fit two. Check `exact` for a proven bar count. |
+| ![Kestrel](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/kestrel.png) | **Kestrel** · `solve2dIndexed` fits rectangles on sheets. Set `guillotine_required: true` for cuts that cross the whole piece. Keep both index arrays when labels repeat. |
+| ![Condor](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/condor.png) | **Condor** · `solve3d` can mix layers of boxes in different orientations. Use `allowed_rotations` to restrict which faces can be upright. |
+| ![Osprey](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/osprey.png) | **Osprey** · Rust’s strip search slides groups of irregular parts together. In JavaScript, use `solveIrregular` for general nesting with holes, curved edges and spacing. Check `unplaced_quantities`. |
+
+For bars and sheets, `auto` favors placing all parts, then using fewer
+stock pieces, then reducing waste and cost. For saw or CNC sequences,
+pass layouts to [Cut Planning](https://www.npmjs.com/package/@0xdoublesharp/cut-planning).
 
 [Examples, benchmarks, and contributing](https://github.com/0xdoublesharp/bin-packing)

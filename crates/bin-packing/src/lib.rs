@@ -1,22 +1,16 @@
 //! Cut list optimization and bin packing for 1D (linear stock), 2D (sheet
 //! stock), 3D (box), and irregular nesting problems.
 //!
-//! Default features expose these primary entry points:
+//! # Choose a solver
 //!
-//! - `one_d::solve_1d` — cutting stock / linear bin packing. Supports first-fit
-//!   decreasing, best-fit decreasing, multistart local search, and an exact
-//!   column-generation backend that certifies integer lower bounds.
-//! - `two_d::solve_2d` — rectangular sheet packing. Supports the MaxRects family
-//!   (best-area, best-short-side-fit, best-long-side-fit, bottom-left, contact-point),
-//!   the Skyline family (default and minimum-waste), Guillotine beam search with
-//!   configurable ranking and split rules (best-short-side-fit, best-long-side-fit,
-//!   shorter- and longer-leftover-axis, min- and max-area splits), shelf heuristics
-//!   (NFDH, FFDH, BFDH), and a multistart meta-strategy.
-//! - `three_d::solve_3d` — rectangular box packing. Supports Extreme Points,
-//!   Guillotine 3D, layer/wall/column builders, DBLF, volume-sorted baselines,
-//!   randomized meta-strategies, and a restricted exact backend.
-//! - `irregular::solve_irregular` — concave polygons, holes, circular contours,
-//!   legal rotations/reflection, rigid components, irregular bins and spacing.
+//! Default features enable all four modules. The bird names identify the tasks.
+//!
+//! | Solver | Entry points and strategies |
+//! | --- | --- |
+//! | ![Harrier](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/harrier.png) | **Harrier** · `one_d::solve_1d` packs linear stock with trim and kerf. It can certify repeated patterns, compare first and best fit, improve a layout by local search, or use column generation. |
+//! | ![Kestrel](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/kestrel.png) | **Kestrel** · `two_d::solve_2d` packs sheets using MaxRects, Skyline, guillotine beam search, shelves and multistart search. Choose `two_d::solve_2d_indexed` to keep repeated labels distinct. |
+//! | ![Condor](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/condor.png) | **Condor** · `three_d::solve_3d` packs boxes using grids, mixed layers, extreme points, through cuts and local search. Explicit options include wall and column builders, GRASP and restricted exact search. |
+//! | ![Osprey](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/osprey.png) | **Osprey** · `irregular::solve_irregular_strip` tries a two-sided search on fixed-width stock. For general nesting, `irregular::solve_irregular` supports holes, curved contours, reflection, rotation limits, defects and spacing. |
 //!
 //! Each dimension also provides explicit material/profit/feasibility/open-size
 //! optimization. `two_d::staged` produces physical guillotine cut trees with

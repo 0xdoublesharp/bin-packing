@@ -38,14 +38,24 @@ console.log(solution.sheet_count, solution.total_cost, solution.unplaced.length)
 Each guillotine cut crosses the whole piece. Check `unplaced` before
 ordering. Draw `placements` at `(x, y)`. Indices distinguish repeated names.
 
-## How it works
+## Choose a solver
 
-| Job | JavaScript | Rust |
-| --- | --- | --- |
-| Bars with trim and kerf | `solve1d` | `solve_1d` |
-| Sheet layouts | `solve2dIndexed` | `solve_2d_indexed` |
-| 3D cartons | `solve3d` | `solve_3d` |
-| Contours with holes | `solveIrregular` | `solve_irregular` |
+The bird names identify the packing tasks. Call the functions below with your
+stock and parts list. For lengths, use one unit throughout the job.
+
+| Solver | How it packs |
+| --- | --- |
+| ![Harrier](docs/solvers/harrier.png) | **Harrier** · **1D bars** — `solve1d` / `solve_1d` groups cuts by length, allowing for end trim and blade width. For repeated orders it can find a pattern to run on many bars. For a nearly empty last bar it can try redistributing three bars of cuts onto two. |
+| ![Kestrel](docs/solvers/kestrel.png) | **Kestrel** · **2D sheets** — `solve2dIndexed` / `solve_2d_indexed` keeps each panel tied to its source row. The solver tries layouts such as MaxRects and Skyline. For repeated panels it can use modular arithmetic to bound the space that must stay empty. |
+| ![Condor](docs/solvers/condor.png) | **Condor** · **3D boxes** — `solve3d` / `solve_3d` checks permitted rotations and can mix layers of different depths. Ten 2 × 3 × 4 boxes fill a 5 × 6 × 8 bin with layers of depth 2 and 3. A grid with one orientation holds at most eight. |
+| ![Osprey](docs/solvers/osprey.png) | **Osprey** · **Irregular strips** — Rust’s `solve_irregular_strip` matches complementary edges and can move a part while sliding its neighbors closer. For general nesting, `solveIrregular` / `solve_irregular` fits contours around holes and defects with spacing and rotation limits. |
+
+### How many sheets are enough?
+
+Nine 1 × 4 panels have the same area as a 6 × 6 sheet. Even with zero
+kerf and 90° rotation, only eight fit. Kestrel's illustration shows one
+arrangement. The [remainder calculation](crates/bin-packing/src/two_d/regular.rs)
+proves that at least four square units must stay empty.
 
 For bars and sheets, `auto` compares strategies by missing parts, stock
 count, waste, then cost. To prioritize price, use `solve2dOptimized` with
