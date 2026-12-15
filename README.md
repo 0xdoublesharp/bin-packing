@@ -9,9 +9,23 @@
 [![docs](https://docs.rs/bin-packing/badge.svg)](https://docs.rs/bin-packing)
 [![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**How much stock do you need, and where does each part go?**
-Pack bars, sheets, boxes, or irregular shapes locally. Get layouts,
-waste estimates, and costs.
+**Know what to buy before you make the first cut.**
+
+Give Bin Packing a parts list and the stock you have on hand. Get a layout
+you can draw, a material cost for your quote, and a list of anything that
+didn't fit. Run the same Rust solvers on a server or in a browser, so
+designs can stay on the device where you made them.
+
+## Choose a solver
+
+| Solver | What you can do |
+| --- | --- |
+| ![Harrier](docs/solvers/harrier.png) | **Harrier** fits cuts on boards or tubing, allowing for trim and blade width. It can try rearranging three boards of cuts to fit on two. |
+| ![Kestrel](docs/solvers/kestrel.png) | **Kestrel** fits panels on plywood while preserving grain direction. Choose layouts you can cut all the way across with a panel saw. |
+| ![Condor](docs/solvers/condor.png) | **Condor** mixes layers and orientations to fit more boxes in a container. Ten 2 × 3 × 4 boxes fill a 5 × 6 × 8 bin in two layers. A grid with one orientation holds at most eight. |
+| ![Osprey](docs/solvers/osprey.png) | **Osprey** matches complementary edges to nest parts on a roll. The Rust strip solver can move one part and slide its neighbors closer to use less fabric. |
+
+## Get started
 
 | Quick start | Install |
 | --- | --- |
@@ -38,17 +52,18 @@ console.log(solution.sheet_count, solution.total_cost, solution.unplaced.length)
 Each guillotine cut crosses the whole piece. Check `unplaced` before
 ordering. Draw `placements` at `(x, y)`. Indices distinguish repeated names.
 
-## Choose a solver
+## Solver entry points
 
-The bird names identify the packing tasks. Call the functions below with your
-stock and parts list. For lengths, use one unit throughout the job.
+Use the same length unit throughout a job. For repeated labels, keep the
+source indices from the indexed sheet solver.
 
-| Solver | How it packs |
-| --- | --- |
-| ![Harrier](docs/solvers/harrier.png) | **Harrier** · **1D bars** — `solve1d` / `solve_1d` groups cuts by length, allowing for end trim and blade width. For repeated orders it can find a pattern to run on many bars. For a nearly empty last bar it can try redistributing three bars of cuts onto two. |
-| ![Kestrel](docs/solvers/kestrel.png) | **Kestrel** · **2D sheets** — `solve2dIndexed` / `solve_2d_indexed` keeps each panel tied to its source row. The solver tries layouts such as MaxRects and Skyline. For repeated panels it can use modular arithmetic to bound the space that must stay empty. |
-| ![Condor](docs/solvers/condor.png) | **Condor** · **3D boxes** — `solve3d` / `solve_3d` checks permitted rotations and can mix layers of different depths. Ten 2 × 3 × 4 boxes fill a 5 × 6 × 8 bin with layers of depth 2 and 3. A grid with one orientation holds at most eight. |
-| ![Osprey](docs/solvers/osprey.png) | **Osprey** · **Irregular strips** — Rust’s `solve_irregular_strip` matches complementary edges and can move a part while sliding its neighbors closer. For general nesting, `solveIrregular` / `solve_irregular` fits contours around holes and defects with spacing and rotation limits. |
+| Task | JavaScript | Rust |
+| --- | --- | --- |
+| Bars | `solve1d` | `solve_1d` |
+| Sheets | `solve2dIndexed` | `solve_2d_indexed` |
+| Boxes | `solve3d` | `solve_3d` |
+| General nesting with holes and defects | `solveIrregular` | `solve_irregular` |
+| Fixed-width strips | Rust only | `solve_irregular_strip` |
 
 ### How many sheets are enough?
 

@@ -2,9 +2,16 @@
 
 ![Rust coverage](https://github.com/0xdoublesharp/bin-packing/actions/workflows/coverage.yml/badge.svg)
 
-Pack bars, sheets, boxes, and irregular shapes in safe Rust.
+**Find out how much stock you need and where each part fits.** Estimate
+cost and waste in safe Rust. For some jobs the solver can also prove
+that you can't use fewer bars or sheets.
 
-[API](https://docs.rs/bin-packing) · [Examples, proofs, and contributing](https://github.com/0xdoublesharp/bin-packing)
+| Solver | What you can do |
+| --- | --- |
+| ![Harrier](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/harrier.png) | **Harrier** fits cuts on boards or tubing, allowing for trim and blade width. |
+| ![Kestrel](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/kestrel.png) | **Kestrel** fits panels on plywood while preserving grain direction. |
+| ![Condor](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/condor.png) | **Condor** mixes layers and orientations to fit more boxes in a container. |
+| ![Osprey](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/osprey.png) | **Osprey** matches complementary edges to nest parts on a roll. |
 
 ## Four panels on one sheet with Rust 1.99+
 
@@ -36,14 +43,12 @@ fn main() -> bin_packing::Result<()> {
 Allow 3 mm per cut. Check `unplaced` before ordering. Match `stock_indices`
 to layouts and `demand_indices` to placements by position.
 
-## Choose a solver
+## Solver options
 
-| Solver | How it packs |
-| --- | --- |
-| ![Harrier](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/harrier.png) | **Harrier** · `one_d::solve_1d` accounts for trim and kerf. For repeated lengths it can prove a minimum bar count by checking a cutting pattern against a lower bound. Read `exact` before relying on that minimum. |
-| ![Kestrel](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/kestrel.png) | **Kestrel** · `two_d::solve_2d_indexed` tries rectangular layouts. Set `guillotine_required` for through cuts. `two_d::adaptive::solve_2d_refined` can certify sheet count via `count_optimal`. |
-| ![Condor](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/condor.png) | **Condor** · `three_d::solve_3d` mixes layers in allowed orientations. Use `three_d::loading` for weight, axle and unloading constraints. |
-| ![Osprey](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/osprey.png) | **Osprey** · `irregular::solve_irregular_strip` matches edges and slides groups of parts together on fixed-width stock. It falls back to `solve_irregular`, the general solver for contours with holes, defects and spacing. |
+- `one_d::solve_1d` can certify repeating patterns. Check `exact` for a minimum bar count.
+- For through cuts set `guillotine_required`. Check `count_optimal` on `two_d::adaptive::solve_2d_refined`.
+- Use `three_d::solve_3d` for boxes or `three_d::loading` for axle and unloading limits.
+- `irregular::solve_irregular_strip` falls back to `solve_irregular` for general nesting.
 
 ## Cargo features
 
@@ -58,3 +63,5 @@ To keep the 0.7 import paths, use this alias.
 [dependencies]
 bin-packing = { package = "cut-planning", version = "0.1", features = ["three-d", "irregular", "parallel"] }
 ```
+
+[API](https://docs.rs/bin-packing) · [Examples, proofs, and contributing](https://github.com/0xdoublesharp/bin-packing)
