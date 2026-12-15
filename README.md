@@ -65,6 +65,41 @@ source indices from the indexed sheet solver.
 | General nesting with holes and defects | `solveIrregular` | `solve_irregular` |
 | Fixed-width strips | Rust only | `solve_irregular_strip` |
 
+### Irregular orders
+
+Check `feasible` and `unplaced_quantities` before using a nest. A partial
+result can mean the search ran out of candidates. Through 64 copies, the
+solver searches contacts and can improve a layout with a beam. Larger orders
+use `native_irregular_frontier`. It tries positions along exposed edges,
+inside corners and holes, checks nearby material with a spatial index and
+reuses complete sheet patterns while inventory permits. Open dimensions
+allow one sheet and use `max_states` for alternative starting orientations.
+The [comparison script](scripts/compare-production-nesting.py) checks
+unseen polygon families against PackingSolver and Sparrow.
+
+| Input | Limit |
+| --- | --- |
+| Order | 1,000,000 pieces across 10,000 demand rows |
+| Stock | 64 types, 256 defects per type, 10,000 placements per sheet |
+| Part or stock shape | 16 components, 256 holes per component, 8,192 source points |
+| Boundary | 2,048 vertices or curve segments including approximation |
+| Prepared geometry | 262,144 vertices across sources and defects, 2,097,152 across oriented demands |
+| Coordinates and spacing | Absolute source coordinates and gaps up to 1,000,000 units |
+| Orientation | Up to 128 samples per row including reflections |
+
+Use local coordinates and a consistent unit. Curves support lines and
+circular arcs. Approximation tolerance affects fit. Rotation intervals
+are sampled. The result lists every placement, so large orders also
+need memory for serialization.
+
+The separate Cut Planning library routes polygon nests on a nonnegative
+integer grid. Curves and off-grid transforms need a separate machining
+workflow. Rectangular candidate search and directional spacing accept
+1,048,576 pieces, 64 rows and 32 stock types. Above 512 pieces the
+shortlist uses repeated bands and shelves, and directional spacing uses
+shelves. Staged cutting accepts 128 parts. The separate constrained
+rectangle solver accepts 512 parts.
+
 ### How many sheets are enough?
 
 Nine 1 × 4 panels have the same area as a 6 × 6 sheet. Even with zero

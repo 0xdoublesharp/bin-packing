@@ -265,6 +265,12 @@ function extendedContract(api,dimensions,results) {
         check(x>=-1e-8&&x<=2+1e-8&&y>=-1e-8&&y<=3+1e-8,'irregular original transform outside source bin');
       }
     }
+    const batch=api.solveIrregular({
+      bins:[{name:'stock',shape:shape([[0,0],[150,0],[150,120],[0,120]]),quantity:1}],
+      demands:[{name:'L',shape:problem.demands[0].shape,quantity:2000}]
+    },{item_spacing:1});
+    check(batch.feasible&&batch.layouts.length===1&&batch.layouts[0].placements.length===2000,
+      'dense irregular sheet lost placements');
     results.irregular=nested;
     if(api.solveIrregularJson)check(JSON.stringify(JSON.parse(api.solveIrregularJson(JSON.stringify(problem))))===JSON.stringify(nested),'irregular JSON/object disagreement');
     const open=api.solveIrregular(problem,{objective:'open_dimension_xy',max_states:0});

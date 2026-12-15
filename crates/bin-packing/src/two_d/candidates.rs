@@ -130,13 +130,15 @@ impl Default for CandidateOptions2D {
 }
 
 /// Collect distinct, fully placed alternatives in deterministic trial order.
-/// The requested solver goes first. A guillotine requirement replaces incompatible
+/// Through 512 pieces, the requested solver goes first. Larger orders try
+/// repeated bands where applicable, then horizontal and vertical shelves.
+/// A guillotine requirement replaces incompatible
 /// algorithms with Auto. With an incomplete baseline only explicit
 /// ceilings apply. A missing seed means zero. Rank the returned layouts with
 /// a caller-defined key. An empty result is not proof of infeasibility.
 ///
 /// # Errors
-/// Rejects invalid budgets or solver inputs. At most 512 pieces, 64 demand
+/// Rejects invalid budgets or solver inputs. At most 1,048,576 pieces, 64 demand
 /// rows, 32 stocks, 32 beam entries, 16 starts and 16 rotation types are
 /// supported. A single solve may internally try multiple constructions.
 pub fn solve_2d_candidates(
@@ -246,6 +248,7 @@ fn inset_trial(problem: &TwoDProblem, options: &TwoDOptions) -> Result<Option<In
 }
 
 enum Trial<'a> {
+    Bulk(bool),
     Solve(TwoDAlgorithm, usize),
     Spaced(&'a TwoDProblem, &'a [super::spacing::Clearance2D]),
     Inset,
@@ -268,9 +271,11 @@ fn visit(
         });
     }
     problem.validate_source(true)?;
+    let quantity = problem.demands.iter().map(|d| d.quantity).sum::<usize>();
+    crate::check_expansion(quantity)?;
+    let bulk = quantity > super::spacing::SWEEP_LIMIT;
     if problem.demands.len() > 64
         || problem.sheets.len() > 32
-        || problem.demands.iter().map(|d| d.quantity).sum::<usize>() > 512
         || !(1..=32).contains(&options.beam_width)
         || !(1..=16).contains(&options.multistart_runs)
         || options.auto_rotation_search_max_types > 16
@@ -323,18 +328,41 @@ fn visit(
         .into_iter()
         .filter(|&w| include_beam && options.guillotine_required && w != width)
         .map(|w| Trial::Solve(Guillotine, w));
-    for (pass, algorithm) in uniform
+    let small = uniform
         .then_some(Trial::Solve(baseline, width))
         .into_iter()
         .chain(spaced.map(|(stock, gaps, _)| Trial::Spaced(stock, gaps)))
         .chain(inset.then_some(Trial::Inset))
         .chain(alternate_widths)
-        .chain(trials.filter(|_| uniform).map(|a| Trial::Solve(a, width)))
-        .take(limits.max_solves)
-        .enumerate()
+        .chain(trials.filter(|_| uniform).map(|a| Trial::Solve(a, width)));
+    let large = uniform
+        .then_some(Trial::Bulk(false))
+        .into_iter()
+        .chain(spaced.map(|(stock, gaps, _)| Trial::Spaced(stock, gaps)))
+        .chain(uniform.then_some(Trial::Bulk(true)));
+    for (pass, algorithm) in
+        large.filter(|_| bulk).chain(small.filter(|_| !bulk)).take(limits.max_solves).enumerate()
     {
         attempted += 1;
         let variants = match algorithm {
+            Trial::Bulk(vertical) => {
+                let regular = if !vertical {
+                    super::regular::candidate(&index_names(problem), &options)?
+                } else {
+                    None
+                };
+                let layout = if let Some((solution, _)) = regular {
+                    Some(restore_indices(problem, solution)?)
+                } else {
+                    super::spacing::shelves(
+                        problem,
+                        &vec![Default::default(); problem.demands.len()],
+                        options.min_usable_side,
+                        vertical,
+                    )?
+                };
+                layout.into_iter().collect()
+            }
             Trial::Solve(algorithm, beam_width) => {
                 let trial = TwoDOptions { algorithm, beam_width, ..options.clone() };
                 if algorithm == Auto && limits.max_solves > 1 {
@@ -429,6 +457,90 @@ mod tests {
     }
 
     #[test]
+    fn bulk_shortlists_keep_limits_inventory_and_clearance() {
+        use super::super::spacing::{Clearance2D, separated};
+        let mut p = order();
+        p.sheets.truncate(1);
+        p.sheets[0].width = 200;
+        p.sheets[0].height = 200;
+        p.sheets[0].kerf = 1;
+        p.demands[0].quantity = 300;
+        p.demands[1].quantity = 213;
+        p.demands[1].can_rotate = true;
+        p.demands[1].width = 3;
+        let gaps = [Clearance2D { left: 1, right: 3, top: 2, bottom: 1 }, Clearance2D::uniform(1)];
+        let solve = |p: &TwoDProblem, limits| {
+            solve_2d_clearance_candidates(p, Default::default(), &limits, &gaps).expect("bulk")
+        };
+        let layouts = solve(
+            &p,
+            CandidateOptions2D {
+                max_sheet_count: Some(1),
+                max_material_cost: Some(2.5),
+                max_waste_area: Some(40_000),
+                ..Default::default()
+            },
+        );
+        assert!(!layouts.is_empty());
+        for c in layouts {
+            let parts = &c.solution.layouts[0].placements;
+            let rows = &c.demand_indices[0];
+            assert_eq!(parts.len(), 513);
+            assert_eq!(c.stock_indices, [0]);
+            for (i, a) in parts.iter().enumerate() {
+                assert!(a.x + a.width <= 200 && a.y + a.height <= 200);
+                for (j, b) in parts[..i].iter().enumerate() {
+                    assert!(separated(a, gaps[rows[i]], b, gaps[rows[j]], 1));
+                }
+            }
+        }
+        assert!(
+            solve(&p, CandidateOptions2D { max_material_cost: Some(2.), ..Default::default() })
+                .is_empty()
+        );
+        let attempted = visit_2d_candidates(&p, Default::default(), &Default::default(), |_| {
+            std::ops::ControlFlow::Break(())
+        })
+        .expect("early stop");
+        assert_eq!(attempted, 1);
+        p.sheets[0].width = 30;
+        assert!(solve(&p, Default::default()).is_empty());
+    }
+
+    #[test]
+    #[ignore = "release scale check"]
+    fn rectangular_order_scale() {
+        for n in [100_000, 1_000_000] {
+            let mut p = order();
+            p.sheets.truncate(1);
+            p.sheets[0].width = 500;
+            p.sheets[0].height = 500;
+            p.sheets[0].quantity = Some(n / 10_000);
+            p.demands[0].quantity = n / 2;
+            p.demands[1].quantity = n / 2;
+            let start = std::time::Instant::now();
+            let layouts = solve_2d_candidates(&p, Default::default(), &Default::default())
+                .expect("bulk rectangles");
+            eprintln!("{n} rectangular parts in {:?}", start.elapsed());
+            assert!(!layouts.is_empty());
+            for candidate in layouts {
+                assert_eq!(candidate.solution.sheet_count, n / 10_000);
+                let mut counts = [0; 2];
+                for (&row, &copy) in candidate
+                    .demand_indices
+                    .iter()
+                    .flatten()
+                    .zip(candidate.copy_indices.iter().flatten())
+                {
+                    assert_eq!(copy, counts[row]);
+                    counts[row] += 1;
+                }
+                assert_eq!(counts, [n / 2, n / 2]);
+            }
+        }
+    }
+
+    #[test]
     fn sheet_names_cannot_decide_a_fractional_material_cap() {
         let mut p = order();
         p.demands.truncate(1);
@@ -466,7 +578,7 @@ mod tests {
         let mut stocks = base.clone();
         stocks.sheets = vec![base.sheets[0].clone(); 33];
         let mut copies = base.clone();
-        copies.demands[0].quantity = 511;
+        copies.demands[0].quantity = 1 << 20;
         for p in [rows, stocks, copies] {
             let gaps = vec![super::super::spacing::Clearance2D::default(); p.demands.len()];
             assert!(matches!(

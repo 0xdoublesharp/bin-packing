@@ -248,7 +248,8 @@ pub struct IrregularLayout {
 /// An irregular nesting result and the controls needed for independent readback.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IrregularSolution {
-    /// Winning search, `native_irregular_contact` or `native_irregular_strip`.
+    /// Winning search, `native_irregular_contact`, `native_irregular_strip` or
+    /// `native_irregular_frontier`.
     pub algorithm: String,
     /// Options used for approximation, transformations, spacing and ranking.
     pub options: IrregularOptions,

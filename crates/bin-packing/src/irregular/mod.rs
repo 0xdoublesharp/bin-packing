@@ -127,6 +127,162 @@ mod tests {
     }
 
     #[test]
+    fn large_orders_preserve_row_identity_and_recheck_changed_sheets() {
+        let mut stock = bin(rectangle(49., 19.));
+        stock.quantity = Some(2);
+        let problem = IrregularProblem {
+            bins: vec![stock],
+            demands: vec![fixed_demand(rectangle(4., 4.), 2); 40],
+        };
+        let options = IrregularOptions { item_spacing: 1., ..Default::default() };
+        let mut result = assert_valid(&problem, options);
+        assert!(result.feasible);
+        assert_eq!(result.layouts.len(), 2);
+        assert!(result.layouts.iter().all(|sheet| sheet.placements.len() == 40));
+        result.layouts[1].placements[1].x -= 0.5;
+        assert!(validate_irregular(&problem, &result).is_err());
+    }
+
+    #[test]
+    fn large_orders_use_pockets_and_respect_defects_and_inventory() {
+        let mut frame = rectangle(10., 10.);
+        frame.components[0]
+            .holes
+            .push(polygon(&[(2., 2.), (8., 2.), (8., 8.), (2., 8.)]).components.remove(0).exterior);
+        let mut stock = bin(rectangle(100., 40.));
+        stock.quantity = Some(1);
+        stock.defects.push(rectangle(10., 10.));
+        let problem = IrregularProblem {
+            bins: vec![stock],
+            demands: vec![fixed_demand(frame, 40), fixed_demand(rectangle(6., 6.), 40)],
+        };
+        let result = assert_valid(&problem, Default::default());
+        assert_eq!(result.layouts.len(), 1);
+        assert_eq!(result.unplaced_quantities, [1, 1]);
+        assert!(result.search_truncated && !result.feasible);
+    }
+
+    #[test]
+    fn strip_search_resumes_beyond_blocked_contacts_in_both_axes() {
+        let fork = polygon(&[
+            (0., 0.),
+            (9., 0.),
+            (9., 9.),
+            (6., 9.),
+            (6., 3.),
+            (3., 3.),
+            (3., 9.),
+            (0., 9.),
+        ]);
+        let mut row = fixed_demand(fork, 37);
+        row.allowed_rotations.push(RotationRange2D { start: 180., end: 180. });
+        for (objective, width, height) in [
+            (IrregularObjective::OpenDimensionX, 1000., 35.),
+            (IrregularObjective::OpenDimensionY, 35., 1000.),
+            (IrregularObjective::OpenDimensionXY, 35., 1000.),
+        ] {
+            let problem = IrregularProblem {
+                bins: vec![bin(rectangle(width, height))],
+                demands: vec![row.clone(), row.clone()],
+            };
+            let options =
+                IrregularOptions { objective, max_candidates_per_item: 16, ..Default::default() };
+            let mut solution = solve_irregular_strip(problem.clone(), options).expect("strip");
+            assert!(solution.feasible);
+            assert_eq!(solution.layouts.len(), 1);
+            assert!(solution.explored_states > 0);
+            validate_irregular(&problem, &solution).expect("readback");
+            solution.algorithm = "native_irregular_strip".into();
+            assert!(validate_irregular(&problem, &solution).is_err());
+        }
+    }
+
+    #[test]
+    fn large_orders_keep_finite_stock_cost_and_profit_priorities() {
+        let mut low = bin(rectangle(8., 8.));
+        low.quantity = Some(1);
+        let mut high = low.clone();
+        high.cost = 2.;
+        let problem = IrregularProblem {
+            bins: vec![high, low],
+            demands: vec![fixed_demand(rectangle(1., 1.), 65)],
+        };
+        let options =
+            IrregularOptions { objective: IrregularObjective::TotalCost, ..Default::default() };
+        let result = assert_valid(&problem, options);
+        assert_eq!(result.layouts[0].bin_index, 1);
+        assert_eq!(result.total_cost, 3.);
+        let mut zero = problem.demands[0].clone();
+        zero.profit = 0.;
+        let mut problem = problem;
+        problem.demands.push(zero);
+        let result = assert_valid(
+            &problem,
+            IrregularOptions { objective: IrregularObjective::Knapsack, ..Default::default() },
+        );
+        assert_eq!(result.unplaced_quantities, [0, 65]);
+        assert_eq!(result.total_profit, 65.);
+    }
+
+    #[test]
+    fn large_orders_validate_curves_and_nonrectangular_stock() {
+        let problem = IrregularProblem {
+            bins: vec![bin(circle(0., 0., 100.))],
+            demands: vec![fixed_demand(circle(0., 0., 2.), 65)],
+        };
+        let mut result =
+            assert_valid(&problem, IrregularOptions { item_spacing: 1., ..Default::default() });
+        assert!(result.feasible);
+        result.layouts[0].placements[1] = result.layouts[0].placements[0].clone();
+        assert!(validate_irregular(&problem, &result).is_err());
+    }
+
+    #[test]
+    fn perforated_geometry_above_the_old_hole_limit_is_accepted() {
+        let mut plate = rectangle(100., 10.);
+        for i in 0..40 {
+            let x = 1. + 2. * f64::from(i);
+            plate.components[0].holes.push(
+                polygon(&[(x, 1.), (x + 1., 1.), (x + 1., 2.), (x, 2.)])
+                    .components
+                    .remove(0)
+                    .exterior,
+            );
+        }
+        let problem = IrregularProblem {
+            bins: vec![bin(rectangle(100., 10.))],
+            demands: vec![fixed_demand(plate, 1)],
+        };
+        let result = assert_valid(&problem, Default::default());
+        assert_eq!(result.layouts[0].used_area, 960.);
+    }
+
+    #[test]
+    #[ignore = "release scale check"]
+    fn irregular_order_scale() {
+        let bracket = polygon(&[(0., 0.), (9., 0.), (9., 4.), (4., 4.), (4., 9.), (0., 9.)]);
+        for (quantity, width, height, sheets) in
+            [(100_000, 500., 400., 50), (1_000_000, 1000., 1000., 100)]
+        {
+            let mut stock = bin(rectangle(width, height));
+            stock.quantity = Some(sheets);
+            let problem = IrregularProblem {
+                bins: vec![stock],
+                demands: vec![fixed_demand(bracket.clone(), quantity)],
+            };
+            let start = std::time::Instant::now();
+            let mut result =
+                assert_valid(&problem, IrregularOptions { item_spacing: 1., ..Default::default() });
+            eprintln!("{quantity} parts in {:?} including readback", start.elapsed());
+            assert!(result.feasible);
+            assert_eq!(result.layouts.len(), sheets);
+            assert!(result.layouts.iter().all(|s| s.placements.len() == quantity / sheets));
+            result.layouts[sheets - 1].placements[1] = result.layouts[0].placements[0].clone();
+            assert!(validate_irregular(&problem, &result).is_err());
+        }
+    }
+
+    #[test]
     fn complementary_rows_reach_the_area_bound_on_both_axes() {
         for vertical in [false, true] {
             let axes = |x, y| if vertical { (y, x) } else { (x, y) };
@@ -1185,7 +1341,7 @@ mod tests {
         problem.demands[0].allowed_rotations.push(RotationRange2D { start: 10.0, end: 9.0 });
         malformed.push(problem);
         let mut problem = good.clone();
-        problem.demands[0].quantity = 65;
+        problem.demands[0].quantity = 1_000_001;
         malformed.push(problem);
         for problem in malformed {
             assert!(matches!(
@@ -1896,7 +2052,7 @@ mod tests {
     fn terra_batch2_total_quantity_and_open_objective_limits() {
         let mut problem = IrregularProblem {
             bins: vec![bin(rectangle(4.0, 4.0))],
-            demands: vec![fixed_demand(rectangle(1.0, 1.0), 33); 2],
+            demands: vec![fixed_demand(rectangle(1.0, 1.0), 500_001); 2],
         };
         assert!(matches!(
             solve_irregular(problem.clone(), IrregularOptions::default()),
@@ -1993,14 +2149,15 @@ mod tests {
         let valid = assert_valid(&good, IrregularOptions::default());
         assert!(valid.feasible);
         let mut cases: Vec<(IrregularProblem, &str, &str)> = Vec::new();
-        let problem_reason = "requires 1..=8 stocks, 1..=32 demands and 1..=64 copies per row";
+        let problem_reason =
+            "requires 1..=64 stocks, 1..=10000 demands and 1..=1000000 copies per row";
         for mutate in [
             (|p: &mut IrregularProblem| p.bins.clear()) as fn(&mut IrregularProblem),
-            |p| p.bins = vec![p.bins[0].clone(); 9],
+            |p| p.bins = vec![p.bins[0].clone(); 65],
             |p| p.demands.clear(),
-            |p| p.demands = vec![p.demands[0].clone(); 33],
+            |p| p.demands = vec![p.demands[0].clone(); 10_001],
             |p| p.demands[0].quantity = 0,
-            |p| p.demands[0].quantity = 65,
+            |p| p.demands[0].quantity = 1_000_001,
         ] {
             let mut problem = good.clone();
             mutate(&mut problem);
@@ -2011,7 +2168,7 @@ mod tests {
             |p| p.bins[0].cost = -1.0,
             |p| p.bins[0].spacing = f64::NAN,
             |p| p.bins[0].spacing = 1_000_001.0,
-            |p| p.bins[0].defects = vec![rectangle(1.0, 1.0); 33],
+            |p| p.bins[0].defects = vec![rectangle(1.0, 1.0); 257],
         ] {
             let mut problem = good.clone();
             mutate(&mut problem);

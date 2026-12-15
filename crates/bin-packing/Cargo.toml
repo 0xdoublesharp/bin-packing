@@ -22,12 +22,13 @@ categories = ["algorithms", "science"]
 geo = { workspace = true, optional = true }
 rand.workspace = true
 rayon = { workspace = true, optional = true }
+rstar = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
 
 [features]
 default = ["one-d", "two-d", "three-d", "irregular", "parallel"]
-irregular = ["dep:geo"]
+irregular = ["dep:geo", "dep:rstar"]
 one-d = []
 two-d = []
 three-d = ["two-d"]

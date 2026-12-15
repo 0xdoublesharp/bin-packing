@@ -33,6 +33,7 @@ dependencies = [
  "geo",
  "rand",
  "rayon",
+ "rstar",
  "serde",
  "thiserror",
 ]

@@ -23,6 +23,7 @@ napi-derive = "3"
 proptest = "1"
 rayon = "1.10"
 rand = { version = "0.10.5", default-features = false, features = ["std"] }
+rstar = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"

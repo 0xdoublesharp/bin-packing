@@ -111,11 +111,11 @@ mod intersection_tests {
             );
         }
         let mut excessive_holes = component.clone();
-        excessive_holes.holes = vec![contour; 33];
+        excessive_holes.holes = vec![contour; 257];
         assert_constraint(
             prepare_shape(&Shape2D { components: vec![excessive_holes] }, &options, Role::Item),
             "shape.holes",
-            "at most 32 holes per component are supported",
+            "at most 256 holes per component are supported",
         );
         assert!(
             prepare_shape(&Shape2D { components: vec![component] }, &options, Role::Item).is_ok()
@@ -881,8 +881,8 @@ pub(super) fn prepare_shape(
     let mut points = 0usize;
     let mut original_min = Point2D { x: MAX_COORDINATE, y: MAX_COORDINATE };
     for component in &shape.components {
-        if component.holes.len() > 32 {
-            return Err(constraint("shape.holes", "at most 32 holes per component are supported"));
+        if component.holes.len() > 256 {
+            return Err(constraint("shape.holes", "at most 256 holes per component are supported"));
         }
         let (mut outer, has_curves, outer_area, source_min) =
             flatten(&component.exterior, options.curve_tolerance, &mut points)?;

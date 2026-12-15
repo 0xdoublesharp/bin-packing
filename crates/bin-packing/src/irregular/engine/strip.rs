@@ -49,7 +49,7 @@ pub(super) fn eligible(
         options.objective,
         IrregularObjective::OpenDimensionX | IrregularObjective::OpenDimensionY
     ) && options.max_states > 0
-        && prepared.total_quantity >= 2
+        && (2..=super::CONTACT_LIMIT).contains(&prepared.total_quantity)
         && stock.quantity != Some(0)
         && stock.defects.is_empty()
         && is_rectangle(&prepared.bins[0].geometry)

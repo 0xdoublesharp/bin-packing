@@ -1,6 +1,7 @@
 //! Indexed contact-anchor construction and bounded polygon-aware beam search.
 
 mod insertion;
+mod production;
 mod profile;
 mod strip;
 
@@ -20,9 +21,11 @@ use super::{
 };
 use crate::{BinPackingError, Result};
 
-const MAX_PARTS: usize = 64;
+const MAX_PARTS: usize = 1_000_000;
+const MAX_SHEET_PARTS: usize = 10_000;
+const CONTACT_LIMIT: usize = 64;
 const MAX_CONSTRUCTION_PROBES: usize = 32_768;
-const MAX_TOTAL_VERTICES: usize = 16_384;
+const MAX_TOTAL_VERTICES: usize = 262_144;
 const MAX_ANCHOR_PROPOSALS: usize = 16_384;
 const STRIP_ALGORITHM: &str = "native_irregular_strip";
 const ALGORITHM: &str = "native_irregular_contact";
@@ -62,7 +65,10 @@ struct PreparedProblem {
 fn charge_vertices(total: &mut usize, shape: &PreparedShape) -> Result<()> {
     *total = total.saturating_add(shape.geometry.coords_count());
     if *total > MAX_TOTAL_VERTICES {
-        return Err(constraint("geometry", "prepared source shapes/defects exceed 16384 vertices"));
+        return Err(constraint(
+            "geometry",
+            "prepared source shapes/defects exceed 262144 vertices",
+        ));
     }
     Ok(())
 }
@@ -108,19 +114,19 @@ fn open_objective(objective: IrregularObjective) -> bool {
 fn prepare(problem: &IrregularProblem, options: &IrregularOptions) -> Result<PreparedProblem> {
     validate_options(options)?;
     if problem.bins.is_empty()
-        || problem.bins.len() > 8
+        || problem.bins.len() > 64
         || problem.demands.is_empty()
-        || problem.demands.len() > 32
+        || problem.demands.len() > 10_000
         || problem.demands.iter().any(|d| d.quantity == 0 || d.quantity > MAX_PARTS)
     {
         return Err(constraint(
             "problem",
-            "requires 1..=8 stocks, 1..=32 demands and 1..=64 copies per row",
+            "requires 1..=64 stocks, 1..=10000 demands and 1..=1000000 copies per row",
         ));
     }
     let total_quantity = problem.demands.iter().fold(0usize, |n, d| n.saturating_add(d.quantity));
     if total_quantity > MAX_PARTS {
-        return Err(constraint("demands.quantity", "at most 64 total parts are supported"));
+        return Err(constraint("demands.quantity", "at most 1000000 total parts are supported"));
     }
     if open_objective(options.objective) && problem.bins.len() != 1 {
         return Err(constraint("objective", "open dimensions require one maximum bin type"));
@@ -132,7 +138,7 @@ fn prepare(problem: &IrregularProblem, options: &IrregularOptions) -> Result<Pre
             || !(bin.cost * (total_quantity + 1) as f64).is_finite()
             || !bin.spacing.is_finite()
             || !(0.0..=1_000_000.0).contains(&bin.spacing)
-            || bin.defects.len() > 32
+            || bin.defects.len() > 256
         {
             return Err(constraint(
                 "bins",
@@ -162,6 +168,7 @@ fn prepare(problem: &IrregularProblem, options: &IrregularOptions) -> Result<Pre
     let mut demands = Vec::new();
     let mut orientations = Vec::new();
     let mut angular_sampling = false;
+    let mut oriented_vertices = 0usize;
     for demand in &problem.demands {
         if demand.name.trim().is_empty()
             || !demand.profit.is_finite()
@@ -222,6 +229,11 @@ fn prepare(problem: &IrregularProblem, options: &IrregularOptions) -> Result<Pre
                 "max_orientations",
                 "increase the orientation cap or angular step to cover the declared intervals",
             ));
+        }
+        oriented_vertices = oriented_vertices
+            .saturating_add(shape.geometry.coords_count().saturating_mul(angles.len() * mirrors));
+        if oriented_vertices > 2_097_152 {
+            return Err(constraint("geometry", "oriented demands exceed 2097152 vertices"));
         }
         let mut variants = Vec::new();
         for mirrored in [false, true].into_iter().take(mirrors) {
@@ -763,11 +775,8 @@ pub(super) fn solve(
     if try_strip && let Some(result) = strip::solve(&problem, &prepared, &options) {
         return Ok(result);
     }
-    let mut order = Vec::new();
-    for (index, demand) in problem.demands.iter().enumerate() {
-        order.extend(std::iter::repeat_n(index, demand.quantity));
-    }
-    order.sort_by(|&first, &second| {
+    let mut rows: Vec<_> = (0..problem.demands.len()).collect();
+    rows.sort_by(|&first, &second| {
         let area = prepared.demands[second]
             .material_area
             .total_cmp(&prepared.demands[first].material_area);
@@ -779,6 +788,13 @@ pub(super) fn solve(
             area.then_with(|| first.cmp(&second))
         }
     });
+    if prepared.total_quantity > CONTACT_LIMIT {
+        return production::solve(&problem, &prepared, options, &rows);
+    }
+    let order: Vec<_> = rows
+        .into_iter()
+        .flat_map(|row| std::iter::repeat_n(row, problem.demands[row].quantity))
+        .collect();
     let mut construction = Work { spent: 0, limit: MAX_CONSTRUCTION_PROBES, omitted: false };
     let mut best = State::new(&problem);
     for &demand in &order {
@@ -879,11 +895,16 @@ fn validate_prepared(
     {
         return Err(invalid("invalid strip result metadata"));
     }
-    if (!strip && solution.algorithm != ALGORITHM)
+    let production = prepared.total_quantity > CONTACT_LIMIT;
+    if (production
+        && (solution.algorithm != production::ALGORITHM
+            || !solution.search_truncated
+            || (!open_objective(solution.options.objective) && solution.explored_states != 0)))
+        || (!production && !strip && solution.algorithm != ALGORITHM)
         || solution.unplaced_quantities.len() != problem.demands.len()
         || solution.layouts.len() > prepared.total_quantity
         || solution.explored_states > solution.options.max_states
-        || solution.construction_probes > MAX_CONSTRUCTION_PROBES
+        || solution.construction_probes > production::probe_limit(prepared.total_quantity)
     {
         return Err(invalid("invalid irregular result metadata or work counts"));
     }
@@ -891,10 +912,12 @@ fn validate_prepared(
         return Err(invalid("open-dimension output must use at most one bin"));
     }
     let mut state = State::new(problem);
-    for layout in &solution.layouts {
+    for (index, layout) in solution.layouts.iter().enumerate() {
         let bin =
             prepared.bins.get(layout.bin_index).ok_or_else(|| invalid("unknown bin index"))?;
-        if layout.placements.is_empty() || layout.placements.len() > prepared.total_quantity {
+        if layout.placements.is_empty()
+            || layout.placements.len() > prepared.total_quantity.min(MAX_SHEET_PARTS)
+        {
             return Err(invalid("empty or excessive placements"));
         }
         state.usage[layout.bin_index] += 1;
@@ -904,7 +927,10 @@ fn validate_prepared(
         {
             return Err(invalid("bin inventory exceeded"));
         }
-        let mut placed = Vec::new();
+        // An identical consecutive sheet has already passed every geometric
+        // and metric check. Inventory and copy counts still apply per sheet.
+        let repeated = index > 0 && solution.layouts[index - 1] == *layout;
+        let mut placed = production::Index::default();
         let mut area = 0.0;
         let mut width = 0.0f64;
         let mut height = 0.0f64;
@@ -914,6 +940,13 @@ fn validate_prepared(
                 .demands
                 .get(placement.demand_index)
                 .ok_or_else(|| invalid("unknown demand index"))?;
+            state.counts[placement.demand_index] += 1;
+            if state.counts[placement.demand_index] > source.quantity {
+                return Err(invalid("source demand was placed too many times"));
+            }
+            if repeated {
+                continue;
+            }
             if !placement.x.is_finite()
                 || !placement.y.is_finite()
                 || placement.x.abs() > 4_000_000.0
@@ -934,10 +967,9 @@ fn validate_prepared(
                 placement.x,
                 placement.y,
             );
-            if !feasible(
+            if !placed.fits(
                 &geometry,
                 bin,
-                &placed,
                 &solution.options,
                 solution.options.bin_spacing.max(problem.bins[layout.bin_index].spacing),
             ) {
@@ -945,20 +977,19 @@ fn validate_prepared(
                     "placement violates containment, material non-overlap or spacing",
                 ));
             }
-            state.counts[placement.demand_index] += 1;
-            if state.counts[placement.demand_index] > source.quantity {
-                return Err(invalid("source demand was placed too many times"));
-            }
             let bounds = actual_bounds(&geometry);
             width = width.max(bounds.max().x - origin.x);
             height = height.max(bounds.max().y - origin.y);
             area += prepared.demands[placement.demand_index].material_area;
-            placed.push(Placed { placement: placement.clone(), geometry: Rc::new(geometry) });
+            placed.insert(geometry);
         }
-        if layout.used_area != area || layout.used_width != width || layout.used_height != height {
+        if !repeated
+            && (layout.used_area != area
+                || layout.used_width != width
+                || layout.used_height != height)
+        {
             return Err(invalid("layout area or extents disagree with source transforms"));
         }
-        state.layouts.push(OpenBin { source: layout.bin_index, placements: placed });
     }
     for ((&placed, &unplaced), demand) in
         state.counts.iter().zip(&solution.unplaced_quantities).zip(&problem.demands)

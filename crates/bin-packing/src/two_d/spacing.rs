@@ -121,12 +121,158 @@ fn place(
     None
 }
 
+pub(super) const SWEEP_LIMIT: usize = 512;
+
+// Both the greatest occupied endpoint and the greatest clearance endpoint
+// matter. A preceding part with an unusually large gap can constrain the
+// next placement even when another part is closer.
+#[derive(Default, Clone, Copy)]
+struct Edge {
+    end: u32,
+    padded: u32,
+}
+
+impl Edge {
+    fn start(self, incoming: u32, kerf: u32) -> u32 {
+        if self.end == 0 { 0 } else { self.padded.max(self.end.saturating_add(incoming.max(kerf))) }
+    }
+    fn include(&mut self, end: u32, gap: u32) {
+        self.end = self.end.max(end);
+        self.padded = self.padded.max(end.saturating_add(gap));
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Shelf {
+    right: Edge,
+    above: Edge,
+    bottom: Edge,
+    y: u32,
+}
+
+impl Shelf {
+    fn place(
+        &mut self,
+        stock: &Sheet2D,
+        demand: &super::RectDemand2D,
+        gap: Clearance2D,
+        vertical: bool,
+    ) -> Option<Placement2D> {
+        let axes = |x, y| if vertical { (y, x) } else { (x, y) };
+        let (across, depth) = axes(stock.width, stock.height);
+        for fresh in [false, true] {
+            let mut best = None;
+            for rotated in [false, true].into_iter().take(1 + usize::from(demand.can_rotate)) {
+                let (width, height) = if rotated {
+                    (demand.height, demand.width)
+                } else {
+                    (demand.width, demand.height)
+                };
+                let (w, h) = axes(width, height);
+                let facing = gap.turn(rotated);
+                let (left, top) = axes(facing.left, facing.top);
+                let (right, bottom) = axes(facing.right, facing.bottom);
+                let mut next = *self;
+                if fresh {
+                    next.above = next.bottom;
+                    next.y = next.above.start(top, stock.kerf);
+                    next.right = Edge::default();
+                } else if next.above.start(top, stock.kerf) > next.y {
+                    continue;
+                }
+                let x = next.right.start(left, stock.kerf);
+                if x > across.saturating_sub(w) || w > across || h > depth || next.y > depth - h {
+                    continue;
+                }
+                next.right.include(x + w, right);
+                next.bottom.include(next.y + h, bottom);
+                let key = (next.bottom.end, x + w, rotated);
+                if best.as_ref().is_none_or(|(prior, _, _)| key < *prior) {
+                    let (x, y) = axes(x, next.y);
+                    best = Some((
+                        key,
+                        next,
+                        Placement2D { x, y, width, height, rotated, name: demand.name.clone() },
+                    ));
+                }
+            }
+            if let Some((_, next, p)) = best {
+                *self = next;
+                return Some(p);
+            }
+        }
+        None
+    }
+}
+
+// A shelf separates each part from all previous parts along one axis.
+// Only the current shelf and the boundary of completed shelves are needed.
+pub(super) fn shelves(
+    problem: &TwoDProblem,
+    gaps: &[Clearance2D],
+    minimum: u32,
+    vertical: bool,
+) -> Result<Option<IndexedSolution2D>> {
+    let indexed = index_names(problem);
+    let mut rows: Vec<_> = (0..indexed.demands.len()).collect();
+    rows.sort_by_key(|&i| {
+        let d = &indexed.demands[i];
+        std::cmp::Reverse(if vertical { (d.width, d.height) } else { (d.height, d.width) })
+    });
+    let mut stock_order: Vec<_> = (0..problem.sheets.len()).collect();
+    stock_order.sort_by(|&i, &j| {
+        let area = |s: &Sheet2D| f64::from(s.width) * f64::from(s.height);
+        let a = &indexed.sheets[i];
+        let b = &indexed.sheets[j];
+        (a.cost / area(a)).total_cmp(&(b.cost / area(b))).then_with(|| area(b).total_cmp(&area(a)))
+    });
+    let mut used = vec![0usize; stock_order.len()];
+    let mut layouts: Vec<(usize, Vec<Placement2D>)> = Vec::new();
+    let mut shelf = Shelf::default();
+    let mut count = 0;
+    for row in rows {
+        let demand = &indexed.demands[row];
+        for _ in 0..demand.quantity {
+            count += 1;
+            if let Some((id, parts)) = layouts.last_mut()
+                && let Some(p) = shelf.place(&indexed.sheets[*id], demand, gaps[row], vertical)
+            {
+                parts.push(p);
+                continue;
+            }
+            shelf = Shelf::default();
+            let Some((id, p)) = stock_order.iter().find_map(|&id| {
+                let stock = &indexed.sheets[id];
+                if stock.quantity.is_some_and(|limit| used[id] >= limit) {
+                    return None;
+                }
+                shelf.place(stock, demand, gaps[row], vertical).map(|p| (id, p))
+            }) else {
+                return Ok(None);
+            };
+            used[id] += 1;
+            layouts.push((id, vec![p]));
+        }
+    }
+    let solution = super::TwoDSolution::from_layouts(
+        if vertical { "vertical_shelves" } else { "horizontal_shelves" },
+        true,
+        &indexed.sheets,
+        layouts,
+        Vec::new(),
+        super::SolverMetrics2D { iterations: 1, explored_states: count, notes: Vec::new() },
+        minimum,
+    )?;
+    restore_indices(problem, solution).map(Some)
+}
+
 /// Bounded bottom-left construction with one clearance per source row.
+/// Above 512 parts, use a single pass over decreasing-height shelves.
 /// Returns only complete orders. A miss or exhausted sweep budget returns
 /// None and does not prove infeasibility. Material accounting uses stock kerf.
 ///
 /// # Errors
-/// Rejects invalid orders, more than 512 parts, 64 rows, 32 stock types,
+/// Rejects invalid orders, more than 1,048,576 parts, 64 rows, 32 stock types,
 /// misaligned clearance tables and invalid or unrepresentable layouts.
 pub fn solve_2d_spaced(
     problem: &TwoDProblem,
@@ -143,15 +289,19 @@ fn sweep(
     mut budget: usize,
 ) -> Result<Option<IndexedSolution2D>> {
     problem.validate_source(true)?;
+    let quantity = problem.demands.iter().map(|d| d.quantity).sum::<usize>();
     if gaps.len() != problem.demands.len()
         || gaps.len() > 64
         || problem.sheets.len() > 32
-        || problem.demands.iter().map(|d| d.quantity).sum::<usize>() > 512
+        || crate::check_expansion(quantity).is_err()
     {
         return Err(BinPackingError::InvalidConstraint {
             field: "clearances".into(),
-            reason: "expected one per demand, at most 64 rows, 512 parts and 32 stocks".into(),
+            reason: "expected one per demand, at most 64 rows, 1048576 parts and 32 stocks".into(),
         });
+    }
+    if quantity > SWEEP_LIMIT {
+        return shelves(problem, gaps, min_usable_side, false);
     }
     let mut rows: Vec<_> = problem
         .demands
