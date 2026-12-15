@@ -2,18 +2,15 @@
 
 ![Rust coverage](https://github.com/0xdoublesharp/bin-packing/actions/workflows/coverage.yml/badge.svg)
 
-Turn a parts list into a material quote and layout in Node.js 18+.
-Includes TypeScript types. Keep optional dependencies enabled for macOS,
-Windows, or glibc Linux (x64/ARM64). On other platforms use
-[WASM](https://www.npmjs.com/package/@0xdoublesharp/bin-packing-wasm).
+Quote materials and lay out parts in Node.js 18+ with TypeScript types.
+Keep optional dependencies for macOS, Windows, or glibc Linux (x64/ARM64).
+Elsewhere use [WASM](https://www.npmjs.com/package/@0xdoublesharp/bin-packing-wasm).
 
 ```sh
 npm install @0xdoublesharp/bin-packing
 ```
 
-## Fit four panels on one sheet
-
-Save as `quote.cjs` and run `node quote.cjs`. Dimensions are in mm.
+Save as `quote.cjs` and run `node quote.cjs`.
 
 ```js
 const { solve2dIndexed } = require('@0xdoublesharp/bin-packing')
@@ -25,9 +22,9 @@ console.log(solution.total_cost, solution.unplaced.length) // 45 0
 console.log(demand_indices[0]) // [0, 0, 0, 0]
 ```
 
-Three blade gaps (`kerf`) use 9 mm. All four panels come from row 0.
+Four panels from row 0 plus three 3 mm blade gaps (`kerf`) fill one sheet.
 Check `unplaced` before quoting. Draw `solution.layouts[0].placements`.
 
 Use `solve1d` for bars, `solve3d` for boxes, and `solveIrregular` for contours.
 
-[Examples](https://github.com/0xdoublesharp/bin-packing/blob/main/bindings/test/docs-examples.cjs) · [Lean proofs](https://github.com/0xdoublesharp/bin-packing#formal-verification-and-coverage)
+[Examples, benchmarks, and contributing](https://github.com/0xdoublesharp/bin-packing)

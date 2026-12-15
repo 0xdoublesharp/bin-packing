@@ -2,13 +2,11 @@
 
 ![Rust coverage](https://github.com/0xdoublesharp/bin-packing/actions/workflows/coverage.yml/badge.svg)
 
-Turn parts lists into bar cuts, sheet layouts, box placements, and irregular nests in safe Rust.
+Pack bars, sheets, boxes, and irregular shapes in safe Rust.
 
-[API](https://docs.rs/bin-packing) · [Examples](https://github.com/0xdoublesharp/bin-packing/blob/main/crates/bin-packing/tests/public_examples.rs) · [Lean proofs](https://github.com/0xdoublesharp/bin-packing/tree/main/proofs)
+[API](https://docs.rs/bin-packing) · [Examples, proofs, and contributing](https://github.com/0xdoublesharp/bin-packing)
 
-## Fit four panels on one sheet
-
-With Rust 1.99+, run this in your project.
+## Four panels on one sheet with Rust 1.99+
 
 ```sh
 cargo add bin-packing@0.8
@@ -35,13 +33,17 @@ fn main() -> bin_packing::Result<()> {
 }
 ```
 
-The blade removes 3 mm per gap. Check `unplaced` before ordering.
-Match `stock_indices` to layouts and `demand_indices` to placements by position.
-
-## Features
+Allow 3 mm per cut. Check `unplaced` before ordering. Match `stock_indices`
+to layouts and `demand_indices` to placements by position.
 
 Defaults include `one-d`, `two-d`, `three-d`, `irregular`, and `parallel` (Rayon).
-For sheets alone use
+For sheets only, run
 `cargo add bin-packing --no-default-features --features two-d`.
 
-For saw schedules and CNC routing, see [Cut Planning](https://github.com/0xdoublesharp/cut-planning).
+For saw and CNC plans, use [Cut Planning](https://github.com/0xdoublesharp/cut-planning).
+After its release, keep 0.7 imports with this alias.
+
+```toml
+[dependencies]
+bin-packing = { package = "cut-planning", version = "0.1", features = ["three-d", "irregular", "parallel"] }
+```

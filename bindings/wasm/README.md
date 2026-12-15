@@ -2,16 +2,14 @@
 
 ![Rust coverage](https://github.com/0xdoublesharp/bin-packing/actions/workflows/coverage.yml/badge.svg)
 
-Preview layouts in a browser or worker without uploading parts to a server.
-Includes TypeScript types and Node.js 18+ builds.
+Pack bars, panels, boxes, or contours locally in browsers, workers, or
+Node.js 18+. Includes TypeScript types.
 
 ```sh
 npm install @0xdoublesharp/bin-packing-wasm
 ```
 
-## Fit four panels in the browser
-
-Use a bundler or import map. Serve the `.wasm` beside its loader and initialize once.
+Use a bundler or import map. Serve `.wasm` beside its loader. Initialize once.
 
 ```js
 import init, { solve2dIndexed } from '@0xdoublesharp/bin-packing-wasm/two-d/web'
@@ -24,13 +22,13 @@ const { solution } = solve2dIndexed({
 console.log(solution.sheet_count, solution.unplaced.length) // 1 0
 ```
 
-Three blade gaps (`kerf`) consume 9 mm. Draw each layout's `placements` using
-`x`, `y`, `width`, and `height`. Check `unplaced` for missing parts.
+Four panels plus three 3 mm gaps (`kerf`) fill the sheet. Check `unplaced`
+and draw each placement at `(x, y)` using its `width` and `height`.
 
-## Choose a build
+## Builds
 
-Use all solvers or select `/one-d` (bars), `/two-d` (sheets), `/three-d` (boxes),
-or `/irregular` (contours). Append `/web` as above, omit it for WASM-aware
-bundlers, or use `require('@0xdoublesharp/bin-packing-wasm/two-d/nodejs')`.
+Use all solvers or select `/one-d`, `/two-d`, `/three-d`, or `/irregular`.
+Append `/web` for browsers or `/nodejs` for Node. Omit the suffix for
+WASM-aware bundlers.
 
-[Examples and Lean proofs](https://github.com/0xdoublesharp/bin-packing)
+[Examples, benchmarks, and contributing](https://github.com/0xdoublesharp/bin-packing)
