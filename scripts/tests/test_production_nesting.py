@@ -10,9 +10,37 @@ from unittest.mock import MagicMock, patch
 SCRIPT = Path(__file__).resolve().parents[1] / 'compare-production-nesting.py'
 SPEC = importlib.util.spec_from_file_location('production_nesting', SCRIPT)
 MODULE = importlib.util.module_from_spec(SPEC)
-with patch.dict(sys.modules, {name: MagicMock() for name in
-                             ('packingsolver', 'packingsolver.irregular', 'spyrrow', 'shapely')}):
+STUBS = {name: MagicMock() for name in ('packingsolver', 'packingsolver.irregular', 'spyrrow')}
+try:
+    from shapely import STRtree
+except ImportError:
+    STUBS['shapely'] = MagicMock()
+with patch.dict(sys.modules, STUBS):
     SPEC.loader.exec_module(MODULE)
+
+
+@unittest.skipIf('shapely' in STUBS, 'needs the optional benchmark geometry dependency')
+class ReadbackTests(unittest.TestCase):
+    def pair(self, x, gap=0):
+        rows = [([(0, 0), (2, 0), (2, 1), (0, 1)], 2)]
+        parts = [(0, 0, 0, 0, False), (0, 0, x, 0, False)]
+        diagnostics = {}
+        return MODULE.check(2, rows, parts, diagnostics, gap), diagnostics
+
+    def test_shared_edge_and_requested_clearance(self):
+        self.assertEqual(self.pair(2)[0], ('valid', 4))
+        self.assertEqual(self.pair(2.5, 0.5)[0], ('valid', 4.5))
+        result, details = self.pair(2.25, 0.5)
+        self.assertEqual(result, ('spacing', None))
+        self.assertEqual(details['spacing_shortfall'], 0.25)
+        self.assertEqual(details['overlap_pairs'], 0)
+
+    def test_small_overlap_never_supplies_a_comparison_width(self):
+        result, details = self.pair(2 - 2 ** -45)
+        self.assertEqual(result, ('overlap', None))
+        self.assertEqual(details['overlap_pairs'], 1)
+        self.assertEqual(details['max_overlap_area'], 2 ** -45)
+        self.assertEqual(self.pair(-3)[0], ('outside', None))
 
 
 class TimedSearchTests(unittest.TestCase):

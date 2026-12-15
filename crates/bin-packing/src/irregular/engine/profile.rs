@@ -34,10 +34,22 @@ impl Profile {
         unit: f64,
         gap: f64,
     ) -> Option<Self> {
+        Self::with_limit(row, angle, points, pitch, unit, gap, MAX_BANDS)
+    }
+
+    fn with_limit(
+        row: usize,
+        angle: usize,
+        points: &[(f64, f64)],
+        pitch: f64,
+        unit: f64,
+        gap: f64,
+        limit: usize,
+    ) -> Option<Self> {
         let high = points.iter().map(|p| p.1).fold(0., f64::max) + gap;
         let width = points.iter().map(|p| p.0).fold(0., f64::max) + gap;
         let bands = (high / pitch).ceil() as usize;
-        if !(1..=MAX_BANDS).contains(&bands) || !(0.0..=65_536.0).contains(&(width / unit)) {
+        if !(1..=limit).contains(&bands) || !(0.0..=65_536.0).contains(&(width / unit)) {
             return None;
         }
         let span = (width / unit).ceil() as Tick;
@@ -107,6 +119,90 @@ impl Profile {
             cost: cost(&right),
             right,
         }
+    }
+}
+
+/// A single moving front for large strips. Unlike the two-ended search,
+/// this needs no table of combinations of remaining quantities.
+pub(super) struct Sweep {
+    edge: Vec<Tick>,
+    profiles: Vec<Vec<Profile>>,
+    pitch: f64,
+    unit: f64,
+    gap: f64,
+}
+
+impl Sweep {
+    pub fn new(rows: usize, height: f64, widest: f64, gap: f64, limit: usize) -> Option<Self> {
+        // Use a binary pitch so stepped edges stay aligned across translations.
+        let pitch = super::strip_tick(height + gap, limit.min(256).ilog2() as i32)?;
+        let bands = ((height + gap) / pitch).floor() as usize;
+        if !(1..=256).contains(&bands) {
+            return None;
+        }
+        Some(Self {
+            edge: vec![0; bands * 2],
+            profiles: (0..rows).map(|_| Vec::new()).collect(),
+            pitch,
+            unit: super::strip_tick(widest + gap, 16)?,
+            gap,
+        })
+    }
+
+    pub fn add(&mut self, row: usize, angle: usize, points: &[(f64, f64)]) {
+        if let Some(p) = Profile::with_limit(
+            row,
+            angle,
+            points,
+            self.pitch,
+            self.unit,
+            self.gap,
+            self.edge.len() / 2,
+        ) {
+            self.profiles[row].push(p);
+        }
+    }
+
+    pub fn probes(&self, row: usize) -> usize {
+        self.profiles[row].iter().map(|p| 1 + (self.edge.len() - p.left.len()) / 2).sum()
+    }
+
+    pub fn reset(&mut self) {
+        self.edge.fill(0);
+    }
+
+    /// Charge lost area and new steps on the exposed edge. An additional
+    /// length penalty trades a tighter local fit against a shorter strip.
+    pub fn place(&mut self, row: usize, penalty: i64) -> Option<(usize, f64, f64)> {
+        let edge = &mut self.edge;
+        let mut best = None;
+        for (id, p) in self.profiles[row].iter().enumerate() {
+            let len = p.left.len();
+            for start in (0..=edge.len() - len).step_by(2) {
+                let end = start + len;
+                let old = &edge[start..end];
+                let x = old.iter().zip(&p.left).map(|(e, l)| e - l).fold(0, Tick::max);
+                let mut score = p.cost + len as Tick * x - cost(old) + penalty * (x + p.width);
+                if start > 0 {
+                    let v = edge[start - 1];
+                    score += (v - x - p.right[0]).abs() - (v - old[0]).abs();
+                }
+                if end < edge.len() {
+                    let v = edge[end];
+                    score += (v - x - p.right[len - 1]).abs() - (v - old[len - 1]).abs();
+                }
+                let choice = (score, x + p.width, start, id, x);
+                if best.is_none_or(|b| choice < b) {
+                    best = Some(choice);
+                }
+            }
+        }
+        let (_, _, start, id, x) = best?;
+        let p = &self.profiles[row][id];
+        for (e, r) in edge[start..].iter_mut().zip(&p.right) {
+            *e = x + r;
+        }
+        Some((p.angle, x as f64 * self.unit, (start / 2) as f64 * self.pitch))
     }
 }
 

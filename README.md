@@ -74,6 +74,9 @@ use `native_irregular_frontier`. It tries positions along exposed edges,
 inside corners and holes, checks nearby material with a spatial index and
 reuses complete sheet patterns while inventory permits. Open dimensions
 allow one sheet and use `max_states` for alternative starting orientations.
+On rectangular strips without defects, a larger budget also lets the solver
+slide stepped and sloping edges together. Try `max_states = 200000` for a
+more thorough search. Each candidate must pass the original geometry checks.
 The [comparison script](scripts/compare-production-nesting.py) checks
 unseen polygon families against PackingSolver and Sparrow.
 

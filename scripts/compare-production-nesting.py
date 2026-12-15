@@ -7,7 +7,10 @@ solver limits are soft, and the native solver uses a probe budget. Timings
 exclude adapters, serialization and independent readback. With --timed, the
 native restart budget also pays for process startup and JSON round trips.
 Readback stays outside the budget. Use --replication --timed to reproduce
-the two-second comparison.
+the two-second comparison. --verification uses five new families and five
+rows per order. --spacing applies the same minimum gap to every solver.
+The strict check reports even floating-point contact discrepancies. Use
+max_overlap_area and spacing_shortfall to distinguish their magnitude.
 """
 import argparse
 from collections import Counter
@@ -27,6 +30,16 @@ ANGLES = [0, 90, 180, 270]
 
 def shape(family, w, h):
     a, b = w // 3, h // 3
+    if family == 'dogleg':
+        return [(0, 0), (w-a, 0), (w-a, b), (w, b), (w, h), (a, h), (a, h-b), (0, h-b)]
+    if family == 'tee':
+        return [(a, 0), (w-a, 0), (w-a, h-b), (w, h-b), (w, h), (0, h), (0, h-b), (a, h-b)]
+    if family == 'stair':
+        return [(0, 0), (w, 0), (w, b), (w-a, b), (w-a, h-b), (a, h-b), (a, h), (0, h)]
+    if family == 'wedge':
+        return [(0, 0), (w, 0), (w-a, h)]
+    if family == 'bevel':
+        return [(0, 0), (w-a, 0), (w, b), (w, h), (0, h)]
     if family == 'keystone':
         return [(0, 0), (w, 0), (w, h-b), (w-a, h), (a, h), (0, h-b)]
     if family == 'rail':
@@ -58,7 +71,18 @@ def shape(family, w, h):
     raise ValueError(family)
 
 
-def orders(holdout, replication):
+def orders(holdout, replication, verification=False):
+    if verification:
+        families = ['dogleg', 'tee', 'stair', 'wedge', 'bevel']
+        for seed in (1093, 2027):
+            rng = random.Random(seed)
+            for family in families + ['mixed']:
+                height = rng.randint(91, 147)
+                rows = [(shape(rng.choice(families) if family == 'mixed' else family,
+                               rng.randint(13, 37), rng.randint(12, 32)), rng.randint(14, 22))
+                        for _ in range(5)]
+                yield f'{family}-{seed}', height, rows, seed
+        return
     families = (['flange', 'cleat', 'taper', 'channel', 'lobed'] if holdout
                 else ['angle', 'gusset', 'fork'])
     if replication:
@@ -73,7 +97,8 @@ def orders(holdout, replication):
             yield f'{family}-{seed}', height, rows, seed
 
 
-def native(binary, height, rows, *, rotations=None, states=4096, candidates=128, timeout=10):
+def native(binary, height, rows, *, rotations=None, states=4096, candidates=128, timeout=10,
+           spacing=0):
     def geometry(points):
         return {'components': [{'exterior': {'kind': 'polygon',
                 'vertices': [dict(x=x, y=y) for x, y in points]}}]}
@@ -83,7 +108,7 @@ def native(binary, height, rows, *, rotations=None, states=4096, candidates=128,
                                  allowed_rotations=[dict(start=a, end=a)
                                                     for a in (rotations[i] if rotations else ANGLES)])
                             for i, (p, q) in enumerate(rows)])
-    options = dict(objective='open_dimension_x', max_states=states,
+    options = dict(objective='open_dimension_x', max_states=states, item_spacing=spacing,
                    max_candidates_per_item=candidates)
     request = dict(dimension='irregular', problem=problem, options=options,
                    warmups=0, repeats=1, max_states=0)
@@ -111,7 +136,7 @@ def restarts(rows, seed):
                    candidates=rng.choice((16, 32, 64, 128, 256, 512)))
 
 
-def timed_native(binary, height, rows, seed):
+def timed_native(binary, height, rows, seed, spacing=0):
     """Report only finished trials, retaining the best complete layout so far."""
     history = []
     start = time.perf_counter()
@@ -120,7 +145,8 @@ def timed_native(binary, height, rows, seed):
         if remaining <= 0:
             break
         try:
-            ms, placements, width = native(binary, height, rows, timeout=remaining, **settings)
+            ms, placements, width = native(binary, height, rows, timeout=remaining,
+                                           spacing=spacing, **settings)
         except subprocess.TimeoutExpired:
             break
         elapsed = (time.perf_counter() - start) * 1000
@@ -144,9 +170,11 @@ def timed_native(binary, height, rows, seed):
         yield f'native-{budget}', at, placements, dict(budget_ms=budget, trials=len(trials))
 
 
-def packing_solver(height, rows):
+def packing_solver(height, rows, spacing=0):
     builder = ps.InstanceBuilder()
     builder.set_objective(ps.Objective.OpenDimensionX)
+    if spacing:
+        builder.set_item_item_minimum_spacing(spacing)
     builder.add_bin_type(ps.build_rectangle(WIDTH, height), copies=1)
     for points, count in rows:
         builder.add_item_type(ps.build_shape(points), copies=count,
@@ -161,22 +189,25 @@ def packing_solver(height, rows):
     elapsed = (time.perf_counter() - start) * 1000
     solution = output.solution
     if solution.number_of_bins() != 1:
-        return elapsed, []
-    return elapsed, [(i.item_type_id, i.angle, i.bl_corner.x, i.bl_corner.y, i.mirror)
-                     for i in solution.bin(0).items]
+        return elapsed, [], {}
+    placements = [(i.item_type_id, i.angle, i.bl_corner.x, i.bl_corner.y, i.mirror)
+                  for i in solution.bin(0).items]
+    return elapsed, placements, dict(reported_width=solution.x_max(),
+                                     reported_feasible=solution.feasible())
 
 
-def sparrow(name, height, rows, seed):
+def sparrow(name, height, rows, seed, spacing=0):
     job = spyrrow.StripPackingInstance(name, height, [
         spyrrow.Item(str(i), points, count, ANGLES) for i, (points, count) in enumerate(rows)])
-    config = spyrrow.StripPackingConfig(total_computation_time=2, num_workers=1, seed=seed)
+    config = spyrrow.StripPackingConfig(total_computation_time=2, num_workers=1, seed=seed,
+                                        min_items_separation=spacing or None)
     start = time.perf_counter()
     result = job.solve(config)
     elapsed = (time.perf_counter() - start) * 1000
     return elapsed, [(int(i.id), i.rotation, *i.translation, i.reflected) for i in result.placed_items]
 
 
-def check(height, rows, placements):
+def check(height, rows, placements, diagnostics=None, spacing=0):
     if Counter(p[0] for p in placements) != {i: q for i, (_, q) in enumerate(rows)}:
         return 'incomplete', None
     polygons = []
@@ -187,12 +218,31 @@ def check(height, rows, placements):
         polygons.append(affinity.translate(part, x, y))
     stock = box(0, 0, WIDTH, height)
     index = STRtree(polygons)
+    intersections = []
+    shortfall = 0
+    outside = 0
     for i, p in enumerate(polygons):
         if not stock.covers(p):
-            return 'outside', None
-        if any(j < i and p.relate_pattern(polygons[j], 'T********') for j in index.query(p)):
-            return 'overlap', None
-    return 'valid', max(p.bounds[2] for p in polygons)
+            x0, y0, x1, y1 = p.bounds
+            outside = max(outside, -x0, -y0, x1 - WIDTH, y1 - height)
+        nearby = index.query(p, predicate='dwithin', distance=spacing) if spacing else index.query(p)
+        for j in nearby:
+            if j >= i:
+                continue
+            if p.relate_pattern(polygons[j], 'T********'):
+                intersections.append(p.intersection(polygons[j]).area)
+            if spacing:
+                shortfall = max(shortfall, spacing - p.distance(polygons[j]))
+    width = max(p.bounds[2] for p in polygons)
+    if intersections or outside or shortfall:
+        # A topological intersection may have numerically zero area. Report
+        # its magnitude without ever counting a rejected layout as feasible.
+        if diagnostics is not None:
+            diagnostics.update(overlap_pairs=len(intersections), outside_by=outside,
+                               max_overlap_area=max(intersections, default=0),
+                               spacing_shortfall=shortfall, rejected_width=width)
+        return ('overlap' if intersections else 'outside' if outside else 'spacing'), None
+    return 'valid', width
 
 
 def main():
@@ -201,31 +251,40 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--holdout', action='store_true')
     group.add_argument('--replication', action='store_true')
+    group.add_argument('--verification', action='store_true')
     parser.add_argument('--native-only', action='store_true')
+    parser.add_argument('--spacing', type=float, default=0)
     parser.add_argument('--timed', action='store_true',
                         help='also benchmark maximum states and two seconds of native restarts')
     args = parser.parse_args()
-    for name, height, rows, seed in orders(args.holdout, args.replication):
-        base = dict(case=name, quantity=sum(q for _, q in rows), height=height)
+    if not math.isfinite(args.spacing) or args.spacing < 0:
+        parser.error('spacing must be finite and nonnegative')
+    for name, height, rows, seed in orders(args.holdout, args.replication, args.verification):
+        base = dict(case=name, quantity=sum(q for _, q in rows), height=height, spacing=args.spacing)
         methods = {}
         if args.timed:
-            for method, elapsed, placements, extra in timed_native(args.binary, height, rows, seed):
-                status, width = ('timeout', None) if elapsed is None else check(height, rows, placements)
+            for method, elapsed, placements, extra in timed_native(
+                    args.binary, height, rows, seed, args.spacing):
+                status, width = (('timeout', None) if elapsed is None else
+                                 check(height, rows, placements, extra, args.spacing))
                 print(json.dumps(dict(base, method=method, ms=elapsed, status=status,
                                       width=width, **extra)), flush=True)
         else:
-            methods['native'] = lambda: native(args.binary, height, rows)[:2]
+            methods['native'] = lambda: native(args.binary, height, rows, spacing=args.spacing)[:2]
         if not args.native_only:
-            methods.update(PackingSolver=lambda: packing_solver(height, rows),
-                           Sparrow=lambda: sparrow(name, height, rows, seed))
+            methods.update(PackingSolver=lambda: packing_solver(height, rows, args.spacing),
+                           Sparrow=lambda: sparrow(name, height, rows, seed, args.spacing))
         for method, run in methods.items():
+            extra = {}
             try:
-                elapsed, placements = run()
-                status, width = check(height, rows, placements)
+                elapsed, placements, *metadata = run()
+                if metadata:
+                    extra.update(metadata[0])
+                status, width = check(height, rows, placements, extra, args.spacing)
             except (ValueError, RuntimeError, subprocess.SubprocessError) as error:
                 elapsed, status, width = None, str(error), None
             print(json.dumps(dict(base, method=method,
-                                  ms=elapsed, status=status, width=width)), flush=True)
+                                  ms=elapsed, status=status, width=width, **extra)), flush=True)
 
 
 if __name__ == '__main__':

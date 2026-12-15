@@ -280,11 +280,143 @@ pub(super) fn solve(
                 best = trial;
             }
         }
+        if let Some(trial) = sweep(problem, prepared, &options, rows, &mut work)
+            && score(&trial) < score(&best)
+            && validate_prepared(problem, prepared, &trial).is_ok()
+        {
+            best = trial;
+        }
     }
     best.construction_probes = probes;
     best.explored_states = work.spent;
     validate_prepared(problem, prepared, &best)?;
     Ok(best)
+}
+
+/// Slide the actual left and right profiles together. A step or a sloping
+/// edge can meet its neighbour between the usual bounding-box anchors.
+/// This is an optional improvement. The caller checks the original polygons.
+fn sweep(
+    problem: &IrregularProblem,
+    prepared: &PreparedProblem,
+    options: &IrregularOptions,
+    rows: &[usize],
+    work: &mut Work,
+) -> Option<IrregularSolution> {
+    let bin = &prepared.bins[0];
+    let stock = &problem.bins[0];
+    if options.objective == IrregularObjective::OpenDimensionXY
+        || prepared.total_quantity > MAX_SHEET_PARTS
+        || prepared.total_quantity > work.limit - work.spent
+        || !bin.defects.is_empty()
+        || stock.quantity == Some(0)
+        || !super::super::geometry::is_rectangle(&bin.geometry)
+        || prepared.orientations.iter().map(Vec::len).sum::<usize>() > 128
+    {
+        return None;
+    }
+    let transpose = options.objective == IrregularObjective::OpenDimensionY;
+    let axes = |x, y| if transpose { (y, x) } else { (x, y) };
+    let b = bin.geometry.bounds;
+    let margin = options.bin_spacing.max(stock.spacing);
+    let height = axes(b.width(), b.height()).1 - 2. * margin;
+    let mut widest = 0_f64;
+    let mut vertices = 0;
+    // Profile construction clips each oriented edge once per covered band.
+    // Fall back to the existing contact search on highly detailed outlines.
+    let mut profile_edges = 0;
+    for (row, group) in prepared.orientations.iter().enumerate() {
+        for v in group {
+            let b = v.geometry.bounds;
+            widest = widest.max(axes(b.width(), b.height()).0);
+        }
+        let shape = &prepared.demands[row];
+        if shape.circle.is_some() || shape.geometry.0.len() != 1 {
+            return None;
+        }
+        profile_edges += shape.geometry.0[0].exterior().0.len() * group.len();
+        vertices += shape.geometry.coords_count() * problem.demands[row].quantity;
+    }
+    if height <= 0. || vertices > MAX_TOTAL_VERTICES || profile_edges > 8192 {
+        return None;
+    }
+    let mut front = profile::Sweep::new(
+        rows.len(),
+        height,
+        widest,
+        options.item_spacing,
+        options.max_candidates_per_item,
+    )?;
+    let mut probes = 0;
+    for (row, group) in prepared.orientations.iter().enumerate() {
+        for (angle, v) in group.iter().enumerate() {
+            let lo = v.geometry.bounds.min();
+            let outline: Vec<_> = v.geometry.geometry.0[0]
+                .exterior()
+                .coords_iter()
+                .map(|p| axes(p.x - lo.x, p.y - lo.y))
+                .collect();
+            front.add(row, angle, &outline);
+        }
+        let per_copy = front.probes(row);
+        if per_copy == 0 {
+            return None;
+        }
+        probes += per_copy * problem.demands[row].quantity;
+        if probes > work.limit - work.spent {
+            return None;
+        }
+    }
+    let mut best = None;
+    let mut shortest = axes(b.width(), b.height()).0;
+    // Try a balanced sweep, a tight local fit, then a strong length bias.
+    for penalty in [4, 0, 32] {
+        if probes > work.limit - work.spent {
+            break;
+        }
+        work.spent += probes;
+        front.reset();
+        let mut state = State::new(problem);
+        state.usage[0] = 1;
+        let mut placements = Vec::with_capacity(prepared.total_quantity);
+        for &row in rows {
+            for _ in 0..problem.demands[row].quantity {
+                let (angle, u, v) = front.place(row, penalty)?;
+                let oriented = &prepared.orientations[row][angle];
+                let lo = oriented.geometry.bounds.min();
+                let (dx, dy) = axes(u, v);
+                let x = b.min().x + margin + dx - lo.x;
+                let y = b.min().y + margin + dy - lo.y;
+                let placement = IrregularPlacement {
+                    demand_index: row,
+                    x,
+                    y,
+                    rotation_degrees: oriented.angle,
+                    mirrored: oriented.mirrored,
+                };
+                let geometry = Rc::new(transform(&oriented.geometry, 0., false, x, y));
+                placements.push(Placed { placement, geometry });
+                state.counts[row] += 1;
+            }
+        }
+        state.layouts.push(OpenBin { source: 0, placements });
+        let mut trial = finish(
+            problem,
+            prepared,
+            options.clone(),
+            state,
+            Work { spent: work.spent, limit: work.limit, omitted: true },
+            0,
+        );
+        trial.algorithm = ALGORITHM.into();
+        let layout = &trial.layouts[0];
+        let length = axes(layout.used_width, layout.used_height).0;
+        if length <= shortest {
+            shortest = length;
+            best = Some(trial);
+        }
+    }
+    best
 }
 
 fn build(

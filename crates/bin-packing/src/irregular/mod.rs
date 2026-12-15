@@ -198,6 +198,27 @@ mod tests {
     }
 
     #[test]
+    fn large_strip_profiles_interlock_off_origin_parts_in_both_directions() {
+        let mut row = fixed_demand(polygon(&[(5., -2.), (13., -2.), (5., 6.)]), 80);
+        row.allowed_rotations.push(RotationRange2D { start: 180., end: 180. });
+        for (objective, w, h) in [
+            (IrregularObjective::OpenDimensionX, 200., 32.),
+            (IrregularObjective::OpenDimensionY, 32., 200.),
+        ] {
+            let problem =
+                IrregularProblem { bins: vec![bin(rectangle(w, h))], demands: vec![row.clone()] };
+            let options = IrregularOptions { objective, max_states: 200_000, ..Default::default() };
+            let result = assert_valid(&problem, options.clone());
+            assert!(result.feasible && result.explored_states <= options.max_states);
+            let layout = &result.layouts[0];
+            assert_eq!(layout.used_width * layout.used_height, 80. * 32.);
+            let spaced = assert_valid(&problem, IrregularOptions { item_spacing: 0.5, ..options });
+            assert!(spaced.feasible);
+            assert!(spaced.layouts[0].used_width * spaced.layouts[0].used_height > 80. * 32.);
+        }
+    }
+
+    #[test]
     fn large_orders_keep_finite_stock_cost_and_profit_priorities() {
         let mut low = bin(rectangle(8., 8.));
         low.quantity = Some(1);
