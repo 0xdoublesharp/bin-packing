@@ -4,7 +4,10 @@ Build the release packingsolver_compare example. Run this script with that
 binary and Python 3.12 with shapely==2.2.0, packingsolver==0.1.1438 and
 spyrrow==0.10.0. Use --holdout only after freezing the solver. The two-second
 solver limits are soft, and the native solver uses a probe budget. Timings
-exclude adapters, serialization and independent readback.
+exclude adapters, serialization and independent readback. With --timed, the
+native restart budget also pays for process startup and JSON round trips.
+Readback stays outside the budget. Use --replication --timed to reproduce
+the two-second comparison.
 """
 import argparse
 from collections import Counter
@@ -70,25 +73,75 @@ def orders(holdout, replication):
             yield f'{family}-{seed}', height, rows, seed
 
 
-def native(binary, height, rows):
+def native(binary, height, rows, *, rotations=None, states=4096, candidates=128, timeout=10):
     def geometry(points):
         return {'components': [{'exterior': {'kind': 'polygon',
                 'vertices': [dict(x=x, y=y) for x, y in points]}}]}
     stock = geometry([(0, 0), (WIDTH, 0), (WIDTH, height), (0, height)])
     problem = dict(bins=[dict(name='strip', shape=stock, quantity=1)],
                    demands=[dict(name=str(i), shape=geometry(p), quantity=q,
-                                 allowed_rotations=[dict(start=a, end=a) for a in ANGLES])
+                                 allowed_rotations=[dict(start=a, end=a)
+                                                    for a in (rotations[i] if rotations else ANGLES)])
                             for i, (p, q) in enumerate(rows)])
-    request = dict(dimension='irregular', problem=problem, options=dict(objective='open_dimension_x'),
+    options = dict(objective='open_dimension_x', max_states=states,
+                   max_candidates_per_item=candidates)
+    request = dict(dimension='irregular', problem=problem, options=options,
                    warmups=0, repeats=1, max_states=0)
     output = json.loads(subprocess.check_output([binary, '--strip'], input=json.dumps(request),
-                                                text=True, timeout=10))
+                                                text=True, timeout=timeout))
     if not output['release_build']:
         raise ValueError('use a release binary')
     variant, = output['variants']
+    result = variant['result']
+    if not result['feasible'] or len(result['layouts']) != 1:
+        return variant['median_ns'] / 1e6, [], math.inf
     return variant['median_ns'] / 1e6, [
         (p['demand_index'], p['rotation_degrees'], p['x'], p['y'], p['mirrored'])
-        for layout in variant['result']['layouts'] for p in layout['placements']]
+        for p in result['layouts'][0]['placements']], result['layouts'][0]['used_width']
+
+
+def restarts(rows, seed):
+    """Keep the original run, try the full state cap, then vary legal rotations."""
+    yield {}
+    yield dict(states=200_000)
+    rng = random.Random(seed)
+    while True:
+        rotations = [rng.sample(ANGLES, rng.randint(1, 3)) for _ in rows]
+        yield dict(rotations=rotations, states=200_000,
+                   candidates=rng.choice((16, 32, 64, 128, 256, 512)))
+
+
+def timed_native(binary, height, rows, seed):
+    """Report only finished trials, retaining the best complete layout so far."""
+    history = []
+    start = time.perf_counter()
+    for settings in restarts(rows, seed):
+        remaining = 2 - (time.perf_counter() - start)
+        if remaining <= 0:
+            break
+        try:
+            ms, placements, width = native(binary, height, rows, timeout=remaining, **settings)
+        except subprocess.TimeoutExpired:
+            break
+        elapsed = (time.perf_counter() - start) * 1000
+        if elapsed > 2000:
+            break
+        history.append((elapsed, ms, placements, width))
+    # Select by the library's objective alone, then independently validate each
+    # reported layout. Never consult GEOS to guide the search or hide failures.
+    for method, trials in [('native', history[:1]), ('native-max', history[1:2])]:
+        if trials:
+            _, ms, placements, _ = trials[0]
+            yield method, ms, placements, {}
+        else:
+            yield method, None, [], {}
+    for budget in (100, 250, 500, 1000, 2000):
+        trials = [trial for trial in history if trial[0] <= budget]
+        if trials:
+            at, _, placements, _ = min(trials, key=lambda trial: trial[3])
+        else:
+            at, placements = None, []
+        yield f'native-{budget}', at, placements, dict(budget_ms=budget, trials=len(trials))
 
 
 def packing_solver(height, rows):
@@ -149,9 +202,19 @@ def main():
     group.add_argument('--holdout', action='store_true')
     group.add_argument('--replication', action='store_true')
     parser.add_argument('--native-only', action='store_true')
+    parser.add_argument('--timed', action='store_true',
+                        help='also benchmark maximum states and two seconds of native restarts')
     args = parser.parse_args()
     for name, height, rows, seed in orders(args.holdout, args.replication):
-        methods = {'native': lambda: native(args.binary, height, rows)}
+        base = dict(case=name, quantity=sum(q for _, q in rows), height=height)
+        methods = {}
+        if args.timed:
+            for method, elapsed, placements, extra in timed_native(args.binary, height, rows, seed):
+                status, width = ('timeout', None) if elapsed is None else check(height, rows, placements)
+                print(json.dumps(dict(base, method=method, ms=elapsed, status=status,
+                                      width=width, **extra)), flush=True)
+        else:
+            methods['native'] = lambda: native(args.binary, height, rows)[:2]
         if not args.native_only:
             methods.update(PackingSolver=lambda: packing_solver(height, rows),
                            Sparrow=lambda: sparrow(name, height, rows, seed))
@@ -161,7 +224,7 @@ def main():
                 status, width = check(height, rows, placements)
             except (ValueError, RuntimeError, subprocess.SubprocessError) as error:
                 elapsed, status, width = None, str(error), None
-            print(json.dumps(dict(case=name, quantity=sum(q for _, q in rows), method=method,
+            print(json.dumps(dict(base, method=method,
                                   ms=elapsed, status=status, width=width)), flush=True)
 
 
