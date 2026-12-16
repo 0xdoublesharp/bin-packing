@@ -8,7 +8,8 @@ exclude adapters, serialization and independent readback. With --timed, the
 native restart budget also pays for process startup and JSON round trips.
 Readback stays outside the budget. Use --replication --timed to reproduce
 the two-second comparison. --verification uses five new families and five
-rows per order. --spacing applies the same minimum gap to every solver.
+rows per order. --challenge --max-states 200000 compares a single high-effort
+solve on mixed orders. --spacing applies the same minimum gap to every solver.
 The strict check reports even floating-point contact discrepancies. Use
 max_overlap_area and spacing_shortfall to distinguish their magnitude.
 """
@@ -71,7 +72,23 @@ def shape(family, w, h):
     raise ValueError(family)
 
 
-def orders(holdout, replication, verification=False):
+def orders(holdout, replication, verification=False, challenge=False):
+    if challenge:
+        # Different quantities and a broader mix of outlines. Include
+        # translated sources to exercise rotation about the drawing origin.
+        families = ['angle', 'dogleg', 'tee', 'bevel', 'wedge', 'flange', 'plate',
+                    'taper', 'step', 'rail', 'gusset', 'cleat', 'stair', 'ramp']
+        for seed in (3571, 6947):
+            rng = random.Random(seed)
+            for index in range(6):
+                height = rng.randint(87, 160)
+                rows = []
+                for family in rng.sample(families, 6):
+                    dx, dy = rng.randint(-20, 20), rng.randint(-20, 20)
+                    outline = shape(family, rng.randint(11, 39), rng.randint(10, 34))
+                    rows.append(([(x + dx, y + dy) for x, y in outline], rng.randint(11, 22)))
+                yield f'challenge-{seed}-{index}', height, rows, seed
+        return
     if verification:
         families = ['dogleg', 'tee', 'stair', 'wedge', 'bevel']
         for seed in (1093, 2027):
@@ -252,14 +269,21 @@ def main():
     group.add_argument('--holdout', action='store_true')
     group.add_argument('--replication', action='store_true')
     group.add_argument('--verification', action='store_true')
+    group.add_argument('--challenge', action='store_true')
     parser.add_argument('--native-only', action='store_true')
     parser.add_argument('--spacing', type=float, default=0)
-    parser.add_argument('--timed', action='store_true',
+    effort = parser.add_mutually_exclusive_group()
+    effort.add_argument('--max-states', type=int, default=4096,
+                        help='improvement probes in a single native solve (default 4096)')
+    effort.add_argument('--timed', action='store_true',
                         help='also benchmark maximum states and two seconds of native restarts')
     args = parser.parse_args()
     if not math.isfinite(args.spacing) or args.spacing < 0:
         parser.error('spacing must be finite and nonnegative')
-    for name, height, rows, seed in orders(args.holdout, args.replication, args.verification):
+    if not 0 <= args.max_states <= 200000:
+        parser.error('max-states must be between 0 and 200000')
+    for name, height, rows, seed in orders(args.holdout, args.replication, args.verification,
+                                          args.challenge):
         base = dict(case=name, quantity=sum(q for _, q in rows), height=height, spacing=args.spacing)
         methods = {}
         if args.timed:
@@ -270,12 +294,13 @@ def main():
                 print(json.dumps(dict(base, method=method, ms=elapsed, status=status,
                                       width=width, **extra)), flush=True)
         else:
-            methods['native'] = lambda: native(args.binary, height, rows, spacing=args.spacing)[:2]
+            methods['native'] = lambda: native(args.binary, height, rows,
+                                                states=args.max_states, spacing=args.spacing)[:2]
         if not args.native_only:
             methods.update(PackingSolver=lambda: packing_solver(height, rows, args.spacing),
                            Sparrow=lambda: sparrow(name, height, rows, seed, args.spacing))
         for method, run in methods.items():
-            extra = {}
+            extra = dict(max_states=args.max_states) if method == 'native' else {}
             try:
                 elapsed, placements, *metadata = run()
                 if metadata:

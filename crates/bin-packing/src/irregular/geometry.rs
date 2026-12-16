@@ -3,7 +3,7 @@
 use std::f64::consts::TAU;
 
 use geo::algorithm::buffer::{BufferStyle, LineJoin};
-use geo::coordinate_position::CoordPos;
+use geo::coordinate_position::{CoordPos, CoordinatePosition};
 use geo::dimensions::Dimensions;
 use geo::line_intersection::{LineIntersection, line_intersection};
 use geo::{
@@ -137,6 +137,31 @@ mod intersection_tests {
             "too small for the coordinate scale; rescale or increase tolerance",
         );
         assert!(prepare_shape(&shape, &IrregularOptions::default(), Role::Item).is_ok());
+    }
+
+    #[test]
+    fn corner_rejection_agrees_with_topology_for_concave_and_shared_edges() {
+        let outline = [(0., 0.), (5., 0.), (5., 1.), (2., 1.), (2., 4.), (0., 4.)];
+        let shape = Shape2D {
+            components: vec![super::super::Polygon2D {
+                exterior: Contour2D::Polygon {
+                    vertices: outline.map(|(x, y)| point(x, y)).to_vec(),
+                },
+                holes: vec![],
+            }],
+        };
+        let left = prepare_shape(&shape, &IrregularOptions::default(), Role::Item).expect("elbow");
+        for angle in [0., 90., 180., 270.] {
+            for x in -5..=5 {
+                for y in -5..=5 {
+                    let right = transform(&left, angle, false, f64::from(x), f64::from(y));
+                    let relation = left.geometry.relate(&right.geometry);
+                    let expected = relation.get(CoordPos::Inside, CoordPos::Inside)
+                        == Dimensions::TwoDimensional;
+                    assert_eq!(overlaps(&left, &right, 0.), expected, "{angle} at {x},{y}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1181,6 +1206,20 @@ pub(super) fn overlaps(first: &PreparedShape, second: &PreparedShape, spacing: f
         }
         let corner = |x, y| Circle { center: Point2D { x, y }, radius: 0.0 };
         return !circles_clear(corner(x0, y0), corner(x1, y1), spacing, false);
+    }
+    // Most rejected strip probes put a corner strictly inside another part.
+    // A single such witness proves interior overlap for valid polygons. Keep
+    // boundary contacts, crossing edges and holes on the full topology path.
+    if let ([p], [q]) = (first.geometry.0.as_slice(), second.geometry.0.as_slice())
+        && p.exterior().0.len() <= 32
+        && q.exterior().0.len() <= 32
+        && p.interiors().is_empty()
+        && q.interiors().is_empty()
+        && (p == q
+            || p.exterior().0.iter().any(|c| q.coordinate_position(c) == CoordPos::Inside)
+            || q.exterior().0.iter().any(|c| p.coordinate_position(c) == CoordPos::Inside))
+    {
+        return true;
     }
     if first.geometry.relate(&second.geometry).get(CoordPos::Inside, CoordPos::Inside)
         == Dimensions::TwoDimensional

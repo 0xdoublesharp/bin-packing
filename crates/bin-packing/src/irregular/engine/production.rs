@@ -286,11 +286,140 @@ pub(super) fn solve(
         {
             best = trial;
         }
+        if let Some(mut trial) = compact(problem, prepared, &best, &mut work)
+            && score(&trial) < score(&best)
+        {
+            trial.construction_probes = probes;
+            if validate_prepared(problem, prepared, &trial).is_ok() {
+                return Ok(trial);
+            }
+        }
     }
     best.construction_probes = probes;
     best.explored_states = work.spent;
     validate_prepared(problem, prepared, &best)?;
     Ok(best)
+}
+
+/// Refine a complete incumbent only. Convert physical translations to the
+/// strip's local frame and keep a source mapping for every legal orientation.
+fn compact(
+    problem: &IrregularProblem,
+    prepared: &PreparedProblem,
+    best: &IrregularSolution,
+    work: &mut Work,
+) -> Option<IrregularSolution> {
+    let options = &best.options;
+    let stock = &prepared.bins[0];
+    let count = prepared.total_quantity;
+    // Each move scans all insertion slots. Keep default construction cheap
+    // and cap the number of full passes even for a very large state budget.
+    let moves = (work.limit - work.spent).min(work.limit / count).min(count * 14);
+    if !best.feasible
+        || count > insertion::MAX_RELOCATION
+        || moves < count
+        || options.objective == IrregularObjective::OpenDimensionXY
+        || !stock.defects.is_empty()
+        || !super::super::geometry::is_rectangle(&stock.geometry)
+        || prepared.orientations.iter().map(Vec::len).sum::<usize>() > 32
+    {
+        return None;
+    }
+    let transpose = options.objective == IrregularObjective::OpenDimensionY;
+    let axes = |x, y| if transpose { (y, x) } else { (x, y) };
+    let b = stock.geometry.bounds;
+    let margin = options.bin_spacing.max(problem.bins[0].spacing);
+    let height = axes(b.width(), b.height()).1 - 2. * margin;
+    // Stack contacts undergo independent additions and subtractions when
+    // mapped back to drawing coordinates. Reserve rounding room for those
+    // operations on both axes. Exact zero-gap contacts must remain possible.
+    let mut gap = options.item_spacing;
+    if gap > 0. {
+        gap +=
+            64. * f64::EPSILON * (b.min().x.abs() + b.min().y.abs() + b.width() + b.height() + gap);
+    }
+    let mut pieces = Vec::new();
+    let mut variants = Vec::new();
+    for (row, group) in prepared.orientations.iter().enumerate() {
+        for v in group {
+            let shape = &v.geometry;
+            if shape.circle.is_some()
+                || shape.geometry.0.len() != 1
+                || shape.geometry.coords_count() > 64
+            {
+                return None;
+            }
+            let lo = shape.bounds.min();
+            let outline = shape.geometry.0[0]
+                .exterior()
+                .coords_iter()
+                .map(|p| axes(p.x - lo.x, p.y - lo.y))
+                .collect::<Vec<_>>();
+            pieces.push(insertion::Piece::new(row, &outline, gap));
+            variants.push((row, v));
+        }
+    }
+    let mut seed = Vec::with_capacity(count);
+    for p in &best.layouts[0].placements {
+        let variant = variants.iter().position(|&(row, v)| {
+            row == p.demand_index && v.angle == p.rotation_degrees && v.mirrored == p.mirrored
+        })?;
+        let lo = variants[variant].1.geometry.bounds.min();
+        let (x, y) = axes(p.x + lo.x - b.min().x - margin, p.y + lo.y - b.min().y - margin);
+        seed.push(insertion::Position { variant, x, y });
+    }
+    let improved =
+        insertion::relocate(&pieces, &seed, height, gap, options.max_candidates_per_item, moves)?;
+    work.spent += moves;
+    let steps = improved.into_iter().map(|s| {
+        let (row, oriented) = variants[s.variant];
+        (row, oriented, s.x, s.y)
+    });
+    Some(reconstruct(problem, prepared, options, work, steps))
+}
+
+// Both front sweeps and relocations use strip-local bounding-box origins.
+// Convert to physical source transforms before validation and comparison.
+fn reconstruct<'a>(
+    problem: &IrregularProblem,
+    prepared: &PreparedProblem,
+    options: &IrregularOptions,
+    work: &Work,
+    steps: impl IntoIterator<Item = (usize, &'a Oriented, f64, f64)>,
+) -> IrregularSolution {
+    let b = prepared.bins[0].geometry.bounds;
+    let margin = options.bin_spacing.max(problem.bins[0].spacing);
+    let mut state = State::new(problem);
+    state.usage[0] = 1;
+    let mut placements = Vec::with_capacity(prepared.total_quantity);
+    for (row, oriented, u, v) in steps {
+        let lo = oriented.geometry.bounds.min();
+        let (dx, dy) =
+            if options.objective == IrregularObjective::OpenDimensionY { (v, u) } else { (u, v) };
+        let x = b.min().x + margin + dx - lo.x;
+        let y = b.min().y + margin + dy - lo.y;
+        let placement = IrregularPlacement {
+            demand_index: row,
+            x,
+            y,
+            rotation_degrees: oriented.angle,
+            mirrored: oriented.mirrored,
+        };
+        let geometry = Rc::new(transform(&oriented.geometry, 0., false, x, y));
+        placements.push(Placed { placement, geometry });
+        state.counts[row] += 1;
+    }
+    state.layouts.push(OpenBin { source: 0, placements });
+    let mut trial = finish(
+        problem,
+        prepared,
+        options.clone(),
+        state,
+        Work { spent: work.spent, limit: work.limit, omitted: true },
+        0,
+    );
+    trial.algorithm = ALGORITHM.into();
+    trial
 }
 
 /// Slide the actual left and right profiles together. A step or a sloping
@@ -376,39 +505,14 @@ fn sweep(
         }
         work.spent += probes;
         front.reset();
-        let mut state = State::new(problem);
-        state.usage[0] = 1;
-        let mut placements = Vec::with_capacity(prepared.total_quantity);
+        let mut steps = Vec::with_capacity(prepared.total_quantity);
         for &row in rows {
             for _ in 0..problem.demands[row].quantity {
                 let (angle, u, v) = front.place(row, penalty)?;
-                let oriented = &prepared.orientations[row][angle];
-                let lo = oriented.geometry.bounds.min();
-                let (dx, dy) = axes(u, v);
-                let x = b.min().x + margin + dx - lo.x;
-                let y = b.min().y + margin + dy - lo.y;
-                let placement = IrregularPlacement {
-                    demand_index: row,
-                    x,
-                    y,
-                    rotation_degrees: oriented.angle,
-                    mirrored: oriented.mirrored,
-                };
-                let geometry = Rc::new(transform(&oriented.geometry, 0., false, x, y));
-                placements.push(Placed { placement, geometry });
-                state.counts[row] += 1;
+                steps.push((row, &prepared.orientations[row][angle], u, v));
             }
         }
-        state.layouts.push(OpenBin { source: 0, placements });
-        let mut trial = finish(
-            problem,
-            prepared,
-            options.clone(),
-            state,
-            Work { spent: work.spent, limit: work.limit, omitted: true },
-            0,
-        );
-        trial.algorithm = ALGORITHM.into();
+        let trial = reconstruct(problem, prepared, options, work, steps);
         let layout = &trial.layouts[0];
         let length = axes(layout.used_width, layout.used_height).0;
         if length <= shortest {

@@ -30,6 +30,7 @@ class ReadbackTests(unittest.TestCase):
     def test_shared_edge_and_requested_clearance(self):
         self.assertEqual(self.pair(2)[0], ('valid', 4))
         self.assertEqual(self.pair(2.5, 0.5)[0], ('valid', 4.5))
+        self.assertEqual(self.pair(2.5 - 2 ** -48, 0.5)[0], ('spacing', None))
         result, details = self.pair(2.25, 0.5)
         self.assertEqual(result, ('spacing', None))
         self.assertEqual(details['spacing_shortfall'], 0.25)
@@ -44,6 +45,15 @@ class ReadbackTests(unittest.TestCase):
 
 
 class TimedSearchTests(unittest.TestCase):
+    def test_challenge_orders_are_reproducible_and_use_the_large_order_solver(self):
+        cases = list(MODULE.orders(False, False, challenge=True))
+        self.assertEqual(cases, list(MODULE.orders(False, False, challenge=True)))
+        self.assertEqual(len({name for name, *_ in cases}), 12)
+        for _, _, rows, _ in cases:
+            self.assertEqual(len(rows), 6)
+            self.assertGreater(sum(count for _, count in rows), 64)
+            self.assertTrue(any(min(x for x, _ in points) != 0 for points, _ in rows))
+
     def test_only_completed_improvements_count(self):
         # The best result arrives too late. A worse second trial must not
         # replace the baseline, even though it used the full state allowance.

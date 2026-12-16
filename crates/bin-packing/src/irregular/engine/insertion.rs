@@ -9,9 +9,10 @@ use super::profile::Step;
 // poses. Keep both the cache and the number of edge tests bounded, even
 // when a caller supplies detailed outlines or many allowed angles.
 const MAX_PIECES: usize = 20;
+pub(super) const MAX_RELOCATION: usize = 128;
 const MAX_POSES: usize = 256;
 const MAX_VERTICES: usize = 1200;
-// A path crosses at most 20 items. Each separation is bounded above
+// A path crosses at most 128 items. Each separation is bounded above
 // by one width plus the gap (at most 2^19 ticks), so an absent edge can
 // never contribute to a longest path. EMPTY marks a cache miss only.
 const EMPTY: i64 = i64::MIN;
@@ -207,16 +208,23 @@ struct Graph<'a> {
 impl Graph<'_> {
     /// Signed horizontal offset that moves b entirely past a. For concave
     /// parts this intentionally ignores any earlier, disconnected pockets.
+    #[inline]
     fn distance(&mut self, a: usize, b: usize) -> i64 {
         let key = a * self.poses.len() + b;
         if self.cache[key] != EMPTY {
             return self.cache[key];
         }
+        let offset = self.offset(a, b);
+        self.cache[key] = offset;
+        offset
+    }
+
+    fn offset(&self, a: usize, b: usize) -> i64 {
         let (p, q) = (self.poses[a], self.poses[b]);
         let (left, right) = (&self.pieces[p.variant], &self.pieces[q.variant]);
         let dy = p.y - q.y;
         let g = self.gap;
-        let offset = if dy + left.h + g <= 0. || right.h + g <= dy {
+        if dy + left.h + g <= 0. || right.h + g <= dy {
             SEPARATE
         } else {
             let x = if g == 0. {
@@ -230,9 +238,7 @@ impl Graph<'_> {
             } else {
                 p.width + (g / self.tick).ceil() as i64
             }
-        };
-        self.cache[key] = offset;
-        offset
+        }
     }
 
     /// Longest paths in topological order. The dual recurrence gives the
@@ -263,7 +269,7 @@ impl Graph<'_> {
     fn insert(&mut self, order: &mut Vec<usize>, row: usize, random: &mut u64) -> i64 {
         let bound = self.bounds(order);
         let mut best = (i64::MAX, i64::MAX, u64::MAX, 0, 0);
-        let mut suffix = [0; MAX_PIECES + 1];
+        let mut suffix = [0; MAX_RELOCATION + 1];
         for j in 0..self.by_row[row].len() {
             let pose = self.by_row[row][j];
             suffix[order.len()] = self.poses[pose].width;
@@ -287,16 +293,145 @@ impl Graph<'_> {
     }
 }
 
-#[derive(Default)]
 struct Bounds {
-    left: [i64; MAX_PIECES],
-    right: [i64; MAX_PIECES],
+    left: [i64; MAX_RELOCATION],
+    right: [i64; MAX_RELOCATION],
     width: i64,
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Self { left: [0; MAX_RELOCATION], right: [0; MAX_RELOCATION], width: 0 }
+    }
 }
 
 fn next(state: &mut u64) -> u64 {
     *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
     *state
+}
+
+/// Reposition copies on a long strip without constructing the Cartesian
+/// product of inventories. Reserve all starting poses first. Wall, stack and
+/// opposite-wall contacts share the remaining space in a bounded cache.
+pub(super) fn relocate(
+    pieces: &[Piece],
+    seed: &[Position],
+    height: f64,
+    gap: f64,
+    limit: usize,
+    moves: usize,
+) -> Option<Vec<Position>> {
+    if seed.is_empty() || seed.len() > MAX_RELOCATION || pieces.len() > 32 || moves == 0 {
+        return None;
+    }
+    let scale = pieces.iter().map(|p| p.w).fold(height, f64::max).max(gap);
+    let tick = super::strip_tick(scale, 18)?;
+    let mut graph = Graph {
+        pieces,
+        poses: Vec::new(),
+        by_row: vec![Vec::new(); pieces.iter().map(|p| p.row).max()? + 1],
+        cache: Vec::new(),
+        tick,
+        gap,
+    };
+    // At most 3.125 MiB of offsets and 4096² edge comparisons. Do not let
+    // extra orientations displace legal positions from the incumbent.
+    let mut edges = 0;
+    let mut ys = vec![Vec::new(); pieces.len()];
+    let mut add = |v: usize, y: f64| {
+        let p = &pieces[v];
+        if let Some(&(_, id)) = ys[v].iter().find(|&&(at, _)| at == y) {
+            return Some(id);
+        }
+        if ys[v].len() >= limit
+            || graph.poses.len() >= 640
+            || edges + p.edges.len() > 4096
+            || y < 0.
+            || y + p.h > height
+        {
+            return None;
+        }
+        let id = graph.poses.len();
+        edges += p.edges.len();
+        ys[v].push((y, id));
+        graph.poses.push(Pose { variant: v, y, width: (p.w / tick).ceil() as i64 });
+        graph.by_row[p.row].push(id);
+        Some(id)
+    };
+    let mut order = Vec::with_capacity(seed.len());
+    for p in seed {
+        order.push(add(p.variant, p.y)?);
+    }
+    for (v, p) in pieces.iter().enumerate() {
+        add(v, 0.);
+        add(v, height - p.h);
+    }
+    for other in pieces {
+        for (v, p) in pieces.iter().enumerate() {
+            add(v, other.h + gap);
+            add(v, height - p.h - other.h - gap);
+        }
+    }
+    // Fill in the middle of the strip, including contacts inside the seed.
+    for other in seed {
+        for (v, p) in pieces.iter().enumerate() {
+            add(v, other.y + pieces[other.variant].h + gap);
+            add(v, other.y - p.h - gap);
+        }
+    }
+    graph.cache = vec![EMPTY; graph.poses.len().pow(2)];
+    let mut random = 0x2876ca15;
+    let mut best = graph.bounds(&order).width;
+    let mut winner = order.clone();
+    let mut spent = 0;
+    while spent < moves {
+        let step = spent;
+        spent += 1;
+        if step > 0 && step.is_multiple_of(2 * seed.len()) {
+            order.clone_from(&winner);
+        }
+        // Removing a part on a longest path can immediately reduce width.
+        // Occasionally move a different one to free up a new pocket.
+        let mut at = (next(&mut random) >> 32) as usize % order.len();
+        if !step.is_multiple_of(3) {
+            let bounds = graph.bounds(&order);
+            at = (0..order.len())
+                .map(|i| (at + i) % order.len())
+                .find(|&i| bounds.left[i] + bounds.right[i] == bounds.width)?;
+        }
+        let pose = order.remove(at);
+        let row = pieces[graph.poses[pose].variant].row;
+        if step % 17 == 16 && step < 5 * seed.len() {
+            let choices = &graph.by_row[row];
+            let replacement = choices[(next(&mut random) >> 32) as usize % choices.len()];
+            order.insert(at, replacement);
+            continue;
+        }
+        // Later passes remove a small group before restoring it. This lets
+        // two or more blocking parts exchange places across a tight channel.
+        if spent < moves && step >= 5 * seed.len() && step.is_multiple_of(7) && order.len() >= 3 {
+            let removed = order.remove((next(&mut random) >> 32) as usize % order.len());
+            let other_row = pieces[graph.poses[removed].variant].row;
+            graph.insert(&mut order, other_row, &mut random);
+            spent += 1;
+        }
+        let width = graph.insert(&mut order, row, &mut random);
+        if width < best {
+            best = width;
+            winner.clone_from(&order);
+        }
+    }
+    let bounds = graph.bounds(&winner);
+    Some(
+        winner
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let p = graph.poses[k];
+                Position { variant: p.variant, x: bounds.left[i] as f64 * tick, y: p.y }
+            })
+            .collect(),
+    )
 }
 
 /// Keep wall and stack heights in the original units. Rounding the stock
@@ -623,6 +758,29 @@ mod tests {
                 assert_eq!(graph.bounds(&order).width, optimum);
             }
         }
+    }
+
+    #[test]
+    fn relocation_keeps_clearance_and_respects_pose_and_order_limits() {
+        let square = [(0., 0.), (1., 0.), (1., 1.), (0., 1.), (0., 0.)];
+        let pieces = [Piece::new(0, &square, 0.5)];
+        let seed = (0..MAX_RELOCATION)
+            .map(|i| Position { variant: 0, x: i as f64 * 1.5, y: 0. })
+            .collect::<Vec<_>>();
+        let run = |path: &[Position], limit| relocate(&pieces, path, 2.5, 0.5, limit, 128);
+        let result = run(&seed, 2).expect("second row is reachable");
+        assert_eq!(result.len(), MAX_RELOCATION);
+        assert!(result.iter().any(|p| p.y == 1.5));
+        assert!(result.iter().all(|p| p.x < seed.last().expect("nonempty").x));
+        for (i, p) in result.iter().enumerate() {
+            assert!(p.variant == 0 && (p.y == 0. || p.y == 1.5));
+            for other in &result[..i] {
+                assert!(p.y != other.y || (p.x - other.x).abs() >= 1.5);
+            }
+        }
+        assert!(run(&result, 1).is_none(), "never evict a seed pose");
+        assert!(run(&[], 2).is_none());
+        assert!(run(&[seed[0]; MAX_RELOCATION + 1], 2).is_none());
     }
 
     #[test]
