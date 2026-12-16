@@ -12,6 +12,22 @@ rows per order. --challenge --max-states 200000 compares a single high-effort
 solve on mixed orders. --spacing applies the same minimum gap to every solver.
 The strict check reports even floating-point contact discrepancies. Use
 max_overlap_area and spacing_shortfall to distinguish their magnitude.
+
+Reproduce the README comparison from the repository root with the dependencies
+above. Substitute the actual target directory if Cargo uses a custom one.
+
+    cargo build --locked --release -p bin-packing --example packingsolver_compare
+    binary=target/release/examples/packingsolver_compare
+    for suite in --replication --verification --challenge; do
+        python3 scripts/compare-production-nesting.py "$binary" "$suite" --max-states 200000
+        python3 scripts/compare-production-nesting.py "$binary" "$suite" --max-states 200000 --native-only
+        python3 scripts/compare-production-nesting.py "$binary" "$suite" --max-states 200000 --native-only
+        python3 scripts/compare-production-nesting.py "$binary" "$suite" --timed --native-only
+    done
+
+Group by suite and case. Use only paired valid layouts. Compare sums of
+height * width and medians of per-case median solve times. For native-2000,
+ms marks the winning trial's completion, not the whole restart budget.
 """
 import argparse
 from collections import Counter
