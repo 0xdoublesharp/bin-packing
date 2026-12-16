@@ -1,11 +1,9 @@
 # Publishing
 
-1. Update coverage and run `python3 -B scripts/release_graphics.py --refresh` on the measurement host. Commit the SVGs only.
-2. Verify [CI](../.github/workflows/checks.yml) and [Lean](../.github/workflows/proofs.yml) on `main`. Dispatch proofs manually if skipped.
-3. Push `vMAJOR.MINOR.PATCH` or run [Release](../.github/workflows/ci.yml) on that tag. Both publish to crates.io, npm, and GitHub. Release reruns CI, reuses tested Linux x64, loader, and WASM artifacts, and builds five more targets.
-4. Verify the tag, registry versions, exact native dependencies, and docs.rs before rehearsing Cut Planning. Retry missing uploads from the same build. Published corrections need a new version.
+1. Match the versions in the workspace, both Cargo lockfiles, and both npm manifests. Measure [coverage](../scripts/check-coverage.py) and update the README badge.
+2. Run `python3 -B scripts/release_graphics.py --refresh` on the measurement host. Check totals against the README. Commit both SVGs. Verify with `--check-release vMAJOR.MINOR.PATCH`.
+3. Check [CI](../.github/workflows/checks.yml), coverage, and [Lean](../.github/workflows/proofs.yml) on the exact main commit. Dispatch skipped workflows.
+4. Push its stable tag. [Release](../.github/workflows/ci.yml) tests and publishes the crate, six native packages, Node wrapper, WASM, and GitHub release.
+5. Verify registry versions, native dependency pins, provenance, and docs.rs before testing Cut Planning. Retry only missing uploads. Published corrections need a new version.
 
-## Trusted publishing
-
-Use GitHub OIDC for `0xdoublesharp/bin-packing`, `ci.yml`, blank environment, `id-token: write`. Store no tokens.
-Check trusted publishing in [crate](https://crates.io/docs/trusted-publishing) and [npm](https://docs.npmjs.com/trusted-publishers/) settings for the wrapper, WASM, and six native packages. Keep working entries. New npm entries expire after two days without publishing.
+Use GitHub OIDC for `0xdoublesharp/bin-packing`, `ci.yml`, blank environment, and `id-token: write`. Configure trusted publishing for the crate and all eight npm packages. Store no tokens.
