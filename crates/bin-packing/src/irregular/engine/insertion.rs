@@ -761,6 +761,30 @@ mod tests {
     }
 
     #[test]
+    fn relocation_caps_extra_poses_and_edges_without_losing_starting_positions() {
+        let square = [(0., 0.), (1., 0.), (1., 1.), (0., 1.), (0., 0.)];
+        let mut pieces: Vec<_> = (0..33).map(|_| Piece::new(0, &square, 0.)).collect();
+        let seed: Vec<_> =
+            (0..32).map(|i| Position { variant: i, x: 0., y: i as f64 * 3. }).collect();
+        assert!(relocate(&pieces, &seed, 100., 0., 128, 1).is_none());
+        pieces.pop();
+        assert!(relocate(&pieces, &seed, 100., 0., 128, 0).is_none());
+        let result = relocate(&pieces, &seed, 100., 0., 128, 32).expect("pose cap");
+        assert_eq!(result.len(), 32);
+        assert!(result.iter().all(|p| p.x == 0.));
+        let outline = (0..=64)
+            .map(|i| {
+                let a = f64::from(i) * std::f64::consts::TAU / 64.;
+                (1. + a.cos(), 1. + a.sin())
+            })
+            .collect::<Vec<_>>();
+        let detailed: Vec<_> = (0..32).map(|_| Piece::new(0, &outline, 0.)).collect();
+        let result = relocate(&detailed, &seed, 100., 0., 128, 32).expect("edge cap");
+        assert_eq!(result.len(), 32);
+        assert!(relocate(&pieces, &seed[..2], 100., 0., 128, 20).is_some());
+    }
+
+    #[test]
     fn relocation_keeps_clearance_and_respects_pose_and_order_limits() {
         let square = [(0., 0.), (1., 0.), (1., 1.), (0., 1.), (0., 0.)];
         let pieces = [Piece::new(0, &square, 0.5)];

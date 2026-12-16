@@ -630,3 +630,75 @@ fn build(
     result.algorithm = ALGORITHM.into();
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::irregular::tests::{bin, fixed_demand, rectangle};
+
+    #[test]
+    fn sweep_charges_only_whole_passes_and_skips_overheight_parts() {
+        let options = IrregularOptions {
+            objective: IrregularObjective::OpenDimensionX,
+            max_candidates_per_item: 4,
+            ..Default::default()
+        };
+        let mut problem = IrregularProblem {
+            bins: vec![bin(rectangle(100., 4.))],
+            demands: vec![fixed_demand(rectangle(1., 1.), 65)],
+        };
+        let prepared = prepare(&problem, &options).expect("strip");
+        // Four transverse positions per copy, with three possible sweeps.
+        for (limit, expected) in [(64, 0), (259, 0), (260, 260), (519, 260), (520, 520), (780, 780)]
+        {
+            let mut work = Work { spent: 0, limit, omitted: false };
+            let trial = sweep(&problem, &prepared, &options, &[0], &mut work);
+            assert_eq!(work.spent, expected);
+            assert_eq!(trial.is_some(), expected != 0);
+        }
+        problem.demands[0].shape = rectangle(1., 5.);
+        let prepared = prepare(&problem, &options).expect("tall part");
+        let mut work = Work { spent: 0, limit: 1000, omitted: false };
+        assert!(sweep(&problem, &prepared, &options, &[0], &mut work).is_none());
+        assert_eq!(work.spent, 0);
+    }
+
+    #[test]
+    fn frontier_drops_out_of_range_anchors_and_keeps_work_bounded() {
+        let options = IrregularOptions { max_candidates_per_item: 1, ..Default::default() };
+        let problem = IrregularProblem {
+            bins: vec![bin(rectangle(100., 4.))],
+            demands: vec![fixed_demand(rectangle(1., 1.), 65)],
+        };
+        let prepared = prepare(&problem, &options).expect("strip");
+        let mut sheet = Sheet {
+            bin: &prepared.bins[0],
+            options: &options,
+            margin: 0.,
+            frontier: BTreeSet::new(),
+            pockets: vec![],
+            strategy: Strategy::Contact(0),
+            index: Index::default(),
+            layout: IrregularLayout {
+                bin_index: 0,
+                placements: vec![],
+                used_width: 0.,
+                used_height: 0.,
+                used_area: 0.,
+            },
+        };
+        for (x, y) in [(-4_000_001., 0.), (0., -4_000_001.)] {
+            sheet.offer(x, y);
+            let mut work = Work { spent: 0, limit: 10, omitted: false };
+            sheet.fill(0, &prepared.orientations[0], 65, &mut work);
+            assert_eq!(work.spent, 1);
+            assert!(sheet.layout.placements.is_empty());
+            sheet.frontier.clear();
+        }
+        sheet.offer(0., 0.);
+        let mut work = Work { spent: 0, limit: 1, omitted: false };
+        sheet.fill(0, &prepared.orientations[0], 65, &mut work);
+        assert_eq!(sheet.layout.placements.len(), 1);
+        assert_eq!(work.spent, 1);
+    }
+}

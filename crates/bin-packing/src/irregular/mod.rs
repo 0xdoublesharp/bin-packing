@@ -69,11 +69,11 @@ mod tests {
         }
     }
 
-    fn rectangle(width: f64, height: f64) -> Shape2D {
+    pub(super) fn rectangle(width: f64, height: f64) -> Shape2D {
         polygon(&[(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)])
     }
 
-    fn bin(shape: Shape2D) -> IrregularBin {
+    pub(super) fn bin(shape: Shape2D) -> IrregularBin {
         IrregularBin {
             name: "stock".into(),
             shape,
@@ -95,7 +95,7 @@ mod tests {
         }
     }
 
-    fn fixed_demand(shape: Shape2D, quantity: usize) -> IrregularDemand {
+    pub(super) fn fixed_demand(shape: Shape2D, quantity: usize) -> IrregularDemand {
         IrregularDemand {
             allowed_rotations: vec![RotationRange2D { start: 0.0, end: 0.0 }],
             ..demand(shape, quantity)
@@ -139,8 +139,123 @@ mod tests {
         assert!(result.feasible);
         assert_eq!(result.layouts.len(), 2);
         assert!(result.layouts.iter().all(|sheet| sheet.placements.len() == 40));
+        for field in 0..3 {
+            let mut changed = result.clone();
+            match field {
+                0 => changed.algorithm = "native_irregular_contact".into(),
+                1 => changed.search_truncated = false,
+                _ => changed.explored_states = 1,
+            }
+            assert!(validate_irregular(&problem, &changed).is_err());
+        }
         result.layouts[1].placements[1].x -= 0.5;
         assert!(validate_irregular(&problem, &result).is_err());
+    }
+
+    fn detailed_part(vertices: u32) -> Shape2D {
+        let points = (0..vertices)
+            .map(|i| {
+                let a = std::f64::consts::TAU * f64::from(i) / f64::from(vertices);
+                (a.cos(), a.sin())
+            })
+            .collect::<Vec<_>>();
+        polygon(&points)
+    }
+
+    #[test]
+    fn large_strip_fallbacks_keep_valid_stock_and_transforms() {
+        let stock = bin(rectangle(1000., 4.));
+        let mut defect = stock.clone();
+        defect.defects.push(rectangle(1., 1.));
+        let bevel = bin(polygon(&[(0., 0.), (1000., 0.), (999., 4.), (0., 4.)]));
+        let mut pair = rectangle(1., 1.);
+        pair.components.extend(polygon(&[(2., 0.), (3., 0.), (3., 1.), (2., 1.)]).components);
+        let mut left = fixed_demand(
+            polygon(&[(0., 0.), (0., 1.), (1., 1.), (1., 2.), (2., 2.), (2., 0.)]),
+            65,
+        );
+        left.can_mirror = true;
+        let unit = fixed_demand(rectangle(1., 1.), 65);
+        let options = IrregularOptions {
+            objective: IrregularObjective::OpenDimensionX,
+            max_states: 200_000,
+            ..Default::default()
+        };
+        for (sheet, row) in [
+            (defect, unit.clone()),
+            (bevel, unit.clone()),
+            (stock.clone(), left),
+            (stock.clone(), fixed_demand(circle(0., 0., 0.5), 65)),
+            (stock.clone(), fixed_demand(pair, 65)),
+            (stock.clone(), fixed_demand(detailed_part(64), 65)),
+            (stock.clone(), fixed_demand(rectangle(1., 1.), 129)),
+        ] {
+            let job = IrregularProblem { bins: vec![sheet], demands: vec![row] };
+            let result = assert_valid(&job, options.clone());
+            assert!(result.feasible && result.layouts.len() == 1);
+        }
+        for n in [33, 129] {
+            let job = IrregularProblem {
+                bins: vec![stock.clone()],
+                demands: vec![fixed_demand(rectangle(1., 1.), 2); n],
+            };
+            assert!(assert_valid(&job, options.clone()).feasible);
+        }
+        let job = IrregularProblem { bins: vec![stock], demands: vec![unit] };
+        let both = IrregularOptions { objective: IrregularObjective::OpenDimensionXY, ..options };
+        assert!(assert_valid(&job, both).feasible);
+    }
+
+    #[test]
+    fn large_strip_stops_at_work_inventory_and_clearance_limits() {
+        let stock = bin(rectangle(500., 4.));
+        let mut row = fixed_demand(rectangle(1., 5.), 65);
+        row.allowed_rotations.push(RotationRange2D { start: 90., end: 90. });
+        let mut job = IrregularProblem { bins: vec![stock], demands: vec![row] };
+        let options = IrregularOptions {
+            objective: IrregularObjective::OpenDimensionX,
+            max_states: 200_000,
+            ..Default::default()
+        };
+        for budget in [0, 1, 66, 131, 200, 4096, 10_000, 200_000] {
+            let result =
+                assert_valid(&job, IrregularOptions { max_states: budget, ..options.clone() });
+            assert!(result.feasible && result.explored_states <= budget);
+        }
+        job.demands[0].allowed_rotations.truncate(1);
+        for margin in [0., 2.] {
+            let result =
+                assert_valid(&job, IrregularOptions { bin_spacing: margin, ..options.clone() });
+            assert_eq!(result.unplaced_quantities, [65]);
+        }
+        job.bins[0].quantity = Some(0);
+        assert!(assert_valid(&job, options.clone()).layouts.is_empty());
+        job.bins[0].quantity = Some(1);
+        job.bins[0].defects.push(rectangle(2., 2.));
+        let result = assert_valid(&job, IrregularOptions { max_candidates_per_item: 1, ..options });
+        assert!(result.layouts.is_empty());
+    }
+
+    #[test]
+    fn large_strip_limits_geometry_work_without_dropping_demand() {
+        let options = IrregularOptions {
+            objective: IrregularObjective::OpenDimensionX,
+            max_states: 200_000,
+            ..Default::default()
+        };
+        let mut job = IrregularProblem {
+            bins: vec![bin(rectangle(1., 1.))],
+            demands: vec![fixed_demand(detailed_part(64), 5000)],
+        };
+        let result = assert_valid(&job, options.clone());
+        assert_eq!(result.unplaced_quantities, [5000]);
+        job.demands = vec![fixed_demand(detailed_part(64), 1); 128];
+        assert_eq!(assert_valid(&job, options.clone()).unplaced_quantities, [1; 128]);
+        job.bins[0] = bin(rectangle(10_001., 1.));
+        job.demands = vec![fixed_demand(rectangle(1., 1.), 10_001)];
+        let result = assert_valid(&job, options);
+        assert_eq!(result.layouts[0].placements.len(), 10_000);
+        assert_eq!(result.unplaced_quantities, [1]);
     }
 
     #[test]
