@@ -1,6 +1,6 @@
 {
   "name": "@0xdoublesharp/bin-packing-wasm",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Optimize cutting stock, pack sheets and 3D boxes, and nest irregular shapes in browsers, workers, and Node.js with WebAssembly.",
   "homepage": "https://github.com/0xdoublesharp/bin-packing#readme",
   "bugs": {
