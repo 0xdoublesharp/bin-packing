@@ -8,10 +8,10 @@ that you can't use fewer bars or sheets.
 
 | Solver | What you can do |
 | --- | --- |
-| ![Harrier](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/harrier.png) | **Harrier** fits cuts on boards or tubing, allowing for trim and blade width. |
-| ![Kestrel](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/kestrel.png) | **Kestrel** fits panels on plywood while preserving grain direction. |
-| ![Condor](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/condor.png) | **Condor** mixes layers and orientations to fit more boxes in a container. |
-| ![Osprey](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/osprey.png) | **Osprey** matches complementary edges to nest parts on a roll. |
+| ![Harrier](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/harrier.png) | **Harrier** packs bars with trim and kerf. |
+| ![Kestrel](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/kestrel.png) | **Kestrel** keeps panel grain aligned. |
+| ![Condor](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/condor.png) | **Condor** mixes box orientations across layers. |
+| ![Osprey](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/osprey.png) | **Osprey** nests curves and polygons on sheets or rolls. |
 
 ## Four panels on one sheet with Rust 1.99+
 
@@ -48,7 +48,10 @@ to layouts and `demand_indices` to placements by position.
 - `one_d::solve_1d` can certify repeating patterns. Check `exact` for a minimum bar count.
 - For through cuts set `guillotine_required`. Check `count_optimal` on `two_d::adaptive::solve_2d_refined`.
 - Use `three_d::solve_3d` for boxes or `three_d::loading` for axle and unloading limits.
-- `irregular::solve_irregular_strip` falls back to `solve_irregular` for general nesting.
+- `two_d::solve_2d_candidates` accepts up to 1,048,576 rectangles.
+- `irregular::solve_irregular` accepts up to a million parts, 10,000 per sheet.
+  Check `feasible` and `unplaced_quantities`. For rolls, try `OpenDimensionX`
+  with `max_states: 200_000`. Compare `solve_irregular_strip` on smaller jobs.
 
 ## Cargo features
 
@@ -64,4 +67,4 @@ To keep the 0.7 import paths, use this alias.
 bin-packing = { package = "cut-planning", version = "0.1", features = ["three-d", "irregular", "parallel"] }
 ```
 
-[API](https://docs.rs/bin-packing) · [Examples, proofs, and contributing](https://github.com/0xdoublesharp/bin-packing)
+[API](https://docs.rs/bin-packing) · [Benchmarks and proofs](https://github.com/0xdoublesharp/bin-packing)

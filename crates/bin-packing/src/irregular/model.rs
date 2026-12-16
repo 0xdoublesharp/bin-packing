@@ -175,9 +175,11 @@ pub enum IrregularObjective {
 pub struct IrregularOptions {
     /// Requested material or profit objective.
     pub objective: IrregularObjective,
-    /// Maximum improvement probes after ordinary construction. The optional
-    /// strip search applies this limit separately to retained fronts and
-    /// single-part relocation attempts.
+    /// Improvement budget from 0 through 200,000, default 4,096. Zero leaves
+    /// baseline construction enabled. Large open orders share this budget
+    /// across alternative starts, profile sweeps and relocation attempts.
+    /// The optional two-sided strip search applies the limit separately
+    /// to retained fronts and single-part relocation attempts.
     pub max_states: usize,
     /// Maximum retained construction candidates or strip fronts per inventory.
     pub beam_width: usize,
@@ -263,9 +265,9 @@ pub struct IrregularSolution {
     pub total_profit: f64,
     /// Whether all demands were placed.
     pub feasible: bool,
-    /// Improvement probes after ordinary construction, or the total retained
-    /// nonempty fronts for a strip result. This excludes strip joins and
-    /// relocations. Counts refer to the winning search.
+    /// Improvement work after construction, including large-order relocation
+    /// attempts. For `native_irregular_strip` this counts retained nonempty
+    /// fronts only, excluding joins and relocations.
     pub explored_states: usize,
     /// Number of geometric probes in greedy baseline construction.
     pub construction_probes: usize,

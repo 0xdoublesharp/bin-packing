@@ -7,10 +7,10 @@ for each piece of stock. Run native Rust solvers in Node.js 18+ with TypeScript 
 
 | Solver | What you can do |
 | --- | --- |
-| ![Harrier](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/harrier.png) | **Harrier** fits cuts on boards or tubing, allowing for trim and blade width. |
-| ![Kestrel](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/kestrel.png) | **Kestrel** fits panels on plywood while preserving grain direction. |
-| ![Condor](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/condor.png) | **Condor** mixes layers and orientations to fit more boxes in a container. |
-| ![Osprey](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/osprey.png) | **Irregular nesting** fits curved parts around holes and defects. |
+| ![Harrier](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/harrier.png) | **Harrier** packs bars with trim and kerf. |
+| ![Kestrel](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/kestrel.png) | **Kestrel** keeps panel grain aligned. |
+| ![Condor](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/condor.png) | **Condor** mixes box orientations across layers. |
+| ![Osprey](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/osprey.png) | **Osprey** nests parts around holes and defects. |
 
 ## Quote four panels
 
@@ -35,16 +35,17 @@ Check `unplaced` before quoting. Draw `solution.layouts[0].placements`.
 
 ## Solver options
 
-- `solve1d` can try fitting three bars of cuts onto two. Check `exact` for a proven count.
-- Set `guillotine_required: true` for through cuts. Keep both index arrays for repeated labels.
-- Limit box orientations with `allowed_rotations` in `solve3d`.
-- Check `unplaced_quantities` after `solveIrregular`. Osprey strip search is Rust-only.
+- Check `exact` on `solve1d` for a proven count.
+- Set `guillotine_required: true` for through cuts. Keep indices for repeated labels.
+- Set `allowed_rotations` in `solve3d`.
+- Use `solve2dCandidates` for up to 1,048,576 rectangles.
+- Use `solveIrregular` with `objective: 'open_dimension_x'` for rolls. Try
+  `max_states: 200000` for tighter nests. Check `feasible` and `unplaced_quantities`.
 
-For bars and sheets, `auto` favors placing all parts, then using fewer
-stock pieces, then reducing waste and cost. For saw or CNC sequences,
-pass layouts to [Cut Planning](https://www.npmjs.com/package/@0xdoublesharp/cut-planning).
+For bars and sheets, `auto` ranks by missing parts, stock count, waste, then cost.
+For saw or CNC sequences, pass layouts to [Cut Planning](https://www.npmjs.com/package/@0xdoublesharp/cut-planning).
 
 Keep optional dependencies for macOS, Windows, or glibc Linux (x64/ARM64).
 Elsewhere use [WASM](https://www.npmjs.com/package/@0xdoublesharp/bin-packing-wasm).
 
-[Examples and benchmarks](https://github.com/0xdoublesharp/bin-packing)
+[Benchmarks](https://github.com/0xdoublesharp/bin-packing#material-use-and-solve-time)

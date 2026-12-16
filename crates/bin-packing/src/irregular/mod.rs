@@ -1,4 +1,63 @@
 //! Native rigid irregular nesting with holes, curved contours and source transforms.
+//!
+//! # Choosing a search
+//!
+//! Use [`solve_irregular`] for sheets and rolls. One job accepts up to 10,000
+//! demand rows and 1,000,000 copies, with up to 10,000 placements per sheet.
+//! Each placement identifies its demand by row. Reflect the original local X
+//! coordinate if requested, rotate about the origin, then add the translation.
+//! Keep the original contours for drawing. Curves are approximated for search.
+//!
+//! Up to 64 copies, the solver tries contacts and a bounded beam search.
+//! Above that it uses a spatial index, reusing complete patterns on identical
+//! sheets while inventory and remaining demand allow. An open dimension
+//! requires one stock type and limits the result to one sheet. For a roll,
+//! supply the largest rectangle available and minimize the length along X
+//! or Y. The search cannot extend past that rectangle.
+//!
+//! A larger [`IrregularOptions::max_states`] lets the solver try additional
+//! orientations and slide complementary edges together. On defect-free
+//! rectangular strips with 65–128 copies, relocation can shorten an existing
+//! layout. It requires at most 32 orientations across rows, one component per
+//! part, and at most 64 prepared coordinates per orientation. A bounded cache
+//! can further restrict which positions are tried. Each improvement must pass
+//! the original geometry checks.
+//!
+//! # Quote a fixed-height roll
+//!
+//! ```
+//! use bin_packing::irregular::*;
+//! # fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+//! let job: IrregularProblem = serde_json::from_value(serde_json::json!({
+//!     "bins": [{"name": "roll", "quantity": 1, "shape": {"components": [{
+//!         "exterior": {"kind": "polygon", "vertices": [
+//!             {"x":0,"y":0}, {"x":1000,"y":0}, {"x":1000,"y":40}, {"x":0,"y":40}
+//!         ]}
+//!     }]}}],
+//!     "demands": [{"name": "gusset", "quantity": 80,
+//!         "allowed_rotations": [{"start":0,"end":0}, {"start":180,"end":180}],
+//!         "shape": {"components": [{"exterior": {"kind":"polygon","vertices":[
+//!             {"x":0,"y":0}, {"x":10,"y":0}, {"x":0,"y":10}
+//!         ]}}]}}]
+//! }))?;
+//! let options = IrregularOptions {
+//!     objective: IrregularObjective::OpenDimensionX,
+//!     max_states: 200_000,
+//!     ..Default::default()
+//! };
+//! let result = solve_irregular(job.clone(), options)?;
+//! validate_irregular(&job, &result)?;
+//! assert!(result.feasible);
+//! println!("Roll length: {}", result.layouts[0].used_width);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The example uses the `serde_json` crate. For a partial result, inspect
+//! [`IrregularSolution::unplaced_quantities`] before quoting. A bounded search
+//! can miss feasible layouts. Compare complete results using stock height times
+//! used width for this objective. [`IrregularLayout::used_area`] measures the
+//! parts themselves, so it cannot distinguish two complete arrangements.
 
 mod engine;
 mod geometry;
@@ -21,7 +80,8 @@ pub fn solve_irregular(
 
 /// Try a two-sided strip search before falling back to [`solve_irregular`].
 ///
-/// This opt-in heuristic minimizes one open dimension on rectangular stock.
+/// For 2–64 copies this opt-in heuristic minimizes one open dimension on
+/// rectangular stock. Larger orders go straight to [`solve_irregular`].
 /// It first tries pairing complementary edges into rectangular rows.
 /// It builds groups with complementary copy counts and slides their exposed
 /// edges together. For small orders it also tries moving one part at a time,
