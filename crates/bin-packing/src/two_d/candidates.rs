@@ -457,6 +457,24 @@ mod tests {
     }
 
     #[test]
+    fn bulk_regular_bands_restore_indices_on_a_partial_last_sheet() {
+        let mut p = order();
+        p.sheets.truncate(1);
+        p.sheets[0].width = 100;
+        p.sheets[0].height = 100;
+        p.sheets[0].quantity = Some(2);
+        p.demands.truncate(1);
+        p.demands[0].quantity = 513;
+        let layouts =
+            solve_2d_candidates(&p, Default::default(), &Default::default()).expect("bands");
+        let first = &layouts[0];
+        assert_eq!(first.solution.algorithm, "regular_bands");
+        assert_eq!(first.stock_indices, [0, 0]);
+        assert_eq!(first.demand_indices[1], vec![0; 113]);
+        assert_eq!(first.copy_indices[1], (400..513).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn bulk_shortlists_keep_limits_inventory_and_clearance() {
         use super::super::spacing::{Clearance2D, separated};
         let mut p = order();

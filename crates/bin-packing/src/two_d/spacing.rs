@@ -388,6 +388,39 @@ mod tests {
     use crate::two_d::{CandidateOptions2D, RectDemand2D, solve_2d_clearance_candidates};
 
     #[test]
+    fn shelves_skip_oversize_parts_and_respect_larger_incoming_top_gaps() {
+        let stock = Sheet2D {
+            name: "plate".into(),
+            width: 8,
+            height: 10,
+            kerf: 0,
+            quantity: None,
+            cost: 1.,
+            edge_kerf_relief: false,
+        };
+        let mut shelf = Shelf::default();
+        let mut add = |width, height, top| {
+            shelf.place(
+                &stock,
+                &RectDemand2D {
+                    name: "part".into(),
+                    width,
+                    height,
+                    quantity: 1,
+                    can_rotate: false,
+                },
+                Clearance2D { top, ..Default::default() },
+                false,
+            )
+        };
+        assert!(add(9, 1, 0).is_none());
+        assert!(add(1, 11, 0).is_none());
+        assert_eq!(add(8, 2, 0).expect("first").y, 0);
+        assert_eq!(add(2, 2, 0).expect("second").y, 2);
+        assert_eq!(add(2, 2, 3).expect("larger clearance").y, 7);
+    }
+
+    #[test]
     fn clockwise_rotation_changes_the_facing_edges() {
         let a = Placement2D { x: 0, y: 0, width: 4, height: 3, rotated: true, name: "a".into() };
         let mut b = Placement2D { x: 8, y: 0, rotated: false, ..a.clone() };
