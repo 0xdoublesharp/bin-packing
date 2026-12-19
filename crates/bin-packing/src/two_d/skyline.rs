@@ -161,8 +161,9 @@ fn choose_existing_candidate(
         .enumerate()
         .skip(first_possible_sheet)
         .filter(|(_, sheet)| {
-            let (_, eff_h) = effective_bounds(&problem.sheets[sheet.stock_index]);
-            sheet.min_y.saturating_add(min_h) <= eff_h
+            let stock = &problem.sheets[sheet.stock_index];
+            let (_, eff_h) = effective_bounds(stock);
+            sheet.min_y < stock.height && sheet.min_y.saturating_add(min_h) <= eff_h
         })
         .flat_map(|(sheet_index, sheet)| {
             sheet.nodes.iter().enumerate().flat_map(move |(node_index, node)| {
@@ -274,7 +275,11 @@ fn skyline_fit(
     let sheet_def = &problem.sheets[sheet.stock_index];
     let (eff_w, eff_h) = effective_bounds(sheet_def);
     let x = sheet.nodes[node_index].x;
-    if width > sheet_def.width || height > sheet_def.height || x.saturating_add(width) > eff_w {
+    if x >= sheet_def.width
+        || width > sheet_def.width
+        || height > sheet_def.height
+        || x.saturating_add(width) > eff_w
+    {
         return None;
     }
 
@@ -291,7 +296,7 @@ fn skyline_fit(
     loop {
         let node = &sheet.nodes[index];
         y = y.max(node.y);
-        if y.saturating_add(height) > eff_h {
+        if y >= sheet_def.height || y.saturating_add(height) > eff_h {
             return None;
         }
 

@@ -38,7 +38,13 @@ impl SheetLayout2D {
                     p.name
                 ))
             };
-            if p.width == 0 || p.height == 0 || p.width > self.width || p.height > self.height {
+            if p.width == 0
+                || p.height == 0
+                || p.width > self.width
+                || p.height > self.height
+                || p.x >= self.width
+                || p.y >= self.height
+            {
                 return Err(invalid());
             }
             region_w = region_w.max(p.x.checked_add(p.width).ok_or_else(invalid)?);
@@ -48,7 +54,8 @@ impl SheetLayout2D {
         // A legacy layout omits kerf. Any overhang sets a minimum possible
         // kerf, which must fit the sheet and separate every pair of parts.
         let gap = (region_w - self.width).max(region_h - self.height);
-        if u64::from(gap) * 2 >= u64::from(self.width.min(self.height))
+        if (gap > 0 && self.placements.len() <= 1)
+            || u64::from(gap) * 2 >= u64::from(self.width.min(self.height))
             || region_w.checked_add(gap).is_none()
             || region_h.checked_add(gap).is_none()
         {
@@ -232,8 +239,9 @@ pub struct IndexedLayout2D {
     pub placements: Vec<(usize, Placement2D)>,
 }
 
-/// Recompute ordinary material metrics for external layouts in physical stock
-/// bounds. Unplaced rows are grouped, so a large unfilled order is never expanded.
+/// Recompute ordinary material metrics for external layouts strictly inside
+/// physical stock bounds (without edge-relief overhang). Unplaced rows are
+/// grouped, so a large unfilled order is never expanded.
 /// The output is sorted by used area then stock name as in the ordinary solver.
 /// Each sheet is checked in O(n²) time, including pairwise clearances.
 /// Guillotine compatibility checks geometric separation of blade-width
@@ -371,12 +379,28 @@ mod tests {
             (8, 8, Placement2D { width: 0, ..part(0) }),
             (8, 8, Placement2D { height: 0, ..part(0) }),
             (8, 8, part(8)),
-            (u32::MAX, 8, Placement2D { y: 5, ..part(0) }),
-            (8, u32::MAX, part(5)),
+            (8, 8, Placement2D { y: 8, ..part(0) }),
+            (8, 8, part(5)),
         ] {
             assert!(layout(w, h, vec![p.clone()]).checked_extent().is_err());
             assert!(slicing_tree(&[p], w, h).is_err());
         }
+        assert!(
+            layout(u32::MAX, 8, vec![part(0), Placement2D { y: 5, ..part(0) }])
+                .checked_extent()
+                .is_err()
+        );
+        assert!(layout(8, u32::MAX, vec![part(0), part(5)]).checked_extent().is_err());
+        assert!(
+            layout(8, 8, vec![part(0), Placement2D { x: 8, width: 1, ..part(0) }])
+                .checked_extent()
+                .is_err()
+        );
+        assert!(
+            layout(8, 8, vec![part(0), Placement2D { y: 8, height: 1, ..part(0) }])
+                .checked_extent()
+                .is_err()
+        );
         assert_eq!(
             layout(8, 8, vec![part(0), part(5)]).checked_extent().expect("one unit of relief"),
             (9, 8)

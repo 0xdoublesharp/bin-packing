@@ -281,7 +281,7 @@ pub(super) fn solve_portfolio(
 
     for (run, result) in run_results.enumerate() {
         iterations += 1;
-        if let Ok(Some(solution)) = result
+        if let Some(solution) = result?
             && solution.is_better_than(&best_solution)
         {
             best_notes.push(format!("accepted improved run {}", run + 1));

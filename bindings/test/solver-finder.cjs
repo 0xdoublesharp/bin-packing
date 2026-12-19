@@ -9,17 +9,19 @@ const algorithms={1:['first_fit_decreasing','best_fit_decreasing','local_search'
   3:['extreme_points','guillotine_3d','layer_building','wall_building','auto']};
 function generate(seed,cases) {
   let state=seed>>>0;
-  const next=n=>{state=(Math.imul(state,1664525)+1013904223)>>>0;return state%n;};
+  const next=n=>{state=(Math.imul(state,1664525)+1013904223)>>>0;return Math.floor((state/0x100000000)*n);};
   return Array.from({length:cases},(_,index)=>{
     const dimension=index%3+1,types=1+next(6);
     const demands=Array.from({length:types},(_,i)=>({name:`p${i}`,quantity:1+next(3),...(dimension===1?{length:1+next(18)}:
       {width:1+next(9),height:1+next(11),...(dimension===3?{depth:1+next(7),allowed_rotations:63}:{can_rotate:!!next(2)})})}));
-    const cap=next(4)===0?next(3):null;
+    const cap=next(4)===0?(dimension===3?1+next(2):next(3)):null;
     const problem=dimension===1?{stock:[{name:'s',length:47,kerf:next(3),trim:next(3),available:cap}],demands}:
       dimension===2?{sheets:[{name:'s',width:37,height:29,kerf:next(3),quantity:cap}],demands}:
         {bins:[{name:'s',width:19,height:17,depth:13,quantity:cap}],demands};
-    return {dimension,problem,options:{algorithm:algorithms[dimension][Math.floor(index/3)%algorithms[dimension].length],
-      seed:next(100000),multistart_runs:3,improvement_rounds:3,beam_width:4,auto_rotation_search_max_types:3}};
+    const options={algorithm:algorithms[dimension][Math.floor(index/3)%algorithms[dimension].length],
+      seed:next(100000),multistart_runs:3,
+      ...(dimension===1?{improvement_rounds:3}:dimension===2?{beam_width:4,auto_rotation_search_max_types:3}:{improvement_rounds:3,beam_width:4})};
+    return {dimension,problem,options};
   });
 }
 function runCase(input,apis) {

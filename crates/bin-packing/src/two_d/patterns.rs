@@ -32,18 +32,16 @@ pub(super) fn challenger(
     // at the outside wall. Rotation preserves depth, so disjoint boxes
     // must separate along x or y. Only slicing trees certify through-cuts.
     let k = sheet.kerf;
-    let size = [sheet.width + k, sheet.height + k, 1];
-    let parts: Vec<_> = rows
-        .iter()
-        .map(|d| {
-            let (w, h) = (d.width + k, d.height + k);
-            let mut orientations = vec![([w, h, 1], false)];
-            if d.can_rotate && w != h {
-                orientations.push(([h, w, 1], true));
-            }
-            Part { quantity: d.quantity, orientations }
-        })
-        .collect();
+    let size = [sheet.width.checked_add(k)?, sheet.height.checked_add(k)?, 1];
+    let mut parts = Vec::with_capacity(rows.len());
+    for d in rows {
+        let (w, h) = (d.width.checked_add(k)?, d.height.checked_add(k)?);
+        let mut orientations = vec![([w, h, 1], false)];
+        if d.can_rotate && w != h {
+            orientations.push(([h, w, 1], true));
+        }
+        parts.push(Part { quantity: d.quantity, orientations });
+    }
     let packing = slicing::pack(
         &parts,
         size,

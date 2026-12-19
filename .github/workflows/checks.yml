@@ -194,3 +194,26 @@ jobs:
         with:
           mode: trim
           budget: 4GiB
+
+  msrv:
+    name: MSRV (1.99.0)
+    runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+
+      - name: Install MSRV Rust toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal --no-self-update
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.99.0
+
+      - name: Check workspace on MSRV
+        run: cargo +1.99.0 check --workspace --all-features --locked

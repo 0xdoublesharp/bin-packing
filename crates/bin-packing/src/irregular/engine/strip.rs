@@ -9,8 +9,8 @@ use super::insertion::{self, Piece, Position};
 use super::profile::{self, MAX_BANDS, Profile};
 use super::{
     IrregularObjective, IrregularOptions, IrregularPlacement, IrregularProblem, IrregularSolution,
-    OpenBin, Placed, PreparedProblem, STRIP_ALGORITHM, State, Work, finish, transform,
-    validate_prepared,
+    OpenBin, Placed, PreparedGeometry, PreparedProblem, STRIP_ALGORITHM, State, Work,
+    align_in_walls, finish, transform, validate_prepared,
 };
 
 /// Align notches as well as whole shapes. Prefer a coarse exact partition
@@ -38,10 +38,10 @@ fn pairable(prepared: &PreparedProblem) -> bool {
             <= 512
 }
 
-/// Shared by the search and readback of the reported algorithm.
-pub(super) fn eligible(
+/// Geometry and problem checks shared by the search and readback validator.
+pub(super) fn eligible_geometry(
     problem: &IrregularProblem,
-    prepared: &PreparedProblem,
+    prepared: &PreparedGeometry,
     options: &IrregularOptions,
 ) -> bool {
     let stock = &problem.bins[0];
@@ -53,14 +53,22 @@ pub(super) fn eligible(
         && stock.quantity != Some(0)
         && stock.defects.is_empty()
         && is_rectangle(&prepared.bins[0].geometry)
-        && (prepared.orientations.iter().map(Vec::len).sum::<usize>() <= PROFILE_LIMIT
-            || pairable(prepared))
         && problem.demands.iter().all(|p| {
             matches!(
                 p.shape.components.as_slice(),
                 [component] if matches!(component.exterior, Contour2D::Polygon { .. })
             )
         })
+}
+
+fn eligible(
+    problem: &IrregularProblem,
+    prepared: &PreparedProblem,
+    options: &IrregularOptions,
+) -> bool {
+    eligible_geometry(problem, prepared, options)
+        && (prepared.orientations.iter().map(Vec::len).sum::<usize>() <= PROFILE_LIMIT
+            || pairable(prepared))
 }
 
 pub(super) fn solve(
@@ -145,6 +153,8 @@ pub(super) fn solve(
     // clearance threshold. On failure only, spread the same origins by a
     // small relative amount. No new fronts are searched, no parts are
     // scaled and every attempt must pass the original strict validator.
+    let (min_x, max_x) = (bin.bounds.min().x + margin, bin.bounds.max().x - margin);
+    let (min_y, max_y) = (bin.bounds.min().y + margin, bin.bounds.max().y - margin);
     let reconstruct = |steps: &[Position], spent: usize, factor: f64, inset: f64| {
         let mut state = State::new(problem);
         state.usage[0] = 1;
@@ -153,18 +163,24 @@ pub(super) fn solve(
             let (row, angle) = variants[step.variant];
             let oriented = &prepared.orientations[row][angle];
             let local = oriented.geometry.bounds.min();
+            let local_max = oriented.geometry.bounds.max();
             let (w, h) = axes(oriented.geometry.bounds.width(), oriented.geometry.bounds.height());
             let offset = |at: f64, room: f64| {
                 // Move each origin away from its nearest wall. Never
                 // perturb a part that exactly spans the usable dimension.
-                let nudge = inset.min(room.max(0.) * 0.5);
-                if at <= room * 0.5 { at * factor + nudge } else { at * factor - nudge }
+                if room <= 0.0 {
+                    return at;
+                }
+                let nudge = inset.min(room * 0.5);
+                let raw = if at <= room * 0.5 { at * factor + nudge } else { at * factor - nudge };
+                raw.clamp(nudge, (room - nudge).max(nudge))
             };
             let (u, v) = axes(
                 start + margin + offset(step.x, length - 2. * margin - w),
                 base + margin + offset(step.y, usable - h),
             );
-            let (x, y) = (u - local.x, v - local.y);
+            let x = align_in_walls(u, local.x, local_max.x, min_x, max_x);
+            let y = align_in_walls(v, local.y, local_max.y, min_y, max_y);
             let placement = IrregularPlacement {
                 demand_index: row,
                 x,
@@ -173,7 +189,7 @@ pub(super) fn solve(
                 mirrored: oriented.mirrored,
             };
             let geometry = Rc::new(transform(&oriented.geometry, 0., false, x, y));
-            placements.push(Placed { placement, geometry });
+            placements.push(Placed { placement, geometry, anchors: None });
             state.counts[row] += 1;
         }
         state.layouts.push(OpenBin { source: 0, placements });
@@ -190,11 +206,11 @@ pub(super) fn solve(
         // contact one ulp outside the permitted stock. Try moving origins
         // inward, with original geometry and margins.
         let inset = 64. * f64::EPSILON * (start.abs() + base.abs() + length + height);
+        let spread = 1. + 2f64.powi(-36);
         reconstruct(steps, spent, 1., 0.)
-            .or_else(|| {
-                if gap > 0. { reconstruct(steps, spent, 1. + 2f64.powi(-36), 0.) } else { None }
-            })
-            .or_else(|| if margin > 0. { reconstruct(steps, spent, 1., inset) } else { None })
+            .or_else(|| if gap > 0. { reconstruct(steps, spent, spread, 0.) } else { None })
+            .or_else(|| reconstruct(steps, spent, 1., inset))
+            .or_else(|| if gap > 0. { reconstruct(steps, spent, spread, inset) } else { None })
     };
     let score = |s: &IrregularSolution| axes(s.layouts[0].used_width, s.layouts[0].used_height);
     let mut incumbent = None;

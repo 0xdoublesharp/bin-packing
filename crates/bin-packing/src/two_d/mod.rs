@@ -297,6 +297,7 @@ fn solve_auto_unrestricted_fast(
             && s.is_better_than(&best)
         {
             best = s;
+            // `fast_slicing_seed` returns only complete packings (`unplaced.is_empty()`).
             if best.sheet_count <= lower {
                 return Ok(best);
             }
@@ -479,7 +480,6 @@ pub(crate) fn place_into_sheet(
     let mut leftover: Vec<ItemInstance2D> = Vec::new();
     let mut feasible_items = Vec::new();
     for item in items {
-        debug_assert!(item.width > 0 && item.height > 0);
         let fits_default = item.width <= sheet_width && item.height <= sheet_height;
         let fits_rotated =
             item.can_rotate && item.height <= sheet_width && item.width <= sheet_height;

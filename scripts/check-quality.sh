@@ -46,4 +46,5 @@ cargo check -p bin-packing --no-default-features --features two-d --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-targets --all-features --locked
 cargo test -p bin-packing --doc --all-features --locked
+python3 -B scripts/check-docs.py --reference > /dev/null
 cargo doc --manifest-path crates/bin-packing/Cargo.toml --locked --no-deps --document-private-items

@@ -96,7 +96,7 @@ export interface OneDSolution {
  */
 export function solve1d(
   problem: OneDProblem,
-  options?: OneDOptions,
+  options?: OneDOptions | null,
 ): OneDSolution;
 
 /** Return the package version string. */

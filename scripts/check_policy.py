@@ -50,7 +50,9 @@ def errors(files):
             continue
         seen.add(page)
         prose = re.sub(r'^```.*?^```[^\n]*', '', pages[page], flags=re.M | re.S)
-        for link in re.findall(r'\]\(([^\s)]+)', prose):
+        links = re.findall(r'\]\(([^\s)]+)', prose)
+        links += re.findall(r'^\[[^]]+\]:\s*(\S+)', prose, re.M)
+        for link in links:
             url = urlsplit(link.strip('<>'))
             if url.scheme or url.netloc or not url.path:
                 continue
@@ -67,16 +69,33 @@ def errors(files):
     return failures
 
 
-def main():
-    root = Path(os.environ.get('BIN_PACKING_SOURCE') or Path(__file__).resolve().parents[1])
-    names = subprocess.check_output(['git', 'ls-files', '-z'], cwd=root).decode().split('\0')
+def load_tracked_files(root, names):
+    """Read tracked guidance files, skipping missing working-tree and binary files."""
     files = {}
     for name in filter(None, names):
         path = root / name
         if guidance(name) and path.is_symlink():
-            print(f'{name}: guidance must be a regular file', file=sys.stderr)
-            return 1
-        files[name] = path.read_text() if guidance(name) else None
+            raise ValueError(f'{name}: guidance must be a regular file')
+        if not path.is_file():
+            continue
+        if guidance(name):
+            try:
+                files[name] = path.read_text(encoding='utf-8')
+            except UnicodeDecodeError:
+                continue
+        else:
+            files[name] = None
+    return files
+
+
+def main():
+    root = Path(os.environ.get('BIN_PACKING_SOURCE') or Path(__file__).resolve().parents[1])
+    names = subprocess.check_output(['git', 'ls-files', '-z'], cwd=root).decode().split('\0')
+    try:
+        files = load_tracked_files(root, names)
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 1
     failures = errors(files)
     for error in failures:
         print(error, file=sys.stderr)

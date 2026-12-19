@@ -288,7 +288,9 @@ def z := s!"sorry {if True then "axiom" else "unsafe"}"
                        'by «admit»', 'by «native_decide»', '«unsafe» def bad := 0',
                        'attribute [«implemented_by» implementation] spec',
                        '@[extern "foreign"] def bad := 0',
-                       'attribute [simp, extern "foreign"] bad', 'partial\ndef bad := bad'):
+                       'attribute [simp, extern "foreign"] bad', 'partial\ndef bad := bad',
+                       'partial private def bad := bad', 'private partial def bad := bad',
+                       'partial instance : Inhabited Nat := ⟨0⟩'):
             with self.subTest(source=source), self.assertRaisesRegex(ValueError, 'forbidden Lean token'):
                 AXIS.audit_lean_source('Example.lean', 'set_option warningAsError true\n' + source)
 

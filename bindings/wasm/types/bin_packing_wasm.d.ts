@@ -207,10 +207,15 @@ export interface SheetLayout2D {
   height: number;
   cost: number;
   placements: Placement2D[];
+  /** May round above Number.MAX_SAFE_INTEGER. */
   used_area: number;
+  /** May round above Number.MAX_SAFE_INTEGER. */
   waste_area: number;
+  /** May round above Number.MAX_SAFE_INTEGER. */
   kerf_area: number;
+  /** May round above Number.MAX_SAFE_INTEGER. */
   largest_usable_drop_area: number;
+  /** May round above Number.MAX_SAFE_INTEGER. */
   sum_sq_usable_drop_areas: number;
 }
 
@@ -225,10 +230,14 @@ export interface TwoDSolution {
   /** Geometric separation with kerf. Use a saw planner to verify finishing trims. */
   guillotine: boolean;
   sheet_count: number;
+  /** May round above Number.MAX_SAFE_INTEGER. */
   total_waste_area: number;
+  /** May round above Number.MAX_SAFE_INTEGER. */
   total_kerf_area: number;
   total_cost: number;
+  /** May round above Number.MAX_SAFE_INTEGER. */
   max_usable_drop_area: number;
+  /** May round above Number.MAX_SAFE_INTEGER. */
   total_sum_sq_usable_drop_areas: number;
   layouts: SheetLayout2D[];
   unplaced: RectDemand2D[];
@@ -347,7 +356,7 @@ export interface ThreeDSolution {
  */
 export function solve1d(
   problem: OneDProblem,
-  options?: OneDOptions,
+  options?: OneDOptions | null,
 ): OneDSolution;
 
 /**
@@ -357,7 +366,7 @@ export function solve1d(
  */
 export function solve2d(
   problem: TwoDProblem,
-  options?: TwoDOptions,
+  options?: TwoDOptions | null,
 ): TwoDSolution;
 
 /**
@@ -384,7 +393,7 @@ export function solve2dJson(
  */
 export function solve3d(
   problem: ThreeDProblem,
-  options?: ThreeDOptions,
+  options?: ThreeDOptions | null,
 ): ThreeDSolution;
 
 /**

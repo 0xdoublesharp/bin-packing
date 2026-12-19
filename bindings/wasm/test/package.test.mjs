@@ -9,7 +9,7 @@ for(const [variant,dimensions]of [['',[1,2,3,'irregular']],['one-d',[1]],['two-d
       const subpath=[variant,flavor==='bundler'?'':flavor].filter(Boolean).join('/');
       const api=await import(`@0xdoublesharp/bin-packing-wasm${subpath?'/'+subpath:''}`);
       if(flavor==='web') {
-        const bytes=await readFile(new URL(`../dist/${variant?variant+'/':''}web/bin_packing_wasm_bg.wasm`,import.meta.url));
+        const bytes=await readFile(new URL(`../dist/${variant?variant+'/':''}bundler/bin_packing_wasm_bg.wasm`,import.meta.url));
         const raw=await api.default({module_or_path:bytes});
         assert.ok(raw.memory instanceof WebAssembly.Memory);
         for(const dimension of dimensions)assert.equal(typeof raw[dimension==='irregular'?'solveIrregular':`solve${dimension}d`],'function');

@@ -172,3 +172,117 @@ fn kerf_area_unchanged_for_single_piece_under_relief() {
     let sol = solve_2d(problem, opts).expect("should solve");
     assert_eq!(sol.layouts[0].kerf_area, 0);
 }
+
+#[test]
+fn relief_never_places_a_part_starting_at_or_past_sheet_edge() {
+    let problem = TwoDProblem {
+        sheets: vec![Sheet2D {
+            name: "s".into(),
+            width: 10,
+            height: 10,
+            cost: 1.0,
+            quantity: None,
+            kerf: 2,
+            edge_kerf_relief: true,
+        }],
+        demands: vec![
+            RectDemand2D {
+                name: "wide".into(),
+                width: 8,
+                height: 10,
+                quantity: 1,
+                can_rotate: false,
+            },
+            RectDemand2D {
+                name: "narrow".into(),
+                width: 2,
+                height: 10,
+                quantity: 1,
+                can_rotate: false,
+            },
+        ],
+    };
+
+    for algorithm in [
+        TwoDAlgorithm::Auto,
+        TwoDAlgorithm::MaxRects,
+        TwoDAlgorithm::MaxRectsBestShortSideFit,
+        TwoDAlgorithm::MaxRectsBestLongSideFit,
+        TwoDAlgorithm::MaxRectsBottomLeft,
+        TwoDAlgorithm::MaxRectsContactPoint,
+        TwoDAlgorithm::Skyline,
+        TwoDAlgorithm::SkylineMinWaste,
+        TwoDAlgorithm::Guillotine,
+        TwoDAlgorithm::GuillotineBestShortSideFit,
+        TwoDAlgorithm::GuillotineBestLongSideFit,
+        TwoDAlgorithm::GuillotineShorterLeftoverAxis,
+        TwoDAlgorithm::GuillotineLongerLeftoverAxis,
+        TwoDAlgorithm::GuillotineMinAreaSplit,
+        TwoDAlgorithm::GuillotineMaxAreaSplit,
+        TwoDAlgorithm::NextFitDecreasingHeight,
+        TwoDAlgorithm::FirstFitDecreasingHeight,
+        TwoDAlgorithm::BestFitDecreasingHeight,
+        TwoDAlgorithm::MultiStart,
+        TwoDAlgorithm::RotationSearch,
+    ] {
+        let opts = TwoDOptions { algorithm, ..TwoDOptions::default() };
+        let sol = solve_2d(problem.clone(), opts)
+            .unwrap_or_else(|e| panic!("solve_2d failed for {algorithm:?}: {e:?}"));
+        assert!(sol.unplaced.is_empty(), "{algorithm:?} left parts unplaced");
+        assert_eq!(
+            sol.sheet_count, 2,
+            "{algorithm:?} must not place the 2x10 part off-sheet at x >= 10"
+        );
+        for layout in &sol.layouts {
+            for p in &layout.placements {
+                assert!(
+                    p.x < 10 && p.y < 10,
+                    "{algorithm:?} placed {p:?} starting off the physical 10x10 sheet"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn guillotine_relief_retains_on_sheet_cavities_narrower_than_kerf() {
+    let problem = TwoDProblem {
+        sheets: vec![Sheet2D {
+            name: "s".into(),
+            width: 10,
+            height: 7,
+            cost: 1.0,
+            quantity: None,
+            kerf: 3,
+            edge_kerf_relief: true,
+        }],
+        demands: vec![
+            RectDemand2D {
+                name: "big".into(),
+                width: 5,
+                height: 2,
+                quantity: 2,
+                can_rotate: false,
+            },
+            RectDemand2D {
+                name: "small".into(),
+                width: 2,
+                height: 2,
+                quantity: 2,
+                can_rotate: false,
+            },
+        ],
+    };
+
+    let opts = TwoDOptions {
+        algorithm: TwoDAlgorithm::GuillotineLongerLeftoverAxis,
+        ..TwoDOptions::default()
+    };
+    let sol = solve_2d(problem, opts).expect("guillotine should pack on one sheet");
+    assert!(sol.unplaced.is_empty());
+    assert_eq!(sol.sheet_count, 1);
+    for p in &sol.layouts[0].placements {
+        assert!(p.x < 10 && p.y < 7, "placement {p:?} must originate on-sheet");
+        assert!(p.x + p.width <= 13 && p.y + p.height <= 10, "placement {p:?} exceeds relief");
+    }
+}

@@ -967,7 +967,10 @@ fn absorb_unplaced(
                 continue;
             }
             for (ci, c) in bin.cuts.iter().enumerate() {
-                *budget = budget.saturating_sub(1);
+                if *budget == 0 {
+                    break;
+                }
+                *budget -= 1;
                 if c.weight >= min_v && c.weight < u.weight {
                     let residual = free + c.weight - u.weight;
                     if best_11.is_none_or(|(best_res, _, _)| residual < best_res) {

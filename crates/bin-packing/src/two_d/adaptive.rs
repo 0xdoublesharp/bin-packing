@@ -11,7 +11,7 @@ use crate::{BinPackingError, Result};
 
 /// Controls the adaptive ensemble without changing the ordinary Auto solver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AdaptiveOptions2D {
     /// Existing per-algorithm controls. `algorithm` must be `auto`.
     pub solver: TwoDOptions,
@@ -181,12 +181,17 @@ fn solve_transposed(
     let unplaced = result
         .unplaced
         .into_iter()
-        .map(|d| super::model::ItemInstance2D {
-            name: d.name,
-            width: d.height,
-            height: d.width,
-            can_rotate: d.can_rotate,
-            fixed_rotation: None,
+        .flat_map(|d| {
+            std::iter::repeat_n(
+                super::model::ItemInstance2D {
+                    name: d.name,
+                    width: d.height,
+                    height: d.width,
+                    can_rotate: d.can_rotate,
+                    fixed_rotation: None,
+                },
+                d.quantity,
+            )
         })
         .collect();
     TwoDSolution::from_layouts(
@@ -306,48 +311,21 @@ fn select(
         } else {
             solve_2d(problem.clone(), solver_options)
         };
-        match attempt {
-            Ok(solution) => {
-                explored_states = explored_states.saturating_add(solution.metrics.explored_states);
-                iterations = iterations.saturating_add(solution.metrics.iterations);
-                if best.as_ref().is_none_or(|b| solution.is_better_than(b)) {
-                    best = Some(solution);
-                }
-            }
-            Err(error) => last_error = Some(error),
-        }
-        if let Some(inc) = &best
-            && inc.unplaced.is_empty()
-            && inc.sheet_count > lower_bound
-            && let Some(cached) = scales.take()
-        {
-            let stronger = cached.strengthen(&problem, inc.sheet_count);
-            lower_bound = stronger.0;
-            guide = Some(stronger);
-        }
+        record_attempt(attempt, &mut best, &mut last_error, &mut explored_states, &mut iterations);
+        maybe_strengthen(&problem, best.as_ref(), &mut lower_bound, &mut scales, &mut guide);
         let count_optimal = best.as_ref().is_some_and(|solution| {
             solution.unplaced.is_empty() && solution.sheet_count == lower_bound
         });
         stopped_on_bound =
             options.stop_on_count_bound && count_optimal && candidates_run < available;
     }
-    let mut solution = best
-        .ok_or_else(|| last_error.unwrap_or_else(|| invalid("solver", "no candidate succeeded")))?;
+    let solution = finalize_best(best, last_error)?;
     // Only a complete incumbent enables the guide. Missing copies
     // rank first, so no partial layout can replace it.
-    if let Some(guide) = guide
-        && solution.sheet_count > lower_bound
-    {
-        let mut work =
-            super::SolverMetrics2D { iterations: 0, explored_states: 0, notes: Vec::new() };
-        if let Some(improvement) =
-            super::adaptive_spaces::refine(&problem, &options.solver, &solution, &guide, &mut work)
-        {
-            solution = improvement;
-        }
-        iterations = iterations.saturating_add(work.iterations);
-        explored_states = explored_states.saturating_add(work.explored_states);
-    }
+    let mut totals = (iterations, explored_states);
+    let mut solution =
+        apply_refinement(&problem, &options.solver, solution, guide, lower_bound, &mut totals);
+    (iterations, explored_states) = totals;
     let count_optimal = solution.unplaced.is_empty() && solution.sheet_count == lower_bound;
     solution.metrics.iterations = iterations;
     solution.metrics.explored_states = explored_states;
@@ -371,6 +349,74 @@ fn select(
     })
 }
 
+fn record_attempt(
+    attempt: Result<TwoDSolution>,
+    best: &mut Option<TwoDSolution>,
+    last_error: &mut Option<BinPackingError>,
+    explored_states: &mut usize,
+    iterations: &mut usize,
+) {
+    match attempt {
+        Ok(solution) => {
+            *explored_states = explored_states.saturating_add(solution.metrics.explored_states);
+            *iterations = iterations.saturating_add(solution.metrics.iterations);
+            if best.as_ref().is_none_or(|b| solution.is_better_than(b)) {
+                *best = Some(solution);
+            }
+        }
+        Err(error) => *last_error = Some(error),
+    }
+}
+
+fn maybe_strengthen(
+    problem: &TwoDProblem,
+    best: Option<&TwoDSolution>,
+    lower_bound: &mut usize,
+    scales: &mut Option<super::bounds::RefinementGuide>,
+    guide: &mut Option<(usize, Vec<u64>)>,
+) {
+    if let Some(inc) = best
+        && inc.unplaced.is_empty()
+        && inc.sheet_count > *lower_bound
+        && let Some(cached) = scales.take()
+    {
+        let stronger = cached.strengthen(problem, inc.sheet_count);
+        *lower_bound = stronger.0;
+        *guide = Some(stronger);
+    }
+}
+
+fn finalize_best(
+    best: Option<TwoDSolution>,
+    last_error: Option<BinPackingError>,
+) -> Result<TwoDSolution> {
+    best.ok_or_else(|| last_error.unwrap_or_else(|| invalid("solver", "no candidate succeeded")))
+}
+
+fn apply_refinement(
+    problem: &TwoDProblem,
+    options: &TwoDOptions,
+    mut solution: TwoDSolution,
+    guide: Option<(usize, Vec<u64>)>,
+    lower_bound: usize,
+    totals: &mut (usize, usize),
+) -> TwoDSolution {
+    if let Some(guide) = guide
+        && solution.sheet_count > lower_bound
+    {
+        let mut work =
+            super::SolverMetrics2D { iterations: 0, explored_states: 0, notes: Vec::new() };
+        if let Some(improvement) =
+            super::adaptive_spaces::refine(problem, options, &solution, &guide, &mut work)
+        {
+            solution = improvement;
+        }
+        totals.0 = totals.0.saturating_add(work.iterations);
+        totals.1 = totals.1.saturating_add(work.explored_states);
+    }
+    solution
+}
+
 fn invalid(field: &str, reason: &str) -> BinPackingError {
     BinPackingError::InvalidConstraint { field: field.into(), reason: reason.into() }
 }
@@ -378,7 +424,7 @@ fn invalid(field: &str, reason: &str) -> BinPackingError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::two_d::{RectDemand2D, Sheet2D};
+    use crate::two_d::{Placement2D, RectDemand2D, Sheet2D, SolverMetrics2D};
 
     fn squares() -> TwoDProblem {
         TwoDProblem {
@@ -557,6 +603,7 @@ mod tests {
     #[test]
     fn adaptive_results_and_options_round_trip() {
         let options: AdaptiveOptions2D = serde_json::from_str("{}").expect("defaults");
+        assert!(serde_json::from_str::<AdaptiveOptions2D>(r#"{"maxCandidates": 4}"#).is_err());
         let result = solve_2d_adaptive(squares(), options).expect("packing");
         let decoded: AdaptiveSolution2D =
             serde_json::from_str(&serde_json::to_string(&result).expect("encode")).expect("decode");
@@ -762,5 +809,105 @@ mod tests {
         let improved = solve_2d_refined(p.clone(), opts).expect("refined");
         assert_eq!(improved.solution.sheet_count, 3);
         super::super::bounded_search::validate_solution(&p, &improved.solution).expect("replay");
+    }
+
+    #[test]
+    fn refined_skips_single_sheet_refinement_with_edge_kerf_relief() {
+        let mut p = squares();
+        p.sheets[0].edge_kerf_relief = true;
+        let opts = AdaptiveOptions2D {
+            solver: TwoDOptions { guillotine_required: true, ..Default::default() },
+            max_candidates: 1,
+            ..Default::default()
+        };
+        let result = solve_2d_refined(p, opts).expect("edge relief fallback");
+        assert_eq!(result.solution.sheet_count, 1);
+        assert!(result.count_optimal);
+    }
+
+    #[test]
+    fn selection_helpers_propagate_candidate_errors_and_apply_refinement() {
+        let p = squares();
+        let mut best = None;
+        let mut last_error = None;
+        let mut explored = 0;
+        let mut iterations = 0;
+        record_attempt(
+            Err(invalid("solver", "boom")),
+            &mut best,
+            &mut last_error,
+            &mut explored,
+            &mut iterations,
+        );
+        assert!(best.is_none());
+        assert_eq!((explored, iterations), (0, 0));
+
+        let mut scales = Some(super::super::bounds::RefinementGuide::new(&p));
+        let mut lower_bound = 1;
+        let mut guide = None;
+        maybe_strengthen(&p, best.as_ref(), &mut lower_bound, &mut scales, &mut guide);
+        assert!(scales.is_some());
+        assert!(guide.is_none());
+
+        assert!(matches!(
+            finalize_best(None, last_error),
+            Err(BinPackingError::InvalidConstraint { field, reason })
+                if field == "solver" && reason == "boom"
+        ));
+        assert!(matches!(
+            finalize_best(None, None),
+            Err(BinPackingError::InvalidConstraint { field, reason })
+                if field == "solver" && reason == "no candidate succeeded"
+        ));
+
+        let mut pinwheel = squares();
+        pinwheel.demands = [(4, 6, 2), (6, 4, 2), (2, 2, 1)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (width, height, quantity))| RectDemand2D {
+                name: format!("p{i}"),
+                width,
+                height,
+                quantity,
+                can_rotate: false,
+            })
+            .collect();
+        let opts = AdaptiveOptions2D {
+            solver: TwoDOptions { guillotine_required: true, ..Default::default() },
+            max_candidates: 1,
+            ..Default::default()
+        };
+        let unimproved = solve_2d_refined(pinwheel, opts).expect("pinwheel guillotine");
+        assert_eq!(unimproved.lower_bound, 1);
+        assert_eq!(unimproved.solution.sheet_count, 2);
+        assert!(unimproved.solution.guillotine && unimproved.solution.unplaced.is_empty());
+        assert!(!unimproved.count_optimal);
+
+        let mut two_squares = squares();
+        two_squares.demands[0].quantity = 2;
+        let part =
+            Placement2D { name: "square".into(), x: 0, y: 0, width: 5, height: 5, rotated: false };
+        let suboptimal = TwoDSolution::from_layouts(
+            "suboptimal",
+            true,
+            &two_squares.sheets,
+            vec![(0, vec![part.clone()]), (0, vec![part])],
+            Vec::new(),
+            SolverMetrics2D { iterations: 0, explored_states: 0, notes: Vec::new() },
+            0,
+        )
+        .expect("suboptimal fixture");
+        let mut totals = (0, 0);
+        let refined = apply_refinement(
+            &two_squares,
+            &TwoDOptions { guillotine_required: true, seed: Some(0), ..Default::default() },
+            suboptimal,
+            Some((1, vec![25])),
+            1,
+            &mut totals,
+        );
+        assert_eq!(refined.sheet_count, 1);
+        assert!(refined.guillotine && refined.unplaced.is_empty());
+        assert!(totals.0 > 0 && totals.1 > 0);
     }
 }

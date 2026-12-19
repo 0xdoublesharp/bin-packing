@@ -1,3 +1,66 @@
+/** Algorithm selector for `solve1d`. */
+export type OneDAlgorithm =
+  | 'auto'
+  | 'first_fit_decreasing'
+  | 'best_fit_decreasing'
+  | 'local_search'
+  | 'column_generation'
+
+/** Algorithm selector for `solve2d`. */
+export type TwoDAlgorithm =
+  | 'auto'
+  | 'max_rects'
+  | 'max_rects_best_short_side_fit'
+  | 'max_rects_best_long_side_fit'
+  | 'max_rects_bottom_left'
+  | 'max_rects_contact_point'
+  | 'skyline'
+  | 'skyline_min_waste'
+  | 'guillotine'
+  | 'guillotine_best_short_side_fit'
+  | 'guillotine_best_long_side_fit'
+  | 'guillotine_shorter_leftover_axis'
+  | 'guillotine_longer_leftover_axis'
+  | 'guillotine_min_area_split'
+  | 'guillotine_max_area_split'
+  | 'next_fit_decreasing_height'
+  | 'first_fit_decreasing_height'
+  | 'best_fit_decreasing_height'
+  | 'multi_start'
+  | 'rotation_search'
+
+/** Algorithm selector for `solve3d`. */
+export type ThreeDAlgorithm =
+  | 'auto'
+  | 'extreme_points'
+  | 'extreme_points_residual_space'
+  | 'extreme_points_free_volume'
+  | 'extreme_points_bottom_left_back'
+  | 'extreme_points_contact_point'
+  | 'extreme_points_euclidean'
+  | 'guillotine_3d'
+  | 'guillotine_3d_best_short_side_fit'
+  | 'guillotine_3d_best_long_side_fit'
+  | 'guillotine_3d_shorter_leftover_axis'
+  | 'guillotine_3d_longer_leftover_axis'
+  | 'guillotine_3d_min_volume_split'
+  | 'guillotine_3d_max_volume_split'
+  | 'layer_building'
+  | 'layer_building_max_rects'
+  | 'layer_building_skyline'
+  | 'layer_building_guillotine'
+  | 'layer_building_shelf'
+  | 'wall_building'
+  | 'column_building'
+  | 'deepest_bottom_left'
+  | 'deepest_bottom_left_fill'
+  | 'first_fit_decreasing_volume'
+  | 'best_fit_decreasing_volume'
+  | 'multi_start'
+  | 'grasp'
+  | 'local_search'
+  | 'branch_and_bound'
+
 export interface Stock1D {
   name: string
   length: number
@@ -19,7 +82,7 @@ export interface OneDProblem {
 }
 
 export interface OneDOptions {
-  algorithm?: 'auto' | 'first_fit_decreasing' | 'best_fit_decreasing' | 'local_search' | 'column_generation'
+  algorithm?: OneDAlgorithm
   multistart_runs?: number
   improvement_rounds?: number
   column_generation_rounds?: number
@@ -103,7 +166,7 @@ export interface TwoDProblem {
 }
 
 export interface TwoDOptions {
-  algorithm?: 'auto' | 'max_rects' | 'max_rects_best_short_side_fit' | 'max_rects_best_long_side_fit' | 'max_rects_bottom_left' | 'max_rects_contact_point' | 'skyline' | 'skyline_min_waste' | 'guillotine' | 'guillotine_best_short_side_fit' | 'guillotine_best_long_side_fit' | 'guillotine_shorter_leftover_axis' | 'guillotine_longer_leftover_axis' | 'guillotine_min_area_split' | 'guillotine_max_area_split' | 'next_fit_decreasing_height' | 'first_fit_decreasing_height' | 'best_fit_decreasing_height' | 'multi_start' | 'rotation_search'
+  algorithm?: TwoDAlgorithm
   multistart_runs?: number
   beam_width?: number
   guillotine_required?: boolean
@@ -127,10 +190,15 @@ export interface SheetLayout2D {
   height: number
   cost: number
   placements: Placement2D[]
+  /** May round above Number.MAX_SAFE_INTEGER. */
   used_area: number
+  /** May round above Number.MAX_SAFE_INTEGER. */
   waste_area: number
+  /** May round above Number.MAX_SAFE_INTEGER. */
   kerf_area: number
+  /** May round above Number.MAX_SAFE_INTEGER. */
   largest_usable_drop_area: number
+  /** May round above Number.MAX_SAFE_INTEGER. */
   sum_sq_usable_drop_areas: number
 }
 
@@ -145,10 +213,14 @@ export interface TwoDSolution {
   /** Geometric separation with kerf. Use a saw planner to verify finishing trims. */
   guillotine: boolean
   sheet_count: number
+  /** May round above Number.MAX_SAFE_INTEGER. */
   total_waste_area: number
+  /** May round above Number.MAX_SAFE_INTEGER. */
   total_kerf_area: number
   total_cost: number
+  /** May round above Number.MAX_SAFE_INTEGER. */
   max_usable_drop_area: number
+  /** May round above Number.MAX_SAFE_INTEGER. */
   total_sum_sq_usable_drop_areas: number
   layouts: SheetLayout2D[]
   unplaced: RectDemand2D[]
@@ -179,7 +251,7 @@ export interface ThreeDProblem {
 }
 
 export interface ThreeDOptions {
-  algorithm?: 'auto' | 'extreme_points' | 'extreme_points_residual_space' | 'extreme_points_free_volume' | 'extreme_points_bottom_left_back' | 'extreme_points_contact_point' | 'extreme_points_euclidean' | 'guillotine_3d' | 'guillotine_3d_best_short_side_fit' | 'guillotine_3d_best_long_side_fit' | 'guillotine_3d_shorter_leftover_axis' | 'guillotine_3d_longer_leftover_axis' | 'guillotine_3d_min_volume_split' | 'guillotine_3d_max_volume_split' | 'layer_building' | 'layer_building_max_rects' | 'layer_building_skyline' | 'layer_building_guillotine' | 'layer_building_shelf' | 'wall_building' | 'column_building' | 'deepest_bottom_left' | 'deepest_bottom_left_fill' | 'first_fit_decreasing_volume' | 'best_fit_decreasing_volume' | 'multi_start' | 'grasp' | 'local_search' | 'branch_and_bound'
+  algorithm?: ThreeDAlgorithm
   multistart_runs?: number
   improvement_rounds?: number
   beam_width?: number
@@ -252,12 +324,12 @@ export interface ThreeDSolution {
   metrics: SolverMetrics3D
 }
 
-export declare function solve1d(problem: OneDProblem, options?: OneDOptions): OneDSolution
-export declare function solve2d(problem: TwoDProblem, options?: TwoDOptions): TwoDSolution
-export declare function solve3d(problem: ThreeDProblem, options?: ThreeDOptions): ThreeDSolution
-export declare function solve1D(problem: OneDProblem, options?: OneDOptions): OneDSolution
-export declare function solve2D(problem: TwoDProblem, options?: TwoDOptions): TwoDSolution
-export declare function solve3D(problem: ThreeDProblem, options?: ThreeDOptions): ThreeDSolution
+export declare function solve1d(problem: OneDProblem, options?: OneDOptions | null): OneDSolution
+export declare function solve2d(problem: TwoDProblem, options?: TwoDOptions | null): TwoDSolution
+export declare function solve3d(problem: ThreeDProblem, options?: ThreeDOptions | null): ThreeDSolution
+export declare function solve1D(problem: OneDProblem, options?: OneDOptions | null): OneDSolution
+export declare function solve2D(problem: TwoDProblem, options?: TwoDOptions | null): TwoDSolution
+export declare function solve3D(problem: ThreeDProblem, options?: ThreeDOptions | null): ThreeDSolution
 export declare function version(): string
 
 /** Integer constraints in the sheet's original coordinate frame. */

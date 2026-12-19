@@ -1,6 +1,6 @@
 {
   "name": "@0xdoublesharp/bin-packing-wasm",
-  "version": "0.8.2",
+  "version": "0.9.0",
   "description": "Optimize cutting stock, pack sheets and 3D boxes, and nest irregular shapes in browsers, workers, and Node.js with WebAssembly.",
   "homepage": "https://github.com/0xdoublesharp/bin-packing#readme",
   "bugs": {
@@ -97,7 +97,6 @@
       "import": "./dist/three-d/nodejs/bin_packing_wasm.cjs",
       "default": "./dist/three-d/nodejs/bin_packing_wasm.cjs"
     },
-    "./package.json": "./package.json",
     "./irregular": {
       "types": "./dist/irregular/bundler/bin_packing_wasm.d.ts",
       "import": "./dist/irregular/bundler/bin_packing_wasm.js",
@@ -113,7 +112,8 @@
       "require": "./dist/irregular/nodejs/bin_packing_wasm.cjs",
       "import": "./dist/irregular/nodejs/bin_packing_wasm.cjs",
       "default": "./dist/irregular/nodejs/bin_packing_wasm.cjs"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "publishConfig": {
     "access": "public"

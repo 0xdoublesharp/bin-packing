@@ -97,6 +97,7 @@ pub enum ThreeDAlgorithm {
 
 /// A bin (container) entry that demands can be placed inside.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Bin3D {
     /// Human-readable identifier for this bin type.
     pub name: String,
@@ -124,6 +125,7 @@ fn default_rotation_mask() -> RotationMask3D {
 
 /// A demand for a set of identical rectangular boxes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BoxDemand3D {
     /// Human-readable identifier for the demand.
     pub name: String,
@@ -180,7 +182,7 @@ impl Rotation3D {
     }
 
     /// Bit position of this rotation inside [`RotationMask3D`].
-    pub(crate) fn bit(self) -> u8 {
+    pub(crate) const fn bit(self) -> u8 {
         match self {
             Self::Xyz => 0,
             Self::Xzy => 1,
@@ -226,6 +228,16 @@ impl RotationMask3D {
         Self(bits & 0b0011_1111)
     }
 
+    /// Return a mask containing every rotation present in either `self` or `other`.
+    pub const fn union(self, other: Self) -> Self {
+        Self((self.0 | other.0) & Self::ALL.0)
+    }
+
+    /// Construct a mask permitting only the given single [`Rotation3D`].
+    pub const fn from_rotation(rotation: Rotation3D) -> Self {
+        Self(1 << rotation.bit())
+    }
+
     /// Whether this mask contains the given rotation.
     pub fn contains(self, rotation: Rotation3D) -> bool {
         (self.0 & (1 << rotation.bit())) != 0
@@ -248,6 +260,14 @@ impl RotationMask3D {
             Rotation3D::Zyx,
         ];
         ALL.into_iter().filter(move |rot| self.contains(*rot))
+    }
+}
+
+impl std::ops::BitOr for RotationMask3D {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
     }
 }
 
@@ -328,7 +348,7 @@ pub struct SolverMetrics3D {
     /// executed; `local_search` reports the total number of improvement
     /// passes; `grasp` reports the number of restart loops; `guillotine_3d*`
     /// reports the number of beam-expansion steps; `branch_and_bound`
-    /// reports the number of outer search depths visited.
+    /// reports 1 (see `branch_and_bound_nodes` for expanded DFS nodes).
     pub iterations: usize,
     /// Number of states explored during search.
     pub explored_states: usize,
@@ -367,7 +387,7 @@ pub struct ThreeDSolution {
     pub total_waste_volume: u64,
     /// Total material cost across all bins.
     pub total_cost: f64,
-    /// Per-bin layouts in descending order of utilization.
+    /// Per-bin layouts sorted by descending `used_volume` (ties broken by ascending `bin_name`).
     pub layouts: Vec<BinLayout3D>,
     /// Per-bin requirement summary. Populated by `solve_3d` (not by the
     /// individual algorithm) when at least one `Bin3D.quantity` cap is
@@ -385,6 +405,7 @@ pub struct ThreeDSolution {
 
 /// Input problem passed to [`solve_3d`](super::solve_3d).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThreeDProblem {
     /// Available bin types.
     pub bins: Vec<Bin3D>,
@@ -394,6 +415,7 @@ pub struct ThreeDProblem {
 
 /// Options controlling how [`solve_3d`](super::solve_3d) runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThreeDOptions {
     /// Algorithm to dispatch to.
     #[serde(default)]
@@ -445,7 +467,7 @@ impl ThreeDSolution {
     /// and `TwoDSolution::is_better_than`. The tuple is
     /// `(unplaced.len(), bin_count, total_waste_volume, OrderedFloat(total_cost))`.
     /// `guillotine_required` is **not** part of the comparator — that filter
-    /// is enforced by `auto.rs::solve_auto_guillotine` narrowing its
+    /// is enforced by `auto.rs::run_portfolio` narrowing its
     /// candidate set, exactly the same way 2D does it.
     pub(crate) fn is_better_than(&self, other: &Self) -> bool {
         (
@@ -570,13 +592,19 @@ impl ThreeDProblem {
                     bin.name
                 )));
             }
-            if let Some(quantity) = bin.quantity
-                && quantity == 0
-            {
-                return Err(BinPackingError::InvalidInput(format!(
-                    "bin `{}` quantity, if set, must be positive",
-                    bin.name
-                )));
+            if let Some(quantity) = bin.quantity {
+                if quantity == 0 {
+                    return Err(BinPackingError::InvalidInput(format!(
+                        "bin `{}` quantity, if set, must be positive",
+                        bin.name
+                    )));
+                }
+                if quantity > MAX_QUANTITY {
+                    return Err(BinPackingError::InvalidInput(format!(
+                        "bin `{}` quantity {} exceeds the supported maximum of {MAX_QUANTITY}",
+                        bin.name, quantity
+                    )));
+                }
             }
         }
 
@@ -1031,5 +1059,58 @@ mod tests {
         assert_eq!(super::super::count_layouts_by_bin(&choices, &s.layouts), [0; 4]);
         choices.push(bin.clone());
         assert_eq!(super::super::count_layouts_by_bin(&choices, &s.layouts), [0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn rotation_mask_public_combinators_match_constants() {
+        assert_eq!(RotationMask3D::from_rotation(Rotation3D::Xyz), RotationMask3D::XYZ);
+        assert_eq!(RotationMask3D::from_rotation(Rotation3D::Zyx), RotationMask3D::ZYX);
+        assert_eq!(RotationMask3D::XYZ.union(RotationMask3D::ZYX), RotationMask3D::UPRIGHT);
+        assert_eq!(RotationMask3D::XYZ | RotationMask3D::ZYX, RotationMask3D::UPRIGHT);
+        let all = RotationMask3D::XYZ
+            | RotationMask3D::XZY
+            | RotationMask3D::YXZ
+            | RotationMask3D::YZX
+            | RotationMask3D::ZXY
+            | RotationMask3D::ZYX;
+        assert_eq!(all, RotationMask3D::ALL);
+    }
+
+    #[test]
+    fn wire_types_reject_unknown_fields_and_bin_quantity_exceeding_cap() {
+        assert!(
+            serde_json::from_value::<Bin3D>(json!({
+                "name": "b", "width": 1, "height": 1, "depth": 1, "typo": 1
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<BoxDemand3D>(json!({
+                "name": "d", "width": 1, "height": 1, "depth": 1, "quantity": 1, "typo": 1
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ThreeDProblem>(json!({
+                "bins": [], "demands": [], "typo": 1
+            }))
+            .is_err()
+        );
+        assert!(serde_json::from_value::<ThreeDOptions>(json!({"typo": 1})).is_err());
+
+        let mut problem = ThreeDProblem {
+            bins: vec![sample_bin("b", 10, 10, 10)],
+            demands: vec![sample_demand("a", 1, 1, 1, 1)],
+        };
+        problem.bins[0].quantity = Some(MAX_QUANTITY);
+        problem.validate().expect("inclusive bin quantity maximum");
+        if let Some(excess) = MAX_QUANTITY.checked_add(1) {
+            problem.bins[0].quantity = Some(excess);
+            assert!(matches!(
+                problem.validate(),
+                Err(crate::BinPackingError::InvalidInput(reason))
+                    if reason.contains("bin `b` quantity") && reason.contains("exceeds")
+            ));
+        }
     }
 }

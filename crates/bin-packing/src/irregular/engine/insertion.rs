@@ -54,6 +54,8 @@ impl Side {
             self.x
         } else if y == self.end_y {
             self.end_x
+        } else if !self.slope.is_finite() {
+            f64::INFINITY
         } else {
             self.x + (y - self.y) * self.slope
         }
@@ -74,6 +76,10 @@ impl Piece {
         let edges = outline.windows(2).map(|w| Side::new(w[0], w[1], gap)).collect();
         Self { row, w, h, edges }
     }
+
+    pub(super) fn height(&self) -> f64 {
+        self.h
+    }
 }
 
 /// With no gap, only the open overlap of two edge spans matters. A
@@ -88,7 +94,11 @@ fn flush_contacts(left: &Piece, right: &Piece, dy: f64) -> f64 {
             let high = (a.y.max(a.end_y) + dy).min(b.y.max(b.end_y));
             if low < high {
                 let at = if a.slope > b.slope { high } else { low };
-                best = best.max(a.x_at(at - dy) - b.x_at(at));
+                let contact = a.x_at(at - dy) - b.x_at(at);
+                if !contact.is_finite() {
+                    return f64::INFINITY;
+                }
+                best = best.max(contact);
             }
         }
     }
@@ -183,7 +193,11 @@ fn vertex_contacts(vertices: &Piece, edges: &Piece, dy: f64, gap: f64, sign: f64
                 e.x_at(at)
             };
             let radius = (gap * gap - (y - at) * (y - at)).max(0.).sqrt();
-            best = best.max(sign * (p.x - x) + radius);
+            let contact = sign * (p.x - x) + radius;
+            if !contact.is_finite() {
+                return f64::INFINITY;
+            }
+            best = best.max(contact);
         }
     }
     best
@@ -822,5 +836,25 @@ mod tests {
         assert_eq!(one.len(), 2);
         assert!(one.iter().all(|p| p.y == 0.));
         assert_eq!(one[1].x, 1.);
+    }
+
+    #[test]
+    fn a_positive_infinity_slope_bevel_takes_the_conservative_fallback() {
+        let rise = 1e-310;
+        let gap = rise / 2.;
+        let left = [(0., 0.), (2., 0.), (3., rise), (3., 4.), (0., 4.), (0., 0.)];
+        let right = [(0., 0.), (1., rise), (1., 4.), (2., 4.), (2., 0.), (0., 0.)];
+        let pieces = [Piece::new(0, &left, gap), Piece::new(1, &right, gap)];
+        assert!(flush_contacts(&pieces[0], &pieces[1], rise / 2.).is_infinite());
+        assert!(vertex_contacts(&pieces[0], &pieces[1], 0., gap, 1.).is_infinite());
+        let mut graph = Graph {
+            pieces: &pieces,
+            poses: vec![Pose { variant: 0, y: 0., width: 3 }, Pose { variant: 1, y: 0., width: 2 }],
+            by_row: vec![vec![0], vec![1]],
+            cache: vec![EMPTY; 4],
+            tick: 1.,
+            gap,
+        };
+        assert_eq!(graph.distance(0, 1), 4);
     }
 }

@@ -162,11 +162,12 @@ pub(super) fn overlaps(a: FloorRect, b: FloorRect) -> bool {
         && u64::from(b.z) < u64::from(a.z) + u64::from(a.depth)
 }
 
-// Each subtraction emits at most four rectangles per free region. Quadratic
-// containment pruning keeps maximal regions; the explicit cap can omit choices
-// but never introduces occupied material into retained regions.
-fn subtract(spaces: &mut Vec<FloorRect>, excluded: FloorRect) -> bool {
-    let mut next = Vec::new();
+// Each subtraction emits at most four rectangles per free region. Sorting by
+// descending area lets containment pruning check only already-retained larger
+// regions; the explicit cap can omit choices but never introduces occupied
+// material into retained regions.
+pub(super) fn subtract(spaces: &mut Vec<FloorRect>, excluded: FloorRect) -> bool {
+    let mut next = Vec::with_capacity(spaces.len().saturating_mul(2));
     for region in std::mem::take(spaces) {
         if !overlaps(region, excluded) {
             next.push(region);
@@ -193,44 +194,44 @@ fn subtract(spaces: &mut Vec<FloorRect>, excluded: FloorRect) -> bool {
             });
         }
     }
-    next.sort_unstable();
+    next.sort_unstable_by(|a, b| b.area().cmp(&a.area()).then_with(|| a.cmp(b)));
     next.dedup();
-    let mut retained: Vec<_> = next
-        .iter()
-        .enumerate()
-        .filter(|(index, region)| {
-            !next
-                .iter()
-                .enumerate()
-                .any(|(other, container)| other != *index && container.contains(**region))
-        })
-        .map(|(_, &region)| region)
-        .collect();
-    retained.sort_by(|a, b| b.area().cmp(&a.area()).then_with(|| a.cmp(b)));
+    let mut retained: Vec<FloorRect> = Vec::with_capacity(next.len().min(MAX_SPACES));
+    for region in next {
+        if !retained.iter().any(|container| container.contains(region)) {
+            retained.push(region);
+        }
+    }
     let truncated = retained.len() > MAX_SPACES;
     retained.truncate(MAX_SPACES);
     *spaces = retained;
     truncated
 }
 
-pub(super) fn floor_spaces(
-    problem: &LoadingProblem3D,
-    bin_index: usize,
-    stacks: &[StackColumn3D],
-) -> (Vec<FloorRect>, bool) {
-    let bin = &problem.packing.problem.bins[bin_index];
-    let mut spaces = vec![FloorRect { x: 0, z: 0, width: bin.width, depth: bin.depth }];
-    let mut truncated = false;
-    for defect in &bin_rule(problem, bin_index).defects {
-        truncated |= subtract(
-            &mut spaces,
-            FloorRect { x: defect.x, z: defect.z, width: defect.width, depth: defect.depth },
-        );
-    }
-    for stack in stacks {
-        truncated |= subtract(&mut spaces, stack_rect(stack));
-    }
-    (spaces, truncated)
+pub(super) fn empty_floor_spaces(problem: &LoadingProblem3D) -> Vec<(Vec<FloorRect>, bool)> {
+    problem
+        .packing
+        .problem
+        .bins
+        .iter()
+        .enumerate()
+        .map(|(bin_index, bin)| {
+            let mut spaces = vec![FloorRect { x: 0, z: 0, width: bin.width, depth: bin.depth }];
+            let mut truncated = false;
+            for defect in &bin_rule(problem, bin_index).defects {
+                truncated |= subtract(
+                    &mut spaces,
+                    FloorRect {
+                        x: defect.x,
+                        z: defect.z,
+                        width: defect.width,
+                        depth: defect.depth,
+                    },
+                );
+            }
+            (spaces, truncated)
+        })
+        .collect()
 }
 
 pub(super) fn density_fits(
@@ -419,4 +420,20 @@ pub(super) fn anchors(
     zs.sort_unstable();
     zs.dedup();
     xs.into_iter().flat_map(|x| zs.iter().copied().map(move |z| (x, z))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unloading_pair_handles_equal_groups_and_none_mode() {
+        let a = FloorRect { x: 0, z: 0, width: 2, depth: 2 };
+        let b = FloorRect { x: 2, z: 0, width: 2, depth: 2 };
+        assert!(unloading_pair(UnloadingConstraint3D::OnlyXMovements, a, 1, b, 1));
+        assert!(unloading_pair(UnloadingConstraint3D::None, a, 0, b, 1));
+        assert!(unloading_pair(UnloadingConstraint3D::None, a, 1, b, 0));
+        assert!(!unloading_pair(UnloadingConstraint3D::IncreasingX, a, 0, b, 1));
+        assert!(unloading_pair(UnloadingConstraint3D::IncreasingX, a, 1, b, 0));
+    }
 }

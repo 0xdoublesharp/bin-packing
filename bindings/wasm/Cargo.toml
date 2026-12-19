@@ -14,7 +14,7 @@ name = "bin_packing_wasm"
 
 [dependencies]
 bin-packing = { path = "../../crates/bin-packing", default-features = false }
-js-sys = "0.3"
+js-sys.workspace = true
 serde.workspace = true
 # Not optional: the plain-object entry points bridge through serde_json (via
 # `JSON.stringify`/`JSON.parse`) so that `u64`/`u128` solution fields are
@@ -39,9 +39,8 @@ json = []
 [lints]
 workspace = true
 
-# Size-optimized release profile. `wasm-pack build --release` will pick this up
-# via the workspace. Users who want smaller output can still post-process with
-# `wasm-opt -Oz` via wasm-pack's `[package.metadata.wasm-pack.profile.release]`
-# table below.
+# `wasm-pack build --release` uses the workspace `[profile.release]`
+# (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`) and then
+# post-processes the linked binary with `wasm-opt -Oz` below.
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]

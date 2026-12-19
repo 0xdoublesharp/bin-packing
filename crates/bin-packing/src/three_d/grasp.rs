@@ -27,41 +27,34 @@ use super::local_search::improve;
 use super::model::{ItemInstance3D, ThreeDOptions, ThreeDProblem, ThreeDSolution};
 use crate::Result;
 
-/// α parameter for the RCL threshold: items in the top `(1-α)` fraction of
-/// volume are eligible for random selection.
-const GRASP_ALPHA: f64 = 0.3;
+/// Integer numerator for the RCL threshold `(7 / 10) * max_volume` (α = 0.3).
+const RCL_NUMERATOR: u128 = 7;
+
+/// Integer denominator for the RCL threshold `(7 / 10) * max_volume` (α = 0.3).
+const RCL_DENOMINATOR: u128 = 10;
 
 /// Default PRNG seed when the caller does not supply `options.seed`.
 const DEFAULT_SEED: u64 = 0;
 
 /// Build an RCL-ordered item list for a single GRASP construction phase.
 ///
-/// At each step the remaining items are evaluated by volume. Items whose
-/// volume is at least `(1.0 - α) × max_volume` form the RCL; one is picked
-/// uniformly at random. The maximum itself always meets the threshold,
-/// including when all volumes are zero.
-fn rcl_order(mut items: Vec<ItemInstance3D>, rng: &mut SmallRng) -> Vec<ItemInstance3D> {
-    let mut ordered = Vec::with_capacity(items.len());
+/// Sorts the remaining items once by descending volume and, at each step,
+/// binary-searches the exact integer threshold `max_volume * 7 / 10` to find
+/// the RCL prefix, picking one item uniformly at random without inner heap
+/// allocations. The maximum itself always meets the threshold, including when
+/// all volumes are zero.
+fn rcl_order(items: Vec<ItemInstance3D>, rng: &mut SmallRng) -> Vec<ItemInstance3D> {
+    let mut remaining: Vec<(u64, ItemInstance3D)> =
+        items.into_iter().map(|it| (volume_u64(it.width, it.height, it.depth), it)).collect();
+    remaining.sort_by_key(|a| std::cmp::Reverse(a.0));
 
-    while !items.is_empty() {
-        // Compute volumes and find the maximum.
-        let volumes: Vec<u64> =
-            items.iter().map(|it| volume_u64(it.width, it.height, it.depth)).collect();
-
-        let max_vol = *volumes.iter().max().unwrap_or(&0);
-
-        // Build the RCL: indices of items with volume >= threshold.
-        let threshold = (max_vol as f64 * (1.0 - GRASP_ALPHA)) as u64;
-        let rcl: Vec<usize> = volumes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &v)| if v >= threshold { Some(i) } else { None })
-            .collect();
-
-        let chosen_idx = rcl[rng.random_range(0..rcl.len())];
-
-        // Remove the chosen item from `items` and append it to `ordered`.
-        ordered.push(items.swap_remove(chosen_idx));
+    let mut ordered = Vec::with_capacity(remaining.len());
+    while !remaining.is_empty() {
+        let max_vol = remaining[0].0;
+        let threshold = (u128::from(max_vol) * RCL_NUMERATOR / RCL_DENOMINATOR) as u64;
+        let rcl_len = remaining.partition_point(|(vol, _)| *vol >= threshold);
+        let chosen_idx = rng.random_range(0..rcl_len);
+        ordered.push(remaining.remove(chosen_idx).1);
     }
 
     ordered
@@ -123,7 +116,7 @@ pub(super) fn solve_grasp(
         match result {
             Ok((_run, candidate)) => {
                 best = Some(match best.take() {
-                    Some(current) if current.is_better_than(&candidate) => current,
+                    Some(current) if !candidate.is_better_than(&current) => current,
                     _ => candidate,
                 });
             }
@@ -253,5 +246,95 @@ mod tests {
             assert_eq!(solution.total_cost, f64::MAX);
             assert!(solution.metrics.notes.iter().any(|note| note.contains("total 3D bin cost")));
         }
+    }
+
+    #[test]
+    fn grasp_keeps_first_run_on_exact_ties_and_uses_exact_rcl_threshold() {
+        let problem = ThreeDProblem {
+            bins: vec![bin(10, 10, 10)],
+            demands: vec![
+                BoxDemand3D {
+                    name: "big".into(),
+                    width: 10,
+                    height: 1,
+                    depth: 1,
+                    quantity: 1,
+                    allowed_rotations: RotationMask3D::XYZ,
+                },
+                BoxDemand3D {
+                    name: "edge".into(),
+                    width: 7,
+                    height: 1,
+                    depth: 1,
+                    quantity: 1,
+                    allowed_rotations: RotationMask3D::XYZ,
+                },
+                BoxDemand3D {
+                    name: "small".into(),
+                    width: 6,
+                    height: 1,
+                    depth: 1,
+                    quantity: 1,
+                    allowed_rotations: RotationMask3D::XYZ,
+                },
+            ],
+        };
+        // With max_vol=10, threshold = 10 * 7 / 10 = 7: `small` (6) can never be chosen first.
+        let base_items = problem.expanded_items();
+        for seed in 0..32 {
+            let mut rng = SmallRng::seed_from_u64(seed);
+            let ordered = rcl_order(base_items.clone(), &mut rng);
+            assert_ne!(ordered[0].name, "small");
+        }
+        let one_run = solve_grasp(&problem, &options_with(5, 1)).expect("one run");
+        let many_runs = solve_grasp(&problem, &options_with(5, 8)).expect("many runs");
+        assert_eq!(many_runs.layouts, one_run.layouts);
+    }
+
+    #[test]
+    fn grasp_replaces_incumbent_when_a_later_iteration_improves() {
+        // With bin width 12 and items of widths 7 and 5, threshold = 7 * 7 / 10 = 4,
+        // so both widths stay in the RCL. Any ordering that pairs two 5s opens 5+ bins,
+        // while pairing 7+5 packs into 4 bins.
+        let problem = ThreeDProblem {
+            bins: vec![bin(12, 1, 1)],
+            demands: vec![
+                BoxDemand3D {
+                    name: "seven".into(),
+                    width: 7,
+                    height: 1,
+                    depth: 1,
+                    quantity: 4,
+                    allowed_rotations: RotationMask3D::XYZ,
+                },
+                BoxDemand3D {
+                    name: "five".into(),
+                    width: 5,
+                    height: 1,
+                    depth: 1,
+                    quantity: 4,
+                    allowed_rotations: RotationMask3D::XYZ,
+                },
+            ],
+        };
+        let mut improved_after_first = false;
+        for seed in 0..32 {
+            let one_run = solve_grasp(
+                &problem,
+                &ThreeDOptions { improvement_rounds: 0, ..options_with(seed, 1) },
+            )
+            .expect("single run");
+            let many_runs = solve_grasp(
+                &problem,
+                &ThreeDOptions { improvement_rounds: 0, ..options_with(seed, 16) },
+            )
+            .expect("multi run");
+            assert!(!one_run.is_better_than(&many_runs));
+            if many_runs.is_better_than(&one_run) {
+                improved_after_first = true;
+                break;
+            }
+        }
+        assert!(improved_after_first, "later GRASP iteration should beat a worse initial run");
     }
 }

@@ -103,16 +103,23 @@ structure NestedItem where
   height : Nat
   recess : Nat
 
+def aboveBase (item : NestedItem) : List NestedItem → Prop
+  | [] => True
+  | next :: _ => item.y < next.y
+
+instance (item : NestedItem) (rest : List NestedItem) : Decidable (aboveBase item rest) := by
+  cases rest <;> unfold aboveBase <;> infer_instance
+
 def Nested (finalTop : Nat) (base : Nat) : List NestedItem → Prop
   | [] => base = finalTop
   | item :: rest =>
-    item.recess < item.height ∧ item.y + item.recess = base ∧
+    (item.recess < item.height ∧ aboveBase item rest) ∧ item.y + item.recess = base ∧
       Nested finalTop (item.y + item.height) rest
 
 def checkNesting (finalTop : Nat) (base : Nat) : List NestedItem → Bool
   | [] => decide (base = finalTop)
   | item :: rest =>
-    decide (item.recess < item.height ∧ item.y + item.recess = base) &&
+    decide ((item.recess < item.height ∧ aboveBase item rest) ∧ item.y + item.recess = base) &&
       checkNesting finalTop (item.y + item.height) rest
 
 theorem checkNesting_iff (items : List NestedItem) (base finalTop : Nat) :
@@ -124,7 +131,7 @@ theorem nested_top_monotone (items : List NestedItem) (base finalTop : Nat)
   induction items generalizing base with
   | nil => simpa [Nested] using Nat.le_of_eq h
   | cons item rest ih =>
-    obtain ⟨hrecess, hbase, hrest⟩ := h
+    obtain ⟨⟨hrecess, _⟩, hbase, hrest⟩ := h
     have htop := ih _ hrest
     omega
 
@@ -139,6 +146,34 @@ theorem nested_items_under_top (items : List NestedItem) (base finalTop : Nat)
     rcases List.mem_cons.mp hm with rfl | hm
     · exact nested_top_monotone rest _ _ hrest
     · exact ih _ hrest current hm
+
+/-- Each nested item rests strictly above the base of the item directly supporting it. -/
+theorem nested_strictly_ascending (items : List NestedItem) (base finalTop : Nat)
+    (h : Nested finalTop base items) : items.Pairwise (fun a b => a.y < b.y) := by
+  induction items generalizing base with
+  | nil => exact .nil
+  | cons item rest ih =>
+    obtain ⟨⟨_, habove⟩, _, hrest⟩ := h
+    have htail := ih _ hrest
+    refine .cons ?_ htail
+    cases rest with
+    | nil => intro _ hm; simp at hm
+    | cons next _ =>
+      have hnext : item.y < next.y := habove
+      have hbelow := (List.pairwise_cons.mp htail).1
+      intro other hm
+      rcases List.mem_cons.mp hm with rfl | hm
+      · exact hnext
+      · exact Nat.lt_trans hnext (hbelow other hm)
+
+/-- Strictly ascending bases imply each nested recess is smaller than the supporting height. -/
+theorem nested_recess_lt_prev_height {item next : NestedItem} {rest : List NestedItem}
+    {base finalTop : Nat} (h : Nested finalTop base (item :: next :: rest)) :
+    next.recess < item.height := by
+  obtain ⟨⟨_, habove⟩, _, hrest⟩ := h
+  obtain ⟨_, hnextBase, _⟩ := hrest
+  have hlt : item.y < next.y := habove
+  omega
 
 def Axles.scale (axles : Axles) : Int :=
   2 * (axles.rear_position : Int) - 2 * (axles.front_position : Int)

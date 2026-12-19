@@ -392,7 +392,7 @@ def audit_lean_source(path, source):
     normalized = code.replace('«', ' ').replace('»', ' ')
     forbidden = re.search(
         r"(?<![\w'])(?:sorry|admit|axiom|native_decide|unsafe|debug\s*\.\s*skipKernelTC|"
-        r"implemented_by|extern|partial\s+def)(?![\w'])", normalized)
+        r"implemented_by|extern|partial)(?![\w'])", normalized)
     if forbidden:
         line = code.count('\n', 0, forbidden.start()) + 1
         raise ValueError(f'{path}:{line}: forbidden Lean token {source[forbidden.start():forbidden.end()]}')
@@ -424,20 +424,25 @@ run_cmd do
   let allowed := [`propext, `Quot.sound, `Classical.choice]
   let env ← getEnv
   let mut theorems := 0
+  let mut definitions := 0
   for (name, info) in env.constants.toList do
     let some idx := env.getModuleIdxFor? name | continue
     let owner := env.header.moduleNames[idx]!
     unless modules.contains owner do continue
     if info.isAxiom then
       throwError "unexpected axiom declaration {{name}} in {{owner}}"
-    if info.isTheorem then
+    if info.isTheorem || info.isDefinition then
       for assumption in ← Lean.collectAxioms name do
         unless allowed.contains assumption do
-          throwError "unexpected axiom {{assumption}} in theorem {{name}} from {{owner}}"
-      theorems := theorems + 1
+          let kind := if info.isTheorem then "theorem" else "definition"
+          throwError "unexpected axiom {{assumption}} in {{kind}} {{name}} from {{owner}}"
+      if info.isTheorem then
+        theorems := theorems + 1
+      else
+        definitions := definitions + 1
   if theorems == 0 then
     throwError "no local Lean theorems found"
-  IO.println s!"Kernel-audited {{theorems}} local Lean theorems."
+  IO.println s!"Kernel-audited {{theorems}} local Lean theorems and {{definitions}} definitions."
 '''
     # Build all modules from source with the audit flags, including the checker's entry module.
     with TemporaryDirectory(prefix='bin-packing-lean-audit-') as directory:

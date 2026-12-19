@@ -292,4 +292,35 @@ mod tests {
             assert_eq!(result.selected, [0, 2]);
         }
     }
+
+    #[test]
+    fn staged_open_dimension_search_handles_kerfed_sheet_crops_without_crashing() {
+        for (side, expected_width) in [(10u32, 15u32), (5u32, 11u32)] {
+            let mut p = problem();
+            p.profits.clear();
+            p.packing.packing.problem.sheets[0].width = 100;
+            p.packing.packing.problem.sheets[0].height = 100;
+            p.packing.packing.problem.sheets[0].kerf = 5;
+            p.packing.packing.problem.demands = vec![RectDemand2D {
+                name: "part".into(),
+                width: side,
+                height: side,
+                quantity: 1,
+                can_rotate: false,
+            }];
+            let r = solve_2d_staged_optimized(
+                p,
+                OptimizationOptions {
+                    objective: PackingObjective::OpenDimensionX,
+                    ..Default::default()
+                },
+            )
+            .expect("kerfed staged open dimension search");
+            assert!(r.report.complete);
+            assert_eq!(r.report.selected_quantities, vec![1]);
+            assert_eq!(r.report.open_extents, vec![expected_width, 100]);
+            validate_2d_staged(&r.effective_problem, &r.solution)
+                .expect("cropped kerfed staged tree");
+        }
+    }
 }

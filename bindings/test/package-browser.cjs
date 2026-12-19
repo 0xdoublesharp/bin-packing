@@ -5,8 +5,11 @@ const path=require('node:path');
 async function main() {
   const {chromium}=require(process.argv[2]||'playwright');
   const routes={'/':null};
-  for(const variant of ['combined','one-d','two-d','three-d','irregular'])for(const file of ['bin_packing_wasm.js','bin_packing_wasm_bg.wasm'])
-    routes[`/${variant}/${file}`]=path.join(__dirname,`../wasm/dist/${variant==='combined'?'':variant+'/'}web/${file}`);
+  for(const variant of ['combined','one-d','two-d','three-d','irregular']) {
+    const prefix=variant==='combined'?'':variant+'/';
+    routes[`/${variant}/web/bin_packing_wasm.js`]=path.join(__dirname,`../wasm/dist/${prefix}web/bin_packing_wasm.js`);
+    routes[`/${variant}/bundler/bin_packing_wasm_bg.wasm`]=path.join(__dirname,`../wasm/dist/${prefix}bundler/bin_packing_wasm_bg.wasm`);
+  }
   const server=createServer(async(req,res)=>{
     try {
       if(!(req.url in routes)){res.writeHead(404);res.end();return;}
@@ -23,7 +26,7 @@ async function main() {
     const results=[];
     for(const [variant,dimensions]of [['combined',[1,2,3,'irregular']],['one-d',[1]],['two-d',[2]],['three-d',[3]],['irregular',['irregular']]]) {
       results.push(await page.evaluate(async({variant,dimensions})=>{
-        const api=await import(`/${variant}/bin_packing_wasm.js`);await api.default();
+        const api=await import(`/${variant}/web/bin_packing_wasm.js`);await api.default();
         packageContract(api,dimensions);return {variant,dimensions,result:'passed'};
       },{variant,dimensions}));
     }

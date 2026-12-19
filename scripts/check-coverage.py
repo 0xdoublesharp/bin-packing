@@ -77,6 +77,49 @@ def block_end(text, start):
     raise ValueError('unterminated test item')
 
 
+def split_cfg_args(expr):
+    """Split top-level comma-separated arguments inside a cfg predicate list."""
+    args, depth, start = [], 0, 0
+    for index, character in enumerate(expr):
+        if character == '(':
+            depth += 1
+        elif character == ')':
+            depth -= 1
+            if depth < 0:
+                return None
+        elif character == ',' and depth == 0:
+            args.append(expr[start:index].strip())
+            start = index + 1
+    if depth != 0:
+        return None
+    args.append(expr[start:].strip())
+    return [arg for arg in args if arg]
+
+
+def is_test_only_cfg(expr):
+    """True when a cfg expression can only be enabled under cfg(test)."""
+    expr = expr.strip()
+    if expr == 'test':
+        return True
+    if expr.startswith('all(') and expr.endswith(')'):
+        args = split_cfg_args(expr[4:-1])
+        return args is not None and any(is_test_only_cfg(arg) for arg in args)
+    return False
+
+
+def has_executable_production_code(path, spans):
+    """Return True when a Rust source has non-test code that llvm-cov should report."""
+    text = path.read_text()
+    masked = ['\n' if character == '\n' else ' ' for character in text]
+    for index, character in code_characters(text):
+        masked[index] = character
+    live = '\n'.join(
+        line for number, line in enumerate(''.join(masked).splitlines(), 1)
+        if not any(start <= number <= end for start, end in spans)
+    )
+    return bool(re.search(r'\bfn\b', live))
+
+
 def test_scope(core):
     """Find formatted top-level cfg(test) items and their external module trees."""
     ranges, external = {}, set()
@@ -89,8 +132,9 @@ def test_scope(core):
         spans = []
         # A conjunctive feature gate still requires test. any(test, feature)
         # can compile into the shipping library and must stay in scope.
-        test_only = r'(?:test|all\(test,\s*feature\s*=\s*\))'
-        for marker in re.finditer(rf'^([ \t]*)#\[cfg\({test_only}\)\][ \t]*\n', code, re.MULTILINE):
+        for marker in re.finditer(r'^([ \t]*)#\[cfg\(([^]]+)\)\][ \t]*\n', code, re.MULTILINE):
+            if not is_test_only_cfg(marker.group(2)):
+                continue
             offset = marker.end()
             start = text.count('\n', 0, marker.start()) + 1
             explicit = re.match(r'#\[path = "([^"\n]+)"\]\n', text[offset:])
@@ -111,7 +155,7 @@ def test_scope(core):
                     external.add((path.parent / explicit.group(1)).resolve())
                 else:
                     parent = path.parent if path.name in {'mod.rs', 'lib.rs'} else path.with_suffix('')
-                    module_path = parent / module.group(1)
+                    module_path = (parent / module.group(1)).resolve()
                     external.update({module_path.with_suffix('.rs'), module_path})
                 last = offset + module.end()
             elif use:
@@ -129,6 +173,7 @@ def test_scope(core):
 
 def summarize_lcov(text, workspace, source_dir='crates/bin-packing/src'):
     """Count unique LCOV source lines and branch outcomes in production library code."""
+    workspace = Path(workspace).resolve()
     core = (workspace / source_dir).resolve()
     ranges, external = test_scope(core)
     files, seen = [], set()
@@ -172,6 +217,15 @@ def summarize_lcov(text, workspace, source_dir='crates/bin-packing/src'):
             'missing_branches': [list(key) for key, count in branches.items() if count == 0],
             'excluded_test_ranges': ranges[path],
         })
+    missing = sorted(
+        str(path.relative_to(core))
+        for path, spans in ranges.items()
+        if path not in seen
+        and not any(path == item or path.is_relative_to(item) for item in external)
+        and has_executable_production_code(path, spans)
+    )
+    if missing:
+        raise ValueError(f'production sources missing from LCOV: {", ".join(missing)}')
     totals = {key: sum(item[key] for item in files) for key in ['lines', 'lines_hit', 'branches', 'branches_hit']}
     if not totals['lines'] or not totals['branches']:
         raise ValueError('production line and branch coverage data are required')
@@ -250,7 +304,7 @@ def measure(args, workspace=ROOT, source_dir='crates/bin-packing/src', package=N
     profile = output / 'coverage.profdata'
     run([str(llvm / 'llvm-profdata'), 'merge', '-sparse', *map(str, raw), '-o', str(profile)], output / 'merge.log', env)
     export = [str(llvm / 'llvm-cov'), 'export', artifacts[0], '--instr-profile=' + str(profile),
-              '--include-filename-regex=' + re.escape(str(workspace / source_dir)) + '/',
+              '--include-filename-regex=' + re.escape(str((workspace / source_dir).resolve())) + '/',
               *['--object=' + artifact for artifact in artifacts[1:]]]
     for kind, name in [('lcov', 'coverage.lcov'), ('text', 'coverage.json')]:
         with (output / name).open('w') as data, (output / (name + '.stderr')).open('w') as errors:

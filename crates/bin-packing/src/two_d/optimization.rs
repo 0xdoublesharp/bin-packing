@@ -48,6 +48,12 @@ pub(super) fn cropped(
     let stock = &mut result.problem.sheets[0];
     stock.width = extents[0];
     stock.height = extents[1];
+    if u64::from(stock.kerf) * 2 >= u64::from(stock.width.min(stock.height)) {
+        return Err(BinPackingError::InvalidConstraint {
+            field: "open_extent".into(),
+            reason: "crop cannot accommodate stock kerf".into(),
+        });
+    }
     stock.quantity = Some(stock.quantity.unwrap_or(1).min(1));
     if let Some(c) = result.constraints.first_mut() {
         if u64::from(c.trim_left) + u64::from(c.trim_right) >= u64::from(stock.width)
@@ -328,6 +334,35 @@ mod tests {
             d.width = w;
             d.height = h;
             assert_eq!(fits_stock(&p, 0), expected);
+        }
+    }
+
+    #[test]
+    fn open_dimension_search_handles_kerfed_sheet_crops_without_crashing() {
+        for side in [10u32, 5u32] {
+            let mut p = problem();
+            p.profits.clear();
+            p.packing.problem.sheets[0].width = 100;
+            p.packing.problem.sheets[0].height = 100;
+            p.packing.problem.sheets[0].kerf = 5;
+            p.packing.problem.demands = vec![RectDemand2D {
+                name: "part".into(),
+                width: side,
+                height: side,
+                quantity: 1,
+                can_rotate: false,
+            }];
+            let r = solve_2d_optimized(
+                p,
+                OptimizationOptions {
+                    objective: PackingObjective::OpenDimensionX,
+                    ..Default::default()
+                },
+            )
+            .expect("kerfed open dimension search");
+            assert!(r.report.complete);
+            assert_eq!(r.report.selected_quantities, vec![1]);
+            assert_eq!(r.report.open_extents, vec![11, 100]);
         }
     }
 }

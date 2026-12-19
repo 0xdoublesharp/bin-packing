@@ -117,7 +117,7 @@ fn run_portfolio<const HYBRID: bool>(
             Ordinary(super::extreme_points::solve_extreme_points_contact_point),
             Ordinary(super::guillotine::solve_guillotine_3d),
             Layers,
-            Ordinary(super::sorted::solve_first_fit_decreasing_volume),
+            Ordinary(super::sorted::solve_best_fit_decreasing_volume),
             Ordinary(super::multi_start::solve_multi_start),
             Ordinary(super::local_search::solve_local_search),
         ];

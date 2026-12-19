@@ -123,29 +123,20 @@ fn solve_with_budget(
     let mut patterns = Vec::new();
     if bound < heuristic.stock_count {
         patterns = initial_patterns(&quantities, &weights, capacity);
-        let mut seen = patterns.iter().cloned().collect::<HashSet<_>>();
-        for _ in 0..options.column_generation_rounds {
-            let Ok(dual) = solve_dual_lp(&patterns, &quantities) else {
-                break;
-            };
-            // Underpricing a bar could certify a false lower bound. Discard
-            // the entire interrupted round, including its proposed prices.
-            let Some(priced) =
-                best_pricing_pattern(&weights, &quantities, &dual, capacity, &mut pricing_work)
-            else {
-                heuristic.metrics.notes.push("pricing work limit reached".into());
-                break;
-            };
-            bound = bound.max(priced.bound);
-            if bound == heuristic.stock_count
-                || priced.value <= PRICE_SCALE
-                || !seen.insert(priced.pattern.clone())
-            {
-                break;
-            }
-            patterns.push(priced.pattern);
-            generated_patterns += 1;
-        }
+        let config = PricingConfig {
+            quantities: &quantities,
+            weights: &weights,
+            capacity,
+            rounds: options.column_generation_rounds,
+            incumbent_bars: heuristic.stock_count,
+        };
+        generated_patterns = run_column_generation(
+            &mut patterns,
+            &config,
+            &mut bound,
+            &mut pricing_work,
+            &mut heuristic.metrics.notes,
+        );
     }
 
     // A witness matching a global lower bound is optimal independently of
@@ -219,22 +210,7 @@ fn solve_with_budget(
         return Ok(heuristic);
     };
 
-    let mut remaining = quantities;
-    let mut selected_patterns = Vec::with_capacity(best_count);
-    while remaining.iter().any(|count| *count > 0) {
-        let choice = cache.get(&remaining).and_then(|entry| entry.choice).ok_or_else(|| {
-            BinPackingError::Unsupported(
-                "pattern-search reconstruction failed to recover the incumbent".to_string(),
-            )
-        })?;
-        let pattern = &patterns[choice];
-        subtract_pattern(&mut remaining, pattern).ok_or_else(|| {
-            BinPackingError::Unsupported(
-                "pattern-search reconstruction produced an infeasible subtraction".to_string(),
-            )
-        })?;
-        selected_patterns.push(pattern);
-    }
+    let selected_patterns = reconstruct_patterns(quantities, &patterns, &cache, best_count)?;
 
     let build_context = BuildContext {
         stock,
@@ -249,6 +225,76 @@ fn solve_with_budget(
     let solution = build_solution_from_patterns(&build_context, &selected_patterns);
 
     Ok(solution)
+}
+
+struct PricingConfig<'a> {
+    quantities: &'a [usize],
+    weights: &'a [u32],
+    capacity: u32,
+    rounds: usize,
+    incumbent_bars: usize,
+}
+
+fn run_column_generation(
+    patterns: &mut Vec<Pattern>,
+    config: &PricingConfig<'_>,
+    bound: &mut usize,
+    pricing_work: &mut usize,
+    notes: &mut Vec<String>,
+) -> usize {
+    let mut generated_patterns = 0;
+    let mut seen = patterns.iter().cloned().collect::<HashSet<_>>();
+    for _ in 0..config.rounds {
+        let Ok(dual) = solve_dual_lp(patterns, config.quantities) else {
+            break;
+        };
+        // Underpricing a bar could certify a false lower bound. Discard
+        // the entire interrupted round, including its proposed prices.
+        let Some(priced) = best_pricing_pattern(
+            config.weights,
+            config.quantities,
+            &dual,
+            config.capacity,
+            pricing_work,
+        ) else {
+            notes.push("pricing work limit reached".into());
+            break;
+        };
+        *bound = (*bound).max(priced.bound);
+        if *bound == config.incumbent_bars
+            || priced.value <= PRICE_SCALE
+            || !seen.insert(priced.pattern.clone())
+        {
+            break;
+        }
+        patterns.push(priced.pattern);
+        generated_patterns += 1;
+    }
+    generated_patterns
+}
+
+fn reconstruct_patterns<'a>(
+    mut remaining: Vec<usize>,
+    patterns: &'a [Pattern],
+    cache: &HashMap<Vec<usize>, SearchEntry>,
+    expected_count: usize,
+) -> Result<Vec<&'a Pattern>> {
+    let mut selected_patterns = Vec::with_capacity(expected_count);
+    while remaining.iter().any(|count| *count > 0) {
+        let choice = cache.get(&remaining).and_then(|entry| entry.choice).ok_or_else(|| {
+            BinPackingError::Unsupported(
+                "pattern-search reconstruction failed to recover the incumbent".to_string(),
+            )
+        })?;
+        let pattern = &patterns[choice];
+        subtract_pattern(&mut remaining, pattern).ok_or_else(|| {
+            BinPackingError::Unsupported(
+                "pattern-search reconstruction produced an infeasible subtraction".to_string(),
+            )
+        })?;
+        selected_patterns.push(pattern);
+    }
+    Ok(selected_patterns)
 }
 
 fn build_solution_from_patterns(context: &BuildContext<'_>, patterns: &[&Pattern]) -> OneDSolution {
@@ -477,11 +523,33 @@ fn solve_dual_lp(patterns: &[Pattern], quantities: &[usize]) -> Result<Vec<f64>>
         tableau[height - 1][column] = -(*quantity as f64);
     }
 
-    for _ in 0..10_000 {
-        let entering =
-            (0..(width - 1)).filter(|column| tableau[height - 1][*column] < -1e-9).min_by(
+    solve_dual_tableau(&mut tableau, &mut basis, variable_count, 10_000, 96)
+}
+
+// `solve_dual_lp` initializes every entry from finite values and `pivot`
+// rejects any non-finite entry before returning `Ok(())`, so tableau entries
+// remain finite across iterations.
+fn solve_dual_tableau(
+    tableau: &mut [Vec<f64>],
+    basis: &mut [usize],
+    variable_count: usize,
+    max_pivots: usize,
+    bland_after: usize,
+) -> Result<Vec<f64>> {
+    let constraint_count = basis.len();
+    let height = tableau.len();
+    let width = tableau[0].len();
+    const EPS: f64 = 1e-9;
+
+    for pivot_step in 0..max_pivots {
+        // Use Dantzig's rule initially, switching to Bland's rule after `bland_after` pivots.
+        let entering = if pivot_step < bland_after {
+            (0..(width - 1)).filter(|column| tableau[height - 1][*column] < -EPS).min_by(
                 |left, right| tableau[height - 1][*left].total_cmp(&tableau[height - 1][*right]),
-            );
+            )
+        } else {
+            (0..(width - 1)).find(|column| tableau[height - 1][*column] < -EPS)
+        };
 
         let Some(entering) = entering else {
             let mut values = vec![0.0; variable_count];
@@ -494,30 +562,56 @@ fn solve_dual_lp(patterns: &[Pattern], quantities: &[usize]) -> Result<Vec<f64>>
             return Ok(values);
         };
 
-        let leaving = (0..constraint_count)
-            .filter_map(|row| {
-                let coefficient = tableau[row][entering];
-                (coefficient > 1e-9).then(|| (row, tableau[row][width - 1] / coefficient))
-            })
-            .min_by(|left, right| left.1.total_cmp(&right.1))
-            .map(|(row, _)| row)
-            .ok_or_else(|| {
-                BinPackingError::Unsupported("dual simplex became unbounded".to_string())
-            })?;
+        let mut leaving: Option<(usize, f64)> = None;
+        for (row, current_row) in tableau.iter().enumerate().take(constraint_count) {
+            let coefficient = current_row[entering];
+            if coefficient <= EPS {
+                continue;
+            }
+            let ratio = current_row[width - 1] / coefficient;
+            if !ratio.is_finite() {
+                return Err(BinPackingError::Unsupported(
+                    "dual simplex encountered non-finite pivot ratio".to_string(),
+                ));
+            }
+            let better = match leaving {
+                None => true,
+                Some((best_row, best_ratio)) => {
+                    ratio < best_ratio - 1e-12
+                        || ((ratio - best_ratio).abs() <= 1e-12 && basis[row] < basis[best_row])
+                }
+            };
+            if better {
+                leaving = Some((row, ratio));
+            }
+        }
+        let Some((leaving, _)) = leaving else {
+            return Err(BinPackingError::Unsupported("dual simplex became unbounded".to_string()));
+        };
 
-        pivot(&mut tableau, leaving, entering);
+        pivot(tableau, leaving, entering)?;
         basis[leaving] = entering;
     }
 
     Err(BinPackingError::Unsupported("dual simplex exceeded the pivot iteration limit".to_string()))
 }
 
-fn pivot(tableau: &mut [Vec<f64>], pivot_row: usize, pivot_column: usize) {
+fn pivot(tableau: &mut [Vec<f64>], pivot_row: usize, pivot_column: usize) -> Result<()> {
     let width = tableau[0].len();
     let pivot_value = tableau[pivot_row][pivot_column];
+    if !pivot_value.is_finite() || pivot_value.abs() <= 1e-12 {
+        return Err(BinPackingError::Unsupported(
+            "dual simplex encountered invalid pivot".to_string(),
+        ));
+    }
 
     for value in &mut tableau[pivot_row] {
         *value /= pivot_value;
+        if !value.is_finite() {
+            return Err(BinPackingError::Unsupported(
+                "dual simplex produced non-finite tableau entry".to_string(),
+            ));
+        }
     }
 
     let pivot_snapshot = tableau[pivot_row].clone();
@@ -527,14 +621,25 @@ fn pivot(tableau: &mut [Vec<f64>], pivot_row: usize, pivot_column: usize) {
         }
 
         let factor = current_row[pivot_column];
+        if !factor.is_finite() {
+            return Err(BinPackingError::Unsupported(
+                "dual simplex encountered non-finite pivot factor".to_string(),
+            ));
+        }
         if factor.abs() <= 1e-12 {
             continue;
         }
 
         for (column, value) in current_row.iter_mut().enumerate().take(width) {
             *value -= factor * pivot_snapshot[column];
+            if !value.is_finite() {
+                return Err(BinPackingError::Unsupported(
+                    "dual simplex produced non-finite tableau entry".to_string(),
+                ));
+            }
         }
     }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -1291,5 +1396,102 @@ mod tests {
                 .is_none()
         );
         assert!(work > 0);
+    }
+
+    #[test]
+    fn pivot_rejects_non_finite_and_zero_pivots() {
+        let mut zero_pivot = vec![vec![0.0, 1.0], vec![-1.0, 0.0]];
+        assert!(matches!(
+            super::pivot(&mut zero_pivot, 0, 0),
+            Err(BinPackingError::Unsupported(_))
+        ));
+
+        let mut nan_pivot = vec![vec![f64::NAN, 1.0], vec![-1.0, 0.0]];
+        assert!(matches!(super::pivot(&mut nan_pivot, 0, 0), Err(BinPackingError::Unsupported(_))));
+
+        let mut overflow_row = vec![vec![1e-9, f64::MAX], vec![-1.0, 0.0]];
+        assert!(matches!(
+            super::pivot(&mut overflow_row, 0, 0),
+            Err(BinPackingError::Unsupported(_))
+        ));
+
+        let mut nan_factor = vec![vec![1.0, 0.0], vec![f64::NAN, 1.0]];
+        assert!(matches!(
+            super::pivot(&mut nan_factor, 0, 0),
+            Err(BinPackingError::Unsupported(message))
+                if message == "dual simplex encountered non-finite pivot factor"
+        ));
+
+        let mut overflow_elimination = vec![vec![1.0, f64::MAX], vec![2.0, -f64::MAX]];
+        assert!(matches!(
+            super::pivot(&mut overflow_elimination, 0, 0),
+            Err(BinPackingError::Unsupported(message))
+                if message == "dual simplex produced non-finite tableau entry"
+        ));
+    }
+
+    #[test]
+    fn dual_tableau_exercises_bland_rule_tie_breaking_non_finite_ratio_and_pivot_limit() {
+        let mut tableau = vec![
+            vec![1.0, 0.0, 1.0, 0.0, 1.0],
+            vec![1.0, 1.0, 0.0, 1.0, 1.0],
+            vec![-1.0, -2.0, 0.0, 0.0, 0.0],
+        ];
+        let mut basis = vec![3, 2];
+        let dual =
+            super::solve_dual_tableau(&mut tableau, &mut basis, 2, 16, 0).expect("bland optimum");
+        assert_eq!(dual, vec![0.0, 1.0]);
+
+        let mut ratio_overflow = vec![vec![0.5, 1.0, f64::MAX], vec![-1.0, 0.0, 0.0]];
+        let mut ratio_basis = vec![1];
+        assert!(matches!(
+            super::solve_dual_tableau(&mut ratio_overflow, &mut ratio_basis, 1, 4, 96),
+            Err(BinPackingError::Unsupported(message))
+                if message == "dual simplex encountered non-finite pivot ratio"
+        ));
+
+        let mut limit_tableau = vec![vec![1.0, 1.0, 1.0], vec![-1.0, 0.0, 0.0]];
+        let mut limit_basis = vec![1];
+        assert!(matches!(
+            super::solve_dual_tableau(&mut limit_tableau, &mut limit_basis, 1, 0, 96),
+            Err(BinPackingError::Unsupported(message))
+                if message == "dual simplex exceeded the pivot iteration limit"
+        ));
+    }
+
+    #[test]
+    fn reconstruction_and_column_generation_handle_error_paths() {
+        let single = [Pattern { counts: vec![1] }];
+        let missing = super::reconstruct_patterns(vec![1], &single, &HashMap::new(), 1);
+        assert!(matches!(
+            missing,
+            Err(BinPackingError::Unsupported(message))
+                if message == "pattern-search reconstruction failed to recover the incumbent"
+        ));
+
+        let bad_cache = HashMap::from([(vec![1], SearchEntry { bound: 1, choice: Some(0) })]);
+        let doubled = [Pattern { counts: vec![2] }];
+        let infeasible = super::reconstruct_patterns(vec![1], &doubled, &bad_cache, 1);
+        assert!(matches!(
+            infeasible,
+            Err(BinPackingError::Unsupported(message))
+                if message == "pattern-search reconstruction produced an infeasible subtraction"
+        ));
+
+        let mut patterns = vec![Pattern { counts: vec![0] }];
+        let config = super::PricingConfig {
+            quantities: &[1],
+            weights: &[5],
+            capacity: 10,
+            rounds: 2,
+            incumbent_bars: 5,
+        };
+        let mut bound = 1;
+        let mut work = 100;
+        let mut notes = Vec::new();
+        let generated =
+            super::run_column_generation(&mut patterns, &config, &mut bound, &mut work, &mut notes);
+        assert_eq!(generated, 0);
+        assert!(notes.is_empty());
     }
 }

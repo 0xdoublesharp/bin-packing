@@ -14,7 +14,7 @@ use serde::Serialize;
 #[cfg(any(feature = "one-d", feature = "two-d", feature = "three-d", feature = "irregular"))]
 use serde::de::DeserializeOwned;
 
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "one-d")]
 pub fn solve1d(problem_json: String, options_json: Option<String>) -> napi::Result<String> {
     use bin_packing::one_d::{OneDOptions, OneDProblem, solve_1d};
@@ -26,7 +26,7 @@ pub fn solve1d(problem_json: String, options_json: Option<String>) -> napi::Resu
 }
 
 /// Minimize material cost after fulfilling as many linear cuts as possible.
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "one-d")]
 pub fn solve1d_min_cost(
     problem_json: String,
@@ -40,7 +40,7 @@ pub fn solve1d_min_cost(
     serde_json::to_string(&solution).map_err(to_napi_error)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "two-d")]
 pub fn solve2d(problem_json: String, options_json: Option<String>) -> napi::Result<String> {
     use bin_packing::two_d::{TwoDOptions, TwoDProblem, solve_2d};
@@ -52,7 +52,7 @@ pub fn solve2d(problem_json: String, options_json: Option<String>) -> napi::Resu
 }
 
 /// Pack rectangular sheets with trims, defects, and a selectable objective.
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "two-d")]
 pub fn solve2d_constrained(
     problem_json: String,
@@ -72,7 +72,7 @@ pub fn solve2d_constrained(
 }
 
 /// Run the count-bound-aware 2D ensemble.
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "two-d")]
 pub fn solve2d_adaptive(
     problem_json: String,
@@ -86,7 +86,7 @@ pub fn solve2d_adaptive(
 }
 
 /// Repeat the full 2D search with different seeds, keeping the best layout.
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "two-d")]
 pub fn solve2d_restarted(
     problem_json: String,
@@ -100,7 +100,7 @@ pub fn solve2d_restarted(
 }
 
 /// Add stronger sheet-count bounds and layout repair for eligible through-cut jobs.
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "two-d")]
 pub fn solve2d_refined(problem_json: String, options_json: Option<String>) -> napi::Result<String> {
     run_solver(
@@ -111,7 +111,7 @@ pub fn solve2d_refined(problem_json: String, options_json: Option<String>) -> na
 }
 
 /// Compute a conservative sheet-count lower bound.
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "two-d")]
 pub fn lower_bound2d(problem_json: String) -> napi::Result<String> {
     let problem = parse_json::<bin_packing::two_d::TwoDProblem>(&problem_json)?;
@@ -119,7 +119,7 @@ pub fn lower_bound2d(problem_json: String) -> napi::Result<String> {
     serde_json::to_string(&bound).map_err(to_napi_error)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "three-d")]
 pub fn solve3d(problem_json: String, options_json: Option<String>) -> napi::Result<String> {
     use bin_packing::three_d::{ThreeDOptions, ThreeDProblem, solve_3d};
@@ -131,7 +131,7 @@ pub fn solve3d(problem_json: String, options_json: Option<String>) -> napi::Resu
 }
 
 /// Pack cartons with per-item weights and maximum payloads.
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "three-d")]
 pub fn solve3d_constrained(
     problem_json: String,
@@ -153,7 +153,7 @@ pub fn solve3d_constrained(
 }
 
 /// Optimize source-indexed profit, material or open linear dimensions.
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "one-d")]
 pub fn solve1d_optimized(
     problem_json: String,
@@ -167,7 +167,7 @@ pub fn solve1d_optimized(
 }
 
 /// Optimize source-indexed rectangular demands with physical exclusions.
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "two-d")]
 pub fn solve2d_optimized(
     problem_json: String,
@@ -181,14 +181,14 @@ pub fn solve2d_optimized(
 }
 
 /// Construct authoritative physical staged cut trees.
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "two-d")]
 pub fn solve2d_staged(problem_json: String, options_json: Option<String>) -> napi::Result<String> {
     run_solver(&problem_json, options_json.as_deref(), bin_packing::two_d::staged::solve_2d_staged)
 }
 
 /// Optimize profit, material or open dimensions with staged cutting rules.
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "two-d")]
 pub fn solve2d_staged_optimized(
     problem_json: String,
@@ -202,7 +202,7 @@ pub fn solve2d_staged_optimized(
 }
 
 /// Optimize payload-aware three-dimensional demands with source provenance.
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "three-d")]
 pub fn solve3d_optimized(
     problem_json: String,
@@ -226,7 +226,7 @@ pub fn solve3d_optimized(
 }
 
 /// Load compatible nested stacks with payload, density, axle and delivery rules.
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "three-d")]
 pub fn solve3d_loading(problem_json: String, options_json: Option<String>) -> napi::Result<String> {
     use bin_packing::three_d::loading::{LoadingOptions3D, LoadingProblem3D, solve_loading_3d};
@@ -243,7 +243,7 @@ pub fn solve3d_loading(problem_json: String, options_json: Option<String>) -> na
 }
 
 /// Optimize selected loading profit, material or one-container dimensions.
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "three-d")]
 pub fn solve3d_loading_optimized(
     problem_json: String,
@@ -265,7 +265,7 @@ pub fn solve3d_loading_optimized(
 }
 
 /// Nest rigid polygonal and curved material shapes, with holes and source transforms.
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "irregular")]
 pub fn solve_irregular(problem_json: String, options_json: Option<String>) -> napi::Result<String> {
     run_solver(&problem_json, options_json.as_deref(), bin_packing::irregular::solve_irregular)
@@ -301,13 +301,13 @@ fn to_napi_error(error: impl std::fmt::Display) -> Error {
     Error::from_reason(error.to_string())
 }
 
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "two-d")]
 pub fn solve2d_indexed(problem: String, options: Option<String>) -> napi::Result<String> {
     run_solver(&problem, options.as_deref(), |p, o| bin_packing::two_d::solve_2d_indexed(&p, o))
 }
 
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "two-d")]
 pub fn solve2d_candidates(
     problem: String,
@@ -322,7 +322,7 @@ pub fn solve2d_candidates(
     run_solver(&problem, options.as_deref(), |p, o| candidates::solve(p, o, &limits))
 }
 
-#[napi]
+#[napi(catch_unwind)]
 #[cfg(feature = "two-d")]
 pub fn solve2d_grid_refined(
     problem: String,

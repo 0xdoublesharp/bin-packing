@@ -26,12 +26,17 @@ test('constrained and adaptive APIs work in combined and dimension-specific WASM
 });
 
 test('boxed infinity from another context cannot erase a stock limit', () => {
-  const available = runInNewContext('new Number(Infinity)');
-  const problem = {
-    stock: [{ name: 'bar', length: 10, available }],
-    demands: [{ name: 'cut', length: 6, quantity: 2 }],
-  };
-  for (const api of [wasm, wasmOneD]) assert.throws(() => api.solve1d(problem), /finite/);
+  for (const expr of [
+    'new Number(Infinity)',
+    "Object.assign(new Number(Infinity), { [Symbol.toStringTag]: 'Object' })",
+  ]) {
+    const available = runInNewContext(expr);
+    const problem = {
+      stock: [{ name: 'bar', length: 10, available }],
+      demands: [{ name: 'cut', length: 6, quantity: 2 }],
+    };
+    for (const api of [wasm, wasmOneD]) assert.throws(() => api.solve1d(problem), /finite/);
+  }
 });
 
 test('solve1d returns a feasible cut list', () => {

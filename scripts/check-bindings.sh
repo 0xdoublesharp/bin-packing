@@ -13,11 +13,11 @@ if [[ $# -gt 1 || (${1:-} != '' && ${1:-} != '--skip-build') ]]; then
   exit 2
 fi
 if [[ ${1:-} != '--skip-build' ]]; then
-  (cd bindings/node && pnpm install --frozen-lockfile)
-  npm --prefix bindings/node run build
+  pnpm --dir bindings/node install --frozen-lockfile
+  pnpm --dir bindings/node run build
   npm --prefix bindings/wasm run build
 fi
-npm --prefix bindings/node test
+pnpm --dir bindings/node test
 npm --prefix bindings/wasm test
 node bindings/test/package-native.cjs
 node bindings/test/package-wasm.mjs

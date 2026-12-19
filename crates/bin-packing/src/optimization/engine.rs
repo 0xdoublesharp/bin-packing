@@ -129,10 +129,11 @@ pub(crate) fn solve<P: Model>(
         ));
     }
     let requested = problem.packing.quantities();
-    if requested.len() > 16
-        || requested.iter().sum::<usize>() > 128
-        || problem.packing.stock_count() > 16
-    {
+    let total_requested =
+        requested.iter().try_fold(0usize, |acc, &q| acc.checked_add(q)).ok_or_else(|| {
+            invalid("problem", "objective search supports 128 items, 16 demand types and 16 stocks")
+        })?;
+    if requested.len() > 16 || total_requested > 128 || problem.packing.stock_count() > 16 {
         return Err(invalid(
             "problem",
             "objective search supports 128 items, 16 demand types and 16 stocks",
@@ -188,8 +189,9 @@ pub(crate) fn solve<P: Model>(
     if options.objective == PackingObjective::Knapsack {
         let mut frontier = vec![requested.clone()];
         let mut seen = BTreeSet::from([requested.clone()]);
-        while !frontier.is_empty() && evaluator.evaluations < options.max_evaluations {
+        while !frontier.is_empty() {
             let mut next = Vec::new();
+            let mut budget_hit = false;
             'expand: for quantities in std::mem::take(&mut frontier) {
                 for source in 0..quantities.len() {
                     if quantities[source] == minima[source] {
@@ -205,6 +207,11 @@ pub(crate) fn solve<P: Model>(
                     {
                         continue;
                     }
+                    if evaluator.evaluations >= options.max_evaluations {
+                        evaluator.truncated = true;
+                        budget_hit = true;
+                        break 'expand;
+                    }
                     let candidate = evaluator.run(&child, &dimensions, false)?;
                     let value = profit(&candidate.selected, &profits);
                     if compare(&candidate, &best, options.objective, &requested, &minima, &profits)
@@ -213,10 +220,10 @@ pub(crate) fn solve<P: Model>(
                         best = candidate;
                     }
                     next.push((value, profit(&child, &profits), child));
-                    if evaluator.evaluations == options.max_evaluations {
-                        break 'expand;
-                    }
                 }
+            }
+            if budget_hit {
+                break;
             }
             next.sort_by(|a, b| {
                 b.0.total_cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.2.cmp(&b.2))
@@ -226,9 +233,6 @@ pub(crate) fn solve<P: Model>(
                 next.truncate(options.beam_width);
             }
             frontier = next.into_iter().map(|(_, _, q)| q).collect();
-        }
-        if !frontier.is_empty() {
-            evaluator.truncated = true;
         }
     } else if !axes.is_empty() && !linear {
         // Heuristic failure is not infeasibility proof. Binary search is an
@@ -366,4 +370,94 @@ pub(crate) fn solve<P: Model>(
         demand_indices: best.demands,
         report,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone)]
+    struct MockModel {
+        quantities: Vec<usize>,
+    }
+
+    impl Model for MockModel {
+        type Solution = ();
+        fn validate(&self) -> Result<()> {
+            Ok(())
+        }
+        fn quantities(&self) -> Vec<usize> {
+            self.quantities.clone()
+        }
+        fn stock_count(&self) -> usize {
+            1
+        }
+        fn dimensions(&self) -> Vec<u32> {
+            vec![10]
+        }
+        fn count_bound(&self) -> usize {
+            1
+        }
+        fn open_bound(&self, _axes: &[usize]) -> u128 {
+            1
+        }
+        fn minimum_stock_cost(&self) -> f64 {
+            1.0
+        }
+        fn evaluate(
+            &self,
+            quantities: &[usize],
+            extents: &[u32],
+            _one_bin: bool,
+            _options: &OptimizationOptions,
+        ) -> Result<Candidate<Self, Self::Solution>> {
+            Ok(Candidate {
+                problem: self.clone(),
+                solution: (),
+                stocks: vec![0],
+                demands: vec![Vec::new()],
+                selected: quantities.to_vec(),
+                containers: 1,
+                cost: 1.0,
+                waste: 0,
+                extents: extents.to_vec(),
+                states: 0,
+                truncated: false,
+            })
+        }
+    }
+
+    #[test]
+    fn knapsack_with_single_eval_and_all_mandatory_is_not_truncated() {
+        let problem = OptimizationProblem {
+            packing: MockModel { quantities: vec![2, 1] },
+            profits: vec![5.0, 3.0],
+            minimum_quantities: vec![2, 1],
+        };
+        let result = solve(
+            problem,
+            OptimizationOptions {
+                objective: PackingObjective::Knapsack,
+                max_evaluations: 1,
+                ..Default::default()
+            },
+        )
+        .expect("single mandatory evaluation");
+        assert!(!result.report.search_truncated);
+        assert_eq!(result.report.evaluations, 1);
+        assert_eq!(result.report.selected_quantities, vec![2, 1]);
+    }
+
+    #[test]
+    fn overflowing_requested_quantity_sum_returns_invalid_constraint() {
+        let problem = OptimizationProblem {
+            packing: MockModel { quantities: vec![usize::MAX, 1] },
+            profits: vec![1.0, 1.0],
+            minimum_quantities: Vec::new(),
+        };
+        assert!(matches!(
+            solve(problem, OptimizationOptions::default()),
+            Err(BinPackingError::InvalidConstraint { field, .. }) if field == "problem"
+        ));
+    }
 }

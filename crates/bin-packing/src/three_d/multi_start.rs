@@ -71,7 +71,7 @@ pub(super) fn solve_multi_start(
         match result {
             Ok(candidate) => {
                 best = Some(match best.take() {
-                    Some(current) if current.is_better_than(&candidate) => current,
+                    Some(current) if !candidate.is_better_than(&current) => current,
                     _ => candidate,
                 });
             }
@@ -254,5 +254,40 @@ mod tests {
             multi.is_better_than(&ep) || !ep.is_better_than(&multi),
             "multi_start regressed versus a single extreme_points pass",
         );
+    }
+
+    #[test]
+    fn multi_start_keeps_first_run_on_exact_ties() {
+        let problem = ThreeDProblem {
+            bins: vec![Bin3D {
+                name: "b".into(),
+                width: 10,
+                height: 10,
+                depth: 10,
+                cost: 1.0,
+                quantity: None,
+            }],
+            demands: vec![
+                BoxDemand3D {
+                    name: "a".into(),
+                    width: 4,
+                    height: 4,
+                    depth: 4,
+                    quantity: 1,
+                    allowed_rotations: RotationMask3D::XYZ,
+                },
+                BoxDemand3D {
+                    name: "b".into(),
+                    width: 3,
+                    height: 3,
+                    depth: 3,
+                    quantity: 1,
+                    allowed_rotations: RotationMask3D::XYZ,
+                },
+            ],
+        };
+        let one_run = solve_multi_start(&problem, &options_with_seed(9, 1)).expect("one run");
+        let many_runs = solve_multi_start(&problem, &options_with_seed(9, 8)).expect("many runs");
+        assert_eq!(many_runs.layouts, one_run.layouts);
     }
 }

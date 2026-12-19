@@ -371,7 +371,8 @@ def ValidDemand3D (demand : InputDemand) : Prop :=
   0 < demand.size.x ∧ demand.size.x ≤ 2^15 ∧
     0 < demand.size.y ∧ demand.size.y ≤ 2^15 ∧
     0 < demand.size.z ∧ demand.size.z ≤ 2^15 ∧
-    0 < demand.quantity ∧ demand.quantity ≤ 2^32 - 1 ∧ demand.rotationMask ≠ 0
+    0 < demand.quantity ∧ demand.quantity ≤ 2^32 - 1 ∧
+    demand.rotationMask ≠ 0 ∧ demand.rotationMask ≤ 63
 
 def ValidStock (dim : Dimension) : InputStock → Prop :=
   match dim with | .linear => ValidStock1D | .sheet => ValidSheet2D | .box => ValidBin3D

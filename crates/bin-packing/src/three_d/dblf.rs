@@ -51,13 +51,15 @@ struct BinState {
     /// Event points anchored inside the bin, stored as `(z, y, x)` so the
     /// natural [`BTreeSet`] ordering iterates "deepest, bottom, leftmost".
     event_points: BTreeSet<(u32, u32, u32)>,
+    /// Cumulative placed item volume inside this bin.
+    used_volume: u64,
 }
 
 impl BinState {
     fn new(bin_index: usize) -> Self {
         let mut event_points = BTreeSet::new();
         event_points.insert((0, 0, 0));
-        Self { bin_index, placements: Vec::new(), event_points }
+        Self { bin_index, placements: Vec::new(), event_points, used_volume: 0 }
     }
 }
 
@@ -154,9 +156,14 @@ fn place_item_multi_bin(
     bin_quantity_used: &mut [usize],
     strategy: ScanStrategy,
 ) -> Result<bool> {
+    let item_volume = volume_u64(item.width, item.height, item.depth);
     // First try every currently-open bin, in the order they were opened.
     for state in states.iter_mut() {
         let bin = &problem.bins[state.bin_index];
+        let bin_volume = volume_u64(bin.width, bin.height, bin.depth);
+        if bin_volume.saturating_sub(state.used_volume) < item_volume {
+            continue;
+        }
         // DBL tries just the first point. DBLF keeps scanning until a
         // rotation fits. Every rotation has the same volume, so ties
         // always go to the first feasible rotation in declaration order.
@@ -221,6 +228,7 @@ fn place(
         Placement3D { name: item.name.clone(), x, y, z, width, height, depth, rotation };
     state.event_points.remove(&(z, y, x));
     insert_new_event_points(&placement, bin, &mut state.event_points);
+    state.used_volume = state.used_volume.saturating_add(volume_u64(width, height, depth));
     state.placements.push(placement);
 }
 

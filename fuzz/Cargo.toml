@@ -25,3 +25,10 @@ path = "fuzz_targets/three_d_modules.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "irregular_inputs"
+path = "fuzz_targets/irregular_inputs.rs"
+test = false
+doc = false
+bench = false

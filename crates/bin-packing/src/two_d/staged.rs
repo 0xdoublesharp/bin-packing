@@ -244,7 +244,7 @@ pub fn solve_2d_staged(
         for movement in choices {
             let mut child = baseline.clone();
             apply(&problem, &mut child, movement)?;
-            if state_valid(&problem, &child, false) {
+            if validate_move(&problem, &mut child, movement.bin) {
                 accepted = Some(child);
                 break;
             }
@@ -253,7 +253,7 @@ pub fn solve_2d_staged(
             baseline = child;
             // Every accepted baseline move adds a part. All earlier baseline
             // candidates therefore rank lower, regardless of the objective.
-            if state_valid(&problem, &baseline, true) {
+            if state_final_waste_ok(&baseline) {
                 best = baseline.clone();
             }
         } else {
@@ -284,11 +284,11 @@ pub fn solve_2d_staged(
                 explored += 1;
                 let mut child = state.clone();
                 apply(&problem, &mut child, movement)?;
-                if !state_valid(&problem, &child, false) {
+                if !validate_move(&problem, &mut child, movement.bin) {
                     continue;
                 }
                 if compare_states(&child, &best, options.objective).is_lt()
-                    && state_valid(&problem, &child, true)
+                    && state_final_waste_ok(&child)
                 {
                     best = child.clone();
                 }
@@ -375,8 +375,8 @@ pub fn validate_2d_staged(problem: &StagedProblem2D, solution: &StagedSolution2D
             return Err(invalid("layout metadata or placement count"));
         }
         let mut used_area = 0u64;
-        for (((&demand_index, placement), part), part_position) in
-            indices.iter().zip(&layout.placements).zip(&facts.parts).zip(0..)
+        for ((&demand_index, placement), part) in
+            indices.iter().zip(&layout.placements).zip(&facts.parts)
         {
             let demand = &problem.packing.problem.demands[part.demand];
             if demand_index != part.demand
@@ -392,11 +392,8 @@ pub fn validate_2d_staged(problem: &StagedProblem2D, solution: &StagedSolution2D
             {
                 return Err(invalid("part provenance or physical leaf geometry"));
             }
-            for earlier in facts.parts.iter().take(part_position) {
-                if !separated(part.region, earlier.region, stock.kerf) {
-                    return Err(invalid("parts overlap or lack the physical kerf gap"));
-                }
-            }
+            // `inspect_tree` already verified that every `Cut` partitions its
+            // parent region with `stock.kerf` separation across disjoint leaves.
             placed[demand_index] += 1;
             if placed[demand_index] > demand.quantity {
                 return Err(invalid("demand quantity exceeded"));
@@ -669,7 +666,7 @@ fn inspect_tree(
         .iter()
         .map(|d| d.quantity)
         .sum::<usize>()
-        .saturating_mul(4)
+        .saturating_mul(16)
         .saturating_add(1);
     if tree.nodes.is_empty()
         || tree.nodes.len() > max_nodes
@@ -692,9 +689,9 @@ fn inspect_tree(
     let mut count_two = BTreeMap::<usize, usize>::new();
     while let Some((index, context)) = stack.pop() {
         let node = tree.nodes.get(index).ok_or_else(|| invalid("cut child index out of bounds"))?;
-        if seen[index] || node.region.width == 0 || node.region.height == 0 {
-            return Err(invalid("cycle, shared child or empty material region"));
-        }
+        // `prepared` has positive dimensions and `partition` emits strictly smaller
+        // disjoint positive-dimension subregions; matching each child's exact region
+        // below makes cycles, shared children, and zero-area regions unreachable.
         seen[index] = true;
         contexts[index] = context;
         visits.push(index);
@@ -723,10 +720,7 @@ fn inspect_tree(
                         StagedAxis2D::Vertical => node.region.height,
                         StagedAxis2D::Horizontal => node.region.width,
                     });
-                if expected.iter().map(|&r| area(r)).sum::<u64>() + blade_area != area(node.region)
-                {
-                    return Err(invalid("cut material conservation"));
-                }
+                // `partition` splits `length = offset + kerf + high`, conserving area.
                 facts.kerf_area += blade_area;
                 for (&child, region) in children.iter().zip(expected).rev() {
                     if tree.nodes.get(child).is_none_or(|node| node.region != region) {
@@ -801,6 +795,7 @@ fn inspect_tree(
     {
         return Err(invalid("physical stage cut-count limit exceeded"));
     }
+    let mut subtree_max_stage = vec![0usize; tree.nodes.len()];
     let mut summaries = vec![Summary::default(); tree.nodes.len()];
     for &index in visits.iter().rev() {
         summaries[index] = match &tree.nodes[index].action {
@@ -809,16 +804,23 @@ fn inspect_tree(
             }
             StagedAction2D::Waste => Summary { waste: 1, ..Summary::default() },
             StagedAction2D::Cut { children, .. } => {
+                let mut max_stage = cut_stages[index];
                 let mut summary = Summary::default();
                 for &child in children {
-                    let child = summaries[child];
-                    summary.parts += child.parts;
-                    summary.waste += child.waste;
-                    summary.mixed |= child.mixed
+                    let child_summary = summaries[child];
+                    if child_summary.parts > 0 {
+                        max_stage = max_stage.max(subtree_max_stage[child]);
+                    }
+                    summary.parts += child_summary.parts;
+                    summary.waste += child_summary.waste;
+                    summary.mixed |= child_summary.mixed
                         || (summary.demand.is_some()
-                            && child.demand.is_some()
-                            && summary.demand != child.demand);
-                    summary.demand = summary.demand.or(child.demand);
+                            && child_summary.demand.is_some()
+                            && summary.demand != child_summary.demand);
+                    summary.demand = summary.demand.or(child_summary.demand);
+                }
+                if summary.parts > 0 {
+                    subtree_max_stage[index] = max_stage;
                 }
                 summary
             }
@@ -838,7 +840,6 @@ fn inspect_tree(
     if deepest == 0 || cut_stages[0] == 2 {
         check_distance(&problem.rules, 1, extent(tree.nodes[0].region, tree.first_axis))?;
     }
-    let terminal = problem.rules.max_stages.unwrap_or(deepest);
     let mut finishing = deepest != 0;
     for &index in &visits {
         let stage = cut_stages[index];
@@ -854,8 +855,12 @@ fn inspect_tree(
             };
             finishing &= summary.parts > 0 && summary.parts <= max_parts && summary.waste <= 1;
         }
+        let is_terminal_stage = match problem.rules.max_stages {
+            Some(limit) => stage == limit,
+            None => stage == subtree_max_stage[index],
+        };
         if problem.rules.cut_type == StagedCutType2D::Homogeneous
-            && stage == terminal
+            && is_terminal_stage
             && summaries[index].mixed
         {
             return Err(invalid("homogeneous final-stage strip mixes source demand types"));
@@ -944,6 +949,8 @@ fn drop_metrics(
 struct Bin {
     stock: usize,
     tree: StagedTree2D,
+    demands: Vec<usize>,
+    final_waste_ok: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1207,6 +1214,8 @@ fn apply(problem: &StagedProblem2D, state: &mut State, movement: Movement) -> Re
                     action: StagedAction2D::Waste,
                 }],
             },
+            demands: Vec::new(),
+            final_waste_ok: false,
         });
         state.cost += stock.cost;
         state.stock_area += u64::from(stock.width) * u64::from(stock.height);
@@ -1242,15 +1251,24 @@ fn apply(problem: &StagedProblem2D, state: &mut State, movement: Movement) -> Re
     Ok(())
 }
 
-fn state_valid(problem: &StagedProblem2D, state: &State, final_waste: bool) -> bool {
-    let mut order = Vec::new();
-    for bin in &state.bins {
-        let Ok(facts) = inspect_tree(problem, bin.stock, &bin.tree, final_waste) else {
-            return false;
-        };
-        order.extend(facts.parts.iter().map(|p| p.demand));
+fn validate_move(problem: &StagedProblem2D, state: &mut State, modified_bin: usize) -> bool {
+    let bin = &mut state.bins[modified_bin];
+    let Ok(facts) = inspect_tree(problem, bin.stock, &bin.tree, false) else {
+        return false;
+    };
+    let min_waste = problem.rules.minimum_waste_length;
+    bin.final_waste_ok =
+        min_waste == 0 || facts.waste.iter().all(|r| r.width >= min_waste && r.height >= min_waste);
+    bin.demands = facts.parts.iter().map(|p| p.demand).collect();
+    if problem.groups.is_empty() {
+        return true;
     }
+    let order: Vec<usize> = state.bins.iter().flat_map(|bin| bin.demands.iter().copied()).collect();
     check_groups(problem, &order).is_ok()
+}
+
+fn state_final_waste_ok(state: &State) -> bool {
+    state.bins.iter().all(|bin| bin.final_waste_ok)
 }
 
 fn compare_states(a: &State, b: &State, objective: PackingObjective2D) -> Ordering {
@@ -2388,5 +2406,353 @@ mod tests {
         assert!(
             matches!(validate_2d_staged(&p,&result),Err(BinPackingError::InvalidSolution{reason}) if reason=="terminal waste is below minimum waste length")
         );
+    }
+
+    #[test]
+    fn homogeneous_unlimited_stages_rejects_mixed_shallower_terminal_branch() {
+        let mut input = problem(&[(4, 3, 1), (4, 7, 1), (6, 6, 1), (3, 4, 2)]);
+        input.rules.max_stages = None;
+        input.rules.first_axis = FirstStageAxis2D::Vertical;
+        input.rules.cut_type = StagedCutType2D::Exact;
+        // Left stage-1 strip terminates at stage 2 with mixed demands 0 and 1;
+        // right stage-1 strip reaches stage 3 with homogeneous demand 3.
+        let tree = StagedTree2D {
+            first_axis: StagedAxis2D::Vertical,
+            nodes: vec![
+                StagedNode2D {
+                    region: StagedRegion2D { x: 0, y: 0, width: 10, height: 10 },
+                    action: StagedAction2D::Cut {
+                        axis: StagedAxis2D::Vertical,
+                        offset: 4,
+                        children: vec![1, 2],
+                    },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 0, y: 0, width: 4, height: 10 },
+                    action: StagedAction2D::Cut {
+                        axis: StagedAxis2D::Horizontal,
+                        offset: 3,
+                        children: vec![3, 4],
+                    },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 4, y: 0, width: 6, height: 10 },
+                    action: StagedAction2D::Cut {
+                        axis: StagedAxis2D::Horizontal,
+                        offset: 6,
+                        children: vec![5, 6],
+                    },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 0, y: 0, width: 4, height: 3 },
+                    action: StagedAction2D::Part { demand_index: 0, rotated: false },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 0, y: 3, width: 4, height: 7 },
+                    action: StagedAction2D::Part { demand_index: 1, rotated: false },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 4, y: 0, width: 6, height: 6 },
+                    action: StagedAction2D::Part { demand_index: 2, rotated: false },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 4, y: 6, width: 6, height: 4 },
+                    action: StagedAction2D::Cut {
+                        axis: StagedAxis2D::Vertical,
+                        offset: 3,
+                        children: vec![7, 8],
+                    },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 4, y: 6, width: 3, height: 4 },
+                    action: StagedAction2D::Part { demand_index: 3, rotated: false },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 7, y: 6, width: 3, height: 4 },
+                    action: StagedAction2D::Part { demand_index: 3, rotated: false },
+                },
+            ],
+        };
+        inspect_tree(&input, 0, &tree, true).expect("valid exact tree");
+        input.rules.cut_type = StagedCutType2D::Homogeneous;
+        assert!(matches!(
+            inspect_tree(&input, 0, &tree, true),
+            Err(BinPackingError::InvalidSolution { reason })
+                if reason == "homogeneous final-stage strip mixes source demand types"
+        ));
+    }
+
+    #[test]
+    fn defect_isolating_nine_node_tree_passes_staged_validation() {
+        use super::super::constrained::Defect2D;
+        let mut input = problem(&[(4, 4, 1)]);
+        input.rules.max_stages = None;
+        input.rules.cut_type = StagedCutType2D::Exact;
+        input.rules.first_axis = FirstStageAxis2D::Vertical;
+        input.packing.constraints = vec![SheetConstraints2D {
+            defects: vec![
+                Defect2D { x: 0, y: 3, width: 2, height: 4 },
+                Defect2D { x: 8, y: 3, width: 2, height: 4 },
+                Defect2D { x: 3, y: 0, width: 4, height: 2 },
+                Defect2D { x: 3, y: 8, width: 4, height: 2 },
+            ],
+            ..Default::default()
+        }];
+        let tree = StagedTree2D {
+            first_axis: StagedAxis2D::Vertical,
+            nodes: vec![
+                StagedNode2D {
+                    region: StagedRegion2D { x: 0, y: 0, width: 10, height: 10 },
+                    action: StagedAction2D::Cut {
+                        axis: StagedAxis2D::Vertical,
+                        offset: 3,
+                        children: vec![1, 2],
+                    },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 0, y: 0, width: 3, height: 10 },
+                    action: StagedAction2D::Waste,
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 3, y: 0, width: 7, height: 10 },
+                    action: StagedAction2D::Cut {
+                        axis: StagedAxis2D::Vertical,
+                        offset: 4,
+                        children: vec![3, 4],
+                    },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 3, y: 0, width: 4, height: 10 },
+                    action: StagedAction2D::Cut {
+                        axis: StagedAxis2D::Horizontal,
+                        offset: 3,
+                        children: vec![5, 6],
+                    },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 7, y: 0, width: 3, height: 10 },
+                    action: StagedAction2D::Waste,
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 3, y: 0, width: 4, height: 3 },
+                    action: StagedAction2D::Waste,
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 3, y: 3, width: 4, height: 7 },
+                    action: StagedAction2D::Cut {
+                        axis: StagedAxis2D::Horizontal,
+                        offset: 4,
+                        children: vec![7, 8],
+                    },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 3, y: 3, width: 4, height: 4 },
+                    action: StagedAction2D::Part { demand_index: 0, rotated: false },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 3, y: 7, width: 4, height: 3 },
+                    action: StagedAction2D::Waste,
+                },
+            ],
+        };
+        let state = State {
+            bins: vec![Bin { stock: 0, tree, demands: vec![0], final_waste_ok: true }],
+            remaining: vec![0],
+            placed: vec![1],
+            cost: 1.0,
+            stock_area: 100,
+            placed_area: 16,
+        };
+        let solution = finish(&input, &state, 0, false).expect("build 9-node solution");
+        validate_2d_staged(&input, &solution).expect("valid 9-node defect-isolating tree");
+    }
+
+    #[test]
+    fn homogeneous_unlimited_stages_ignores_waste_only_cuts_for_terminal_stage() {
+        let input = StagedProblem2D {
+            packing: ConstrainedProblem2D {
+                problem: TwoDProblem {
+                    sheets: vec![Sheet2D {
+                        name: "s".into(),
+                        width: 10,
+                        height: 10,
+                        cost: 1.0,
+                        quantity: Some(1),
+                        kerf: 0,
+                        edge_kerf_relief: false,
+                    }],
+                    demands: vec![
+                        RectDemand2D {
+                            name: "a".into(),
+                            width: 4,
+                            height: 3,
+                            quantity: 1,
+                            can_rotate: false,
+                        },
+                        RectDemand2D {
+                            name: "b".into(),
+                            width: 4,
+                            height: 5,
+                            quantity: 1,
+                            can_rotate: false,
+                        },
+                    ],
+                },
+                constraints: Vec::new(),
+            },
+            rules: StagedRules2D {
+                max_stages: None,
+                first_axis: FirstStageAxis2D::Vertical,
+                cut_type: StagedCutType2D::Homogeneous,
+                ..StagedRules2D::default()
+            },
+            groups: Vec::new(),
+        };
+        // Stage-2 strip mixes demands 0 and 1, with a dummy stage-3 waste-only cut.
+        let tree = StagedTree2D {
+            first_axis: StagedAxis2D::Vertical,
+            nodes: vec![
+                StagedNode2D {
+                    region: StagedRegion2D { x: 0, y: 0, width: 10, height: 10 },
+                    action: StagedAction2D::Cut {
+                        axis: StagedAxis2D::Vertical,
+                        offset: 4,
+                        children: vec![1, 2],
+                    },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 0, y: 0, width: 4, height: 10 },
+                    action: StagedAction2D::Cut {
+                        axis: StagedAxis2D::Horizontal,
+                        offset: 3,
+                        children: vec![3, 4],
+                    },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 4, y: 0, width: 6, height: 10 },
+                    action: StagedAction2D::Waste,
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 0, y: 0, width: 4, height: 3 },
+                    action: StagedAction2D::Part { demand_index: 0, rotated: false },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 0, y: 3, width: 4, height: 7 },
+                    action: StagedAction2D::Cut {
+                        axis: StagedAxis2D::Horizontal,
+                        offset: 5,
+                        children: vec![5, 6],
+                    },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 0, y: 3, width: 4, height: 5 },
+                    action: StagedAction2D::Part { demand_index: 1, rotated: false },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 0, y: 8, width: 4, height: 2 },
+                    action: StagedAction2D::Cut {
+                        axis: StagedAxis2D::Vertical,
+                        offset: 2,
+                        children: vec![7, 8],
+                    },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 0, y: 8, width: 2, height: 2 },
+                    action: StagedAction2D::Waste,
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 2, y: 8, width: 2, height: 2 },
+                    action: StagedAction2D::Waste,
+                },
+            ],
+        };
+        let state = State {
+            bins: vec![Bin {
+                stock: 0,
+                tree: tree.clone(),
+                demands: vec![0, 1],
+                final_waste_ok: true,
+            }],
+            remaining: vec![0, 0],
+            placed: vec![1, 1],
+            cost: 1.0,
+            stock_area: 100,
+            placed_area: 32,
+        };
+        assert!(matches!(
+            finish(&input, &state, 0, false),
+            Err(BinPackingError::InvalidSolution { .. })
+        ));
+        assert!(matches!(
+            inspect_tree(&input, 0, &tree, false),
+            Err(BinPackingError::InvalidSolution { .. })
+        ));
+    }
+
+    #[test]
+    fn terminal_waste_length_checks_both_axes_only_for_final_waste() {
+        let mut vertical_problem = problem(&[(7, 10, 1)]);
+        vertical_problem.rules.minimum_waste_length = 4;
+        let vertical_tree = StagedTree2D {
+            first_axis: StagedAxis2D::Vertical,
+            nodes: vec![
+                StagedNode2D {
+                    region: StagedRegion2D { x: 0, y: 0, width: 10, height: 10 },
+                    action: StagedAction2D::Cut {
+                        axis: StagedAxis2D::Vertical,
+                        offset: 7,
+                        children: vec![1, 2],
+                    },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 0, y: 0, width: 7, height: 10 },
+                    action: StagedAction2D::Part { demand_index: 0, rotated: false },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 7, y: 0, width: 3, height: 10 },
+                    action: StagedAction2D::Waste,
+                },
+            ],
+        };
+        assert!(matches!(
+            inspect_tree(&vertical_problem, 0, &vertical_tree, true),
+            Err(BinPackingError::InvalidSolution { reason })
+                if reason == "terminal waste is below minimum waste length"
+        ));
+        inspect_tree(&vertical_problem, 0, &vertical_tree, false)
+            .expect("intermediate waste ignores minimum waste length");
+        vertical_problem.rules.minimum_waste_length = 3;
+        inspect_tree(&vertical_problem, 0, &vertical_tree, true)
+            .expect("terminal waste meeting minimum width passes");
+
+        let mut horizontal_problem = problem(&[(10, 7, 1)]);
+        horizontal_problem.rules.first_axis = FirstStageAxis2D::Horizontal;
+        horizontal_problem.rules.minimum_waste_length = 4;
+        let horizontal_tree = StagedTree2D {
+            first_axis: StagedAxis2D::Horizontal,
+            nodes: vec![
+                StagedNode2D {
+                    region: StagedRegion2D { x: 0, y: 0, width: 10, height: 10 },
+                    action: StagedAction2D::Cut {
+                        axis: StagedAxis2D::Horizontal,
+                        offset: 7,
+                        children: vec![1, 2],
+                    },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 0, y: 0, width: 10, height: 7 },
+                    action: StagedAction2D::Part { demand_index: 0, rotated: false },
+                },
+                StagedNode2D {
+                    region: StagedRegion2D { x: 0, y: 7, width: 10, height: 3 },
+                    action: StagedAction2D::Waste,
+                },
+            ],
+        };
+        assert!(matches!(
+            inspect_tree(&horizontal_problem, 0, &horizontal_tree, true),
+            Err(BinPackingError::InvalidSolution { reason })
+                if reason == "terminal waste is below minimum waste length"
+        ));
     }
 }

@@ -54,11 +54,25 @@ class DocumentationTests(unittest.TestCase):
                 '[workspace.package]\nversion="0.6.0"\nrepository="https://github.com/0xdoublesharp/bin-packing"\n')
             prefix = 'https://github.com/0xdoublesharp/bin-packing/blob/'
             (root / 'README.md').write_text(
-                f'[main]({prefix}main/missing.md)\n[release]({prefix}v0.6.0/guide.md#missing)\n')
+                f'[main]({prefix}main/missing.md)\n[release]({prefix}v0.6.0/guide.md#missing)\n'
+                f'[stale]({prefix}v0.5.0/guide.md)\n')
             (root / 'guide.md').write_text('# Existing\n')
-            self.assertEqual(len(DOCS.local_link_errors(root)), 2)
+            errors = DOCS.local_link_errors(root)
+            self.assertEqual(len(errors), 3)
+            self.assertTrue(any('stale repository version link' in error and 'v0.5.0' in error for error in errors))
             (root / 'README.md').write_text(f'[valid]({prefix}v0.6.0/guide.md#existing)\n')
             self.assertEqual(DOCS.local_link_errors(root), [])
+
+    def test_relative_links_escaping_the_repository_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root = base / 'repo'
+            root.mkdir()
+            (base / 'outside.md').write_text('# Secret\n')
+            (root / 'README.md').write_text('[escape](../outside.md)\n')
+            errors = DOCS.local_link_errors(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn('escapes repository', errors[0])
 
     def test_repository_links_follow_the_manifest_owner(self):
         with tempfile.TemporaryDirectory() as temporary:

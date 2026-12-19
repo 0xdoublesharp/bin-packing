@@ -139,7 +139,7 @@ export interface ThreeDSolution {
  */
 export function solve3d(
   problem: ThreeDProblem,
-  options?: ThreeDOptions,
+  options?: ThreeDOptions | null,
 ): ThreeDSolution;
 
 /** Return the package version string. */

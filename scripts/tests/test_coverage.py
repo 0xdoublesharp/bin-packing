@@ -87,9 +87,29 @@ mod different_name;
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / 'lib.rs'
             path.write_text('#[cfg(all(test, feature = "three-d"))]\nmod tests {}\n'
-                            '#[cfg(any(test, feature = "three-d"))]\nfn live() {}\n')
+                            '#[cfg(all(feature = "two-d", test))]\nmod rev_tests {}\n'
+                            '#[cfg(all(feature = "one-d", test, feature = "two-d"))]\nfn helper() {}\n'
+                            '#[cfg(any(test, feature = "three-d"))]\nfn live() {}\n'
+                            '#[cfg(all(feature = "two-d", any(test, feature = "one-d")))]\nfn also_live() {}\n'
+                            '#[cfg(all(feature = "two-d", not(test)))]\nfn prod_only() {}\n')
             ranges, _ = REPORT.test_scope(path.parent)
-            self.assertEqual(ranges[path.resolve()], [(1, 2)])
+            self.assertEqual(ranges[path.resolve()], [(1, 2), (3, 4), (5, 6)])
+
+    def test_missing_production_source_in_lcov_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            core = workspace / 'crates/bin-packing/src'
+            core.mkdir(parents=True)
+            lib = core / 'lib.rs'
+            lib.write_text('mod extra;\nmod reexport;\nfn live() {}\n')
+            (core / 'extra.rs').write_text('pub fn omitted() {}\n')
+            (core / 'reexport.rs').write_text('pub use crate::extra;\n')
+            lcov = f'SF:{lib}\nDA:3,1\nBRDA:3,0,0,1\nend_of_record\n'
+            with self.assertRaisesRegex(ValueError, 'extra.rs'):
+                REPORT.summarize_lcov(lcov, workspace)
+            lcov += f'SF:{core / "extra.rs"}\nDA:1,1\nend_of_record\n'
+            summary = REPORT.summarize_lcov(lcov, workspace)
+            self.assertEqual(len(summary['files']), 2)
 
     def test_unrecognized_or_unterminated_test_items_fail_closed(self):
         for source in ['#[cfg(test)]\nimpl Thing {}\n', '#[cfg(test)]\nmod tests {\n',

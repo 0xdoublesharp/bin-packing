@@ -193,7 +193,10 @@ pub fn solve_2d_clearance_candidates(
         gaps.iter().map(|g| g.left.max(g.top).max(g.bottom).max(g.right)).max().unwrap_or(0);
     let mut baseline = problem.clone();
     for stock in &mut baseline.sheets {
-        stock.kerf = stock.kerf.max(largest);
+        if largest > stock.kerf {
+            stock.edge_kerf_relief = false;
+            stock.kerf = largest;
+        }
     }
     let narrow =
         baseline.sheets.iter().any(|s| u64::from(s.kerf) * 2 >= u64::from(s.width.min(s.height)));
@@ -407,7 +410,7 @@ fn visit(
             {
                 continue;
             }
-            let key: Vec<_> = s
+            let mut key: Vec<_> = s
                 .layouts
                 .iter()
                 .zip(&candidate.demand_indices)
@@ -423,6 +426,7 @@ fn visit(
                     (stock, parts)
                 })
                 .collect();
+            key.sort_unstable();
             if seen.insert(key) && visitor(candidate).is_break() {
                 return Ok(attempted);
             }
@@ -820,5 +824,121 @@ mod tests {
         assert!(
             matches!(restore_indices(&p, result),Err(BinPackingError::InvalidSolution {reason}) if reason == "source quantity mismatch")
         );
+    }
+
+    #[test]
+    fn clearance_candidates_do_not_turn_clearance_into_edge_relief_overhang() {
+        use super::super::spacing::Clearance2D;
+        let problem = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "sheet".into(),
+                width: 20,
+                height: 10,
+                cost: 1.0,
+                quantity: None,
+                kerf: 0,
+                edge_kerf_relief: true,
+            }],
+            demands: vec![RectDemand2D {
+                name: "part".into(),
+                width: 10,
+                height: 10,
+                quantity: 2,
+                can_rotate: false,
+            }],
+        };
+        let candidates = solve_2d_clearance_candidates(
+            &problem,
+            TwoDOptions::default(),
+            &CandidateOptions2D::default(),
+            &[Clearance2D::uniform(4)],
+        )
+        .expect("clearance candidates");
+        assert!(!candidates.is_empty());
+        for c in candidates {
+            assert_eq!(c.solution.sheet_count, 2);
+            for layout in &c.solution.layouts {
+                for p in &layout.placements {
+                    assert!(p.x + p.width <= 20 && p.y + p.height <= 10);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clearance_candidates_keep_wider_kerf_and_filter_non_guillotine_spaced_layouts() {
+        use super::super::spacing::Clearance2D;
+        let kerfed = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "sheet".into(),
+                width: 20,
+                height: 10,
+                cost: 1.0,
+                quantity: None,
+                kerf: 2,
+                edge_kerf_relief: false,
+            }],
+            demands: vec![RectDemand2D {
+                name: "part".into(),
+                width: 8,
+                height: 10,
+                quantity: 2,
+                can_rotate: false,
+            }],
+        };
+        let kept = solve_2d_clearance_candidates(
+            &kerfed,
+            TwoDOptions::default(),
+            &CandidateOptions2D { max_solves: 1, ..Default::default() },
+            &[Clearance2D::uniform(1)],
+        )
+        .expect("wider stock kerf");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].solution.sheet_count, 1);
+
+        let pinwheel = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "sheet".into(),
+                width: 10,
+                height: 10,
+                cost: 1.0,
+                quantity: None,
+                kerf: 0,
+                edge_kerf_relief: false,
+            }],
+            demands: [(6, 4), (4, 6), (4, 6), (6, 4)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (width, height))| RectDemand2D {
+                    name: format!("p{i}"),
+                    width,
+                    height,
+                    quantity: 1,
+                    can_rotate: false,
+                })
+                .collect(),
+        };
+        let gaps = [
+            Clearance2D { top: 1, ..Default::default() },
+            Clearance2D::default(),
+            Clearance2D::default(),
+            Clearance2D::default(),
+        ];
+        let spaced = super::super::spacing::solve_2d_spaced(&pinwheel, &gaps, 0)
+            .expect("spaced")
+            .expect("pinwheel fits");
+        assert!(spaced.solution.unplaced.is_empty());
+        assert_eq!(spaced.solution.sheet_count, 1);
+        assert!(!spaced.solution.guillotine);
+
+        let filtered = solve_2d_clearance_candidates(
+            &pinwheel,
+            TwoDOptions { guillotine_required: true, ..Default::default() },
+            &CandidateOptions2D { max_solves: 2, ..Default::default() },
+            &gaps,
+        )
+        .expect("guillotine-filtered clearance candidates");
+        assert!(!filtered.is_empty());
+        assert!(filtered.iter().all(|c| c.solution.guillotine && c.solution.sheet_count == 2));
     }
 }

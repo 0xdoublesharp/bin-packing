@@ -287,6 +287,8 @@ function extendedContract(api,dimensions,results) {
       'a source hole touching its exterior at a point must fail',/strictly inside/);
     mustReject(()=>api.solveIrregular({bins:[{name:'touching',shape:touching}],demands:[{name:'part',shape:part,quantity:1}]}),
       'a stock hole touching its exterior at a point must fail',/strictly inside/);
+    mustReject(()=>api.solveIrregular(undefined),'missing irregular problem must fail',/required/);
+    mustReject(()=>api.solveIrregular(problem,{toJSON:()=>undefined}),'non-serializable irregular options must fail',/JSON-serializable|decode/);
   }
 }
 function packageContract(api, dimensions=[1,2,3,'irregular']) {
@@ -309,6 +311,11 @@ function packageContract(api, dimensions=[1,2,3,'irregular']) {
     const solve=api[`solve${dimension}d`];
     check(JSON.stringify(solve(problem,{...options,seed:undefined}))===JSON.stringify(solve(problem,{algorithm:options.algorithm})),
       'undefined seed must behave like an omitted seed');
+    mustReject(()=>solve(undefined),'missing problem must fail',/required/);
+    mustReject(()=>solve(null),'null problem must fail',/required/);
+    mustReject(()=>solve({toJSON:()=>undefined}),'non-serializable problem must fail',/JSON-serializable|decode/);
+    mustReject(()=>solve(problem,{toJSON:()=>undefined}),'non-serializable options must fail',/JSON-serializable|decode/);
+    mustReject(()=>solve(problem,{...options,seed:Number.MAX_SAFE_INTEGER+1}),'unsafe seed must report seed error',/seed must be a nonnegative JavaScript safe integer/);
     let extra=0;
     for(let depth=0;depth<135;depth++)extra={nested:extra};
     mustReject(()=>api[`solve${dimension}d`]({toJSON:()=>({...problem,extra})},options),'deep toJSON input must fail',/nesting depth/);
@@ -319,6 +326,9 @@ function packageContract(api, dimensions=[1,2,3,'irregular']) {
   if(dimensions.includes(1)) {
     const boxed={stock:[{name:'bar',length:10,available:Object(Infinity)}],demands:[{name:'cut',length:6,quantity:2}]};
     mustReject(()=>api.solve1d(boxed),'boxed infinity must not become unlimited stock',/finite/);
+    const spoofed=Object.assign(new Number(Infinity),{[Symbol.toStringTag]:'Object'});
+    mustReject(()=>api.solve1d({stock:[{name:'bar',length:10,available:spoofed}],demands:boxed.demands}),'spoofed toStringTag boxed infinity must fail',/finite/);
+    mustReject(()=>api.solve1d({stock:[{name:'bar',length:10,quantity:1}],demands:[{name:'cut',length:5,quantity:1}]}),'unknown quantity on 1D stock must fail',/unknown field/);
     delete boxed.stock[0].available;
     const proof=api.solve1d(boxed,{exact_pattern_limit:0});
     check(proof.exact&&proof.stock_count===2&&proof.lower_bound===2,'bound equality must survive Auto');
@@ -329,6 +339,8 @@ function packageContract(api, dimensions=[1,2,3,'irregular']) {
     results.minCost1d=cheap;
   }
   if(dimensions.includes(2)) {
+    mustReject(()=>api.solve2d({sheets:[{name:'sheet',width:10,height:10,available:1}],demands:[{name:'p',width:5,height:5,quantity:1}]}),'unknown available on 2D sheet must fail',/unknown field/);
+    mustReject(()=>api.solve2d({sheets:[{name:'sheet',width:10,height:10}],demands:[{name:'p',width:5,height:5,quantity:1,canRotate:false}]}),'misspelled canRotate on 2D demand must fail',/unknown field/);
     const problem={sheets:[{name:'large',width:1000000,height:1000000}],demands:[{name:'p',width:1,height:1,quantity:1,can_rotate:false}]};
     const solution=api.solve2d(problem,{algorithm:'guillotine'});
     check(solution.total_sum_sq_usable_drop_areas>1e21,'large metric fixture');
@@ -339,6 +351,8 @@ function packageContract(api, dimensions=[1,2,3,'irregular']) {
     check(layouts.length>0 && layouts.length<=2 && layouts[0].solution.sheet_count===1,'candidate count');
     check(api.solve2dCandidates(bounded,{}, {max_sheet_count:0}).length===0,'material ceiling');
     mustReject(()=>api.solve2dCandidates(bounded,{}, {max_solves:0}),'invalid solve budget');
+    mustReject(()=>api.solve2dCandidates(bounded,{}, {toJSON:()=>undefined}),'non-serializable candidate limits must fail',/limits/);
+    mustReject(()=>api.solve2dGridRefined(bounded,{}, {toJSON:()=>undefined}),'non-serializable refinement limits must fail',/limits/);
     const twoSheets = {
       sheets: [{name:'stock',width:9,height:4,kerf:1,quantity:2}],
       demands: [{name:'part',width:4,height:4,quantity:4,can_rotate:false}],
@@ -436,8 +450,9 @@ function packageContract(api, dimensions=[1,2,3,'irregular']) {
       check(packed.demand_indices[i].length===layout.placements.length&&packed.demand_indices[i].every(index=>index===0),'3D demand provenance');
     }
     results.constrained3d=packed;
-    const flat=Array.from({length:140},()=>Object.assign(Object(true),{a:1,b:2}));
-    check(api.solve3d({...constrained.problem,extra:flat}).unplaced.length===0,'boxed values do not increase nesting depth');
+    const flat=Array.from({length:140},(_,i)=>({name:Object.assign(Object(`p${i}`),{a:1,b:2}),width:1,height:1,depth:1,quantity:1,allowed_rotations:1}));
+    check(api.solve3d({bins:constrained.problem.bins,demands:flat},{algorithm:'first_fit_decreasing_volume'}).unplaced.length===0,'boxed values do not increase nesting depth');
+    mustReject(()=>api.solve3d({bins:constrained.problem.bins,demands:[{name:'p',width:5,height:5,depth:5,quantity:1,canRotate:false}]}),'misspelled canRotate on 3D demand must fail',/unknown field/);
     let lengthReads=0;
     const dynamicWeights=new Proxy([undefined],{get(array,key,receiver) {
       if(key==='length')lengthReads++;

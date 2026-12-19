@@ -66,6 +66,9 @@ impl SlicingTree2D {
         rng: &mut SmallRng,
         rate: u32,
     ) -> u32 {
+        if id == NO_NODE {
+            return NO_NODE;
+        }
         let mut m = self.meta[id as usize];
         let mut g = self.hot[id as usize];
         m.live_pos = NO_NODE;

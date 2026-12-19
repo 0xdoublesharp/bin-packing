@@ -12,10 +12,6 @@ use super::model::{
     TwoDProblem, TwoDSolution, projected_fresh_sheet_fit_count,
 };
 
-fn min_side_for(sheet: &Sheet2D) -> u32 {
-    if sheet.edge_kerf_relief { sheet.kerf } else { 0 }
-}
-
 #[derive(Debug, Clone)]
 struct SheetState {
     stock_index: usize,
@@ -318,19 +314,25 @@ fn fast_contact_score(
     let mut score = 0u32;
     let right = x.saturating_add(width);
     let bottom = y.saturating_add(height);
-    if x == 0 || right == stock.width {
+    if x == 0 {
         score = score.saturating_add(height);
     }
-    if y == 0 || bottom == stock.height {
+    if right == stock.width {
+        score = score.saturating_add(height);
+    }
+    if y == 0 {
+        score = score.saturating_add(width);
+    }
+    if bottom == stock.height {
         score = score.saturating_add(width);
     }
     for r in placed_rects {
         let rr = r.x.saturating_add(r.width);
         let rb = r.y.saturating_add(r.height);
-        if r.x == right || rr == x {
+        if r.x == right.saturating_add(stock.kerf) || rr.saturating_add(stock.kerf) == x {
             score = score.saturating_add(overlap_len(y, bottom, r.y, rb));
         }
-        if r.y == bottom || rb == y {
+        if r.y == bottom.saturating_add(stock.kerf) || rb.saturating_add(stock.kerf) == y {
             score = score.saturating_add(overlap_len(x, right, r.x, rr));
         }
     }
@@ -341,18 +343,17 @@ fn fast_contact_score(
 fn carve_fast_in_place(
     sheet: &mut FastSheet,
     placed: Rect,
-    sheet_width: u32,
-    sheet_height: u32,
-    sheet_kerf: u32,
+    stock: &Sheet2D,
     min_side: u32,
     scratch: &mut CarveScratch,
 ) -> FreeBounds {
-    let inflated_left = placed.x.saturating_sub(sheet_kerf);
-    let inflated_top = placed.y.saturating_sub(sheet_kerf);
+    let (eff_w, eff_h) = super::model::effective_bounds(stock);
+    let inflated_left = placed.x.saturating_sub(stock.kerf);
+    let inflated_top = placed.y.saturating_sub(stock.kerf);
     let inflated_right =
-        placed.x.saturating_add(placed.width).saturating_add(sheet_kerf).min(sheet_width);
+        placed.x.saturating_add(placed.width).saturating_add(stock.kerf).min(eff_w);
     let inflated_bottom =
-        placed.y.saturating_add(placed.height).saturating_add(sheet_kerf).min(sheet_height);
+        placed.y.saturating_add(placed.height).saturating_add(stock.kerf).min(eff_h);
     let carved = Rect {
         x: inflated_left,
         y: inflated_top,
@@ -381,7 +382,7 @@ fn carve_fast_in_place(
             continue;
         }
         let start = scratch.rects.len();
-        split_free_rect(free_rect, carved, &mut scratch.rects, min_side);
+        split_free_rect(free_rect, carved, &mut scratch.rects, stock.width, stock.height, min_side);
         scratch.keys.extend(scratch.rects[start..].iter().copied().map(pack_rect_swar));
         if multi {
             scratch.fragments.extend(start..scratch.rects.len());
@@ -525,7 +526,6 @@ fn pack_fast_raw(
         {
             let si = candidate.sheet_index;
             let stock = &problem.sheets[sheets[si].stock_index];
-            let (eff_w, eff_h) = crate::two_d::model::effective_bounds(stock);
             let placed = Rect {
                 x: candidate.x,
                 y: candidate.y,
@@ -547,10 +547,8 @@ fn pack_fast_raw(
             envs[si] = carve_fast_in_place(
                 &mut sheets[si],
                 placed,
-                eff_w,
-                eff_h,
-                stock.kerf,
-                min_side_for(stock).max(min_rem_side[item_index]),
+                stock,
+                min_rem_side[item_index],
                 &mut scratch,
             );
             continue;
@@ -593,10 +591,8 @@ fn pack_fast_raw(
             let env = carve_fast_in_place(
                 &mut state,
                 placed,
-                eff_w,
-                eff_h,
-                stock.kerf,
-                min_side_for(stock).max(min_rem_side[item_index]),
+                stock,
+                min_rem_side[item_index],
                 &mut scratch,
             );
             sheets.push(state);
@@ -777,16 +773,7 @@ pub(super) fn pack_with_order(
         ) {
             let stock_index = sheets[candidate.sheet_index].stock_index;
             let sheet_def = &problem.sheets[stock_index];
-            let (eff_w, eff_h) = crate::two_d::model::effective_bounds(sheet_def);
-            place_candidate(
-                &mut sheets[candidate.sheet_index],
-                eff_w,
-                eff_h,
-                sheet_def.kerf,
-                min_side_for(sheet_def),
-                item,
-                candidate,
-            );
+            place_candidate(&mut sheets[candidate.sheet_index], sheet_def, item, candidate);
             continue;
         }
 
@@ -810,10 +797,7 @@ pub(super) fn pack_with_order(
 
             place_candidate(
                 &mut state,
-                eff_w,
-                eff_h,
-                stock.kerf,
-                min_side_for(stock),
+                stock,
                 item,
                 PlacementCandidate {
                     sheet_index: 0,
@@ -892,7 +876,6 @@ fn choose_existing_candidate(
         *opportunity_evaluations += 1;
         let sheet = &sheets[candidate.sheet_index];
         let stock = &problem.sheets[sheet.stock_index];
-        let (width, height) = super::model::effective_bounds(stock);
         let after = carved_free_rects(
             &sheet.free_rects,
             Rect {
@@ -901,10 +884,8 @@ fn choose_existing_candidate(
                 width: candidate.width,
                 height: candidate.height,
             },
-            width,
-            height,
-            stock.kerf,
-            min_side_for(stock),
+            stock,
+            0,
         );
         opportunity_loss(&sheet.free_rects, &after, remaining_items, stock)
     })
@@ -967,10 +948,8 @@ fn choose_new_sheet(
         let after = carved_free_rects(
             &before,
             Rect { x: 0, y: 0, width: candidate.width, height: candidate.height },
-            width,
-            height,
-            stock.kerf,
-            min_side_for(stock),
+            stock,
+            0,
         );
         opportunity_loss(&before, &after, remaining_items, stock)
     })
@@ -1070,10 +1049,7 @@ fn build_candidate(
 
 fn place_candidate(
     sheet: &mut SheetState,
-    sheet_width: u32,
-    sheet_height: u32,
-    sheet_kerf: u32,
-    min_side: u32,
+    stock: &Sheet2D,
     item: &ItemInstance2D,
     candidate: PlacementCandidate,
 ) {
@@ -1092,14 +1068,7 @@ fn place_candidate(
         rotated: candidate.rotated,
     });
 
-    sheet.free_rects = carved_free_rects(
-        &sheet.free_rects,
-        placed,
-        sheet_width,
-        sheet_height,
-        sheet_kerf,
-        min_side,
-    );
+    sheet.free_rects = carved_free_rects(&sheet.free_rects, placed, stock, 0);
     sheet.bounds = FreeBounds::of(&sheet.free_rects);
 }
 
@@ -1109,9 +1078,7 @@ fn place_candidate(
 fn carved_free_rects(
     free_rects: &[Rect],
     placed: Rect,
-    sheet_width: u32,
-    sheet_height: u32,
-    sheet_kerf: u32,
+    stock: &Sheet2D,
     min_side: u32,
 ) -> Vec<Rect> {
     // The "kerf-inflated" footprint that carves out of free space. It extends
@@ -1121,12 +1088,13 @@ fn carved_free_rects(
     // items in non-bottom-left order, so a free region can exist to the
     // left of or above an already-placed item; that region must also be
     // kerf-shrunken against the placement.
-    let inflated_left = placed.x.saturating_sub(sheet_kerf);
-    let inflated_top = placed.y.saturating_sub(sheet_kerf);
+    let (eff_w, eff_h) = super::model::effective_bounds(stock);
+    let inflated_left = placed.x.saturating_sub(stock.kerf);
+    let inflated_top = placed.y.saturating_sub(stock.kerf);
     let inflated_right =
-        placed.x.saturating_add(placed.width).saturating_add(sheet_kerf).min(sheet_width);
+        placed.x.saturating_add(placed.width).saturating_add(stock.kerf).min(eff_w);
     let inflated_bottom =
-        placed.y.saturating_add(placed.height).saturating_add(sheet_kerf).min(sheet_height);
+        placed.y.saturating_add(placed.height).saturating_add(stock.kerf).min(eff_h);
     let carved = Rect {
         x: inflated_left,
         y: inflated_top,
@@ -1149,7 +1117,7 @@ fn carved_free_rects(
         }
 
         let start = result.len();
-        split_free_rect(free_rect, carved, &mut result, min_side);
+        split_free_rect(free_rect, carved, &mut result, stock.width, stock.height, min_side);
         // The children of a single parent never contain each other.
         if free_rects.len() > 1 {
             fragments.extend(start..result.len());
@@ -1160,14 +1128,33 @@ fn carved_free_rects(
     result
 }
 
-fn push_free_rect(target: &mut Vec<Rect>, rect: Rect, min_side: u32) {
+fn push_free_rect(
+    target: &mut Vec<Rect>,
+    rect: Rect,
+    phys_width: u32,
+    phys_height: u32,
+    min_side: u32,
+) {
     // The strict split comparisons already guarantee positive dimensions.
-    if rect.width >= min_side && rect.height >= min_side {
+    // Under edge kerf relief, cavities may extend up to kerf past the physical
+    // edge, but no placement may originate outside the physical sheet.
+    if rect.x < phys_width
+        && rect.y < phys_height
+        && rect.width >= min_side
+        && rect.height >= min_side
+    {
         target.push(rect);
     }
 }
 
-fn split_free_rect(free: Rect, used: Rect, target: &mut Vec<Rect>, min_side: u32) {
+fn split_free_rect(
+    free: Rect,
+    used: Rect,
+    target: &mut Vec<Rect>,
+    phys_width: u32,
+    phys_height: u32,
+    min_side: u32,
+) {
     let free_right = free.x + free.width;
     let free_bottom = free.y + free.height;
     let used_right = used.x + used.width;
@@ -1181,6 +1168,8 @@ fn split_free_rect(free: Rect, used: Rect, target: &mut Vec<Rect>, min_side: u32
         push_free_rect(
             target,
             Rect { x: free.x, y: free.y, width: overlap_left - free.x, height: free.height },
+            phys_width,
+            phys_height,
             min_side,
         );
     }
@@ -1194,6 +1183,8 @@ fn split_free_rect(free: Rect, used: Rect, target: &mut Vec<Rect>, min_side: u32
                 width: free_right - overlap_right,
                 height: free.height,
             },
+            phys_width,
+            phys_height,
             min_side,
         );
     }
@@ -1202,6 +1193,8 @@ fn split_free_rect(free: Rect, used: Rect, target: &mut Vec<Rect>, min_side: u32
         push_free_rect(
             target,
             Rect { x: free.x, y: free.y, width: free.width, height: overlap_top - free.y },
+            phys_width,
+            phys_height,
             min_side,
         );
     }
@@ -1215,6 +1208,8 @@ fn split_free_rect(free: Rect, used: Rect, target: &mut Vec<Rect>, min_side: u32
                 width: free.width,
                 height: free_bottom - overlap_bottom,
             },
+            phys_width,
+            phys_height,
             min_side,
         );
     }
@@ -1965,6 +1960,15 @@ mod tests {
     fn incremental_pruning_matches_full_ordered_scan_after_each_cut() {
         // Interior cuts exercise all four fragment directions. Check the
         // ordered list after every cut because free indices break ties.
+        let stock = Sheet2D {
+            name: "s".into(),
+            width: 83,
+            height: 71,
+            cost: 1.0,
+            quantity: None,
+            kerf: 0,
+            edge_kerf_relief: false,
+        };
         for min_side in [0, 2, 4] {
             let mut free = vec![Rect { x: 0, y: 0, width: 83, height: 71 }];
             for i in 0..64 {
@@ -1977,7 +1981,7 @@ mod tests {
                 let mut raw = Vec::new();
                 for &r in &free {
                     if r.intersects(cut) {
-                        super::split_free_rect(r, cut, &mut raw, min_side);
+                        super::split_free_rect(r, cut, &mut raw, 83, 71, min_side);
                     } else {
                         raw.push(r);
                     }
@@ -1992,7 +1996,7 @@ mod tests {
                         expected.push(r);
                     }
                 }
-                free = super::carved_free_rects(&free, cut, 83, 71, 0, min_side);
+                free = super::carved_free_rects(&free, cut, &stock, min_side);
                 assert_eq!(free, expected, "cut {i} with minimum side {min_side}");
             }
         }
@@ -2060,6 +2064,27 @@ mod tests {
         let max_right =
             sheet.placements.iter().map(|p| p.x + p.width).max().expect("placements nonempty");
         assert_eq!(max_right, 49);
+    }
+
+    #[test]
+    fn fast_contact_score_accounts_for_kerf_and_both_full_span_edges() {
+        let stock = Sheet2D {
+            name: "s".into(),
+            width: 10,
+            height: 8,
+            cost: 1.0,
+            quantity: None,
+            kerf: 2,
+            edge_kerf_relief: false,
+        };
+        // Full-span piece touches all four edges: 2 * height + 2 * width = 16 + 20 = 36.
+        assert_eq!(super::fast_contact_score(&stock, &[], 0, 0, 10, 8), 36);
+        // Placed neighbor at (0, 0, 4, 4); candidate separated by kerf=2 on both axes:
+        // right neighbor at (6, 0, 4, 4) touches top (4), right (4), and left neighbor (4) = 12.
+        let placed = [Rect { x: 0, y: 0, width: 4, height: 4 }];
+        assert_eq!(super::fast_contact_score(&stock, &placed, 6, 0, 4, 4), 12);
+        // Bottom neighbor at (0, 6, 4, 2) touches left (2), bottom (4), and top neighbor (4) = 10.
+        assert_eq!(super::fast_contact_score(&stock, &placed, 0, 6, 4, 2), 10);
     }
 }
 

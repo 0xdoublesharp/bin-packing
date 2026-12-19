@@ -50,7 +50,7 @@ enum GuillotineSplit {
     LongerLeftoverAxis,
     /// Secondary key is the minimum volume of the three new slabs.
     MinVolumeSplit,
-    /// Secondary key is `u64::MAX - max(slab volumes)` — keep one big slab.
+    /// Secondary key is `free.volume() - max(slab volumes)` — keep one big slab.
     MaxVolumeSplit,
 }
 
@@ -514,7 +514,7 @@ fn secondary_score(split: GuillotineSplit, free: FreeCuboid3D, w: u32, h: u32, d
             if split == GuillotineSplit::MinVolumeSplit {
                 right.min(top).min(front)
             } else {
-                u64::MAX - right.max(top).max(front)
+                free.volume().saturating_sub(right.max(top).max(front))
             }
         }
     }
@@ -716,5 +716,40 @@ mod tests {
             assert!(solution.guillotine, "{expected} must set guillotine=true");
             assert!(solution.unplaced.is_empty(), "{expected}");
         }
+    }
+
+    #[test]
+    fn max_volume_split_secondary_score_stays_bounded_across_multi_item_beams() {
+        let free = FreeCuboid3D { x: 0, y: 0, z: 0, width: 10, height: 10, depth: 10 };
+        let s1 = secondary_score(GuillotineSplit::MaxVolumeSplit, free, 4, 3, 2);
+        assert!(s1 <= free.volume());
+        assert_eq!(s1, 1000 - (6 * 10 * 10));
+
+        // Expanding a second item on a beam node must accumulate bounded
+        // secondary scores rather than saturating at u64::MAX.
+        let problem = ThreeDProblem {
+            bins: vec![bin("b", 10, 10, 10)],
+            demands: vec![demand("a", 4, 3, 2, 2)],
+        };
+        let items = problem.expanded_items();
+        let mut node = BeamNode { bin_quantity_used: vec![0], ..BeamNode::default() };
+        apply_placement(&mut node, &problem, &items[0], Slot::Fresh(0), Rotation3D::Xyz);
+        node.secondary_score = secondary_score(GuillotineSplit::MaxVolumeSplit, free, 4, 3, 2);
+        let orientations: Vec<_> = items[1].orientations().collect();
+        let mut proposals = Proposals { width: 8, sequence: 0, entries: Vec::new() };
+        expand_node(
+            0,
+            &mut node,
+            &problem,
+            &orientations,
+            GuillotineRanking::VolumeFit,
+            GuillotineSplit::MaxVolumeSplit,
+            &mut proposals,
+        )
+        .expect("expand second item");
+        let winners = proposals.winners();
+        assert!(!winners.is_empty());
+        assert!(winners.iter().all(|p| p.key.1 < u64::MAX));
+        assert!(winners.iter().all(|p| p.key.1 <= 2 * free.volume()));
     }
 }

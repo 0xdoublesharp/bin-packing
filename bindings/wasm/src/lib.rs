@@ -38,7 +38,7 @@ use bin_packing::two_d::{TwoDOptions, TwoDProblem, solve_2d};
 #[wasm_bindgen(js_name = solve1d)]
 pub fn solve_1d_js(problem: JsValue, options: JsValue) -> Result<JsValue, JsError> {
     let problem = from_js_value::<OneDProblem>(problem, "problem")?;
-    let options = options_from_js::<OneDOptions>(options)?;
+    let options = options_from_js::<OneDOptions>(options, "options")?;
     let solution = solve_1d(problem, options).map_err(to_js_error)?;
     to_js_value(&solution)
 }
@@ -48,7 +48,7 @@ pub fn solve_1d_js(problem: JsValue, options: JsValue) -> Result<JsValue, JsErro
 #[wasm_bindgen(js_name = solve1dMinCost)]
 pub fn solve_1d_min_cost_js(problem: JsValue, options: JsValue) -> Result<JsValue, JsError> {
     let problem = from_js_value::<OneDProblem>(problem, "problem")?;
-    let options = options_from_js::<OneDOptions>(options)?;
+    let options = options_from_js::<OneDOptions>(options, "options")?;
     let solution = bin_packing::one_d::solve_1d_min_cost(problem, options).map_err(to_js_error)?;
     to_js_value(&solution)
 }
@@ -60,7 +60,7 @@ pub fn solve_1d_min_cost_js(problem: JsValue, options: JsValue) -> Result<JsValu
 #[wasm_bindgen(js_name = solve2d)]
 pub fn solve_2d_js(problem: JsValue, options: JsValue) -> Result<JsValue, JsError> {
     let problem = from_js_value::<TwoDProblem>(problem, "problem")?;
-    let options = options_from_js::<TwoDOptions>(options)?;
+    let options = options_from_js::<TwoDOptions>(options, "options")?;
     let solution = solve_2d(problem, options).map_err(to_js_error)?;
     to_js_value(&solution)
 }
@@ -73,7 +73,7 @@ pub fn solve_2d_constrained_js(problem: JsValue, options: JsValue) -> Result<JsV
         ConstrainedOptions2D, ConstrainedProblem2D, solve_2d_constrained,
     };
     let problem = from_js_value::<ConstrainedProblem2D>(problem, "problem")?;
-    let options = options_from_js::<ConstrainedOptions2D>(options)?;
+    let options = options_from_js::<ConstrainedOptions2D>(options, "options")?;
     let solution = solve_2d_constrained(problem, options).map_err(to_js_error)?;
     to_js_value(&solution)
 }
@@ -136,7 +136,7 @@ pub fn solve_2d_json(problem_json: &str, options_json: Option<String>) -> Result
 #[wasm_bindgen(js_name = solve3d)]
 pub fn solve_3d_js(problem: JsValue, options: JsValue) -> Result<JsValue, JsError> {
     let problem = from_js_value::<ThreeDProblem>(problem, "problem")?;
-    let options = options_from_js::<ThreeDOptions>(options)?;
+    let options = options_from_js::<ThreeDOptions>(options, "options")?;
     let solution = solve_3d(problem, options).map_err(to_js_error)?;
     to_js_value(&number_input::with_exact_volume(&solution))
 }
@@ -150,7 +150,7 @@ pub fn solve_3d_constrained_js(problem: JsValue, options: JsValue) -> Result<JsV
     };
     let problem = from_js_value::<ConstrainedProblem3D>(problem, "problem")?;
     number_input::weights(&problem).map_err(to_js_error)?;
-    let options = options_from_js::<ConstrainedOptions3D>(options)?;
+    let options = options_from_js::<ConstrainedOptions3D>(options, "options")?;
     let solution = solve_3d_constrained(problem, options).map_err(to_js_error)?;
     number_input::payloads(&solution.bin_weights).map_err(to_js_error)?;
     to_js_value(&solution)
@@ -204,7 +204,8 @@ pub fn solve_3d_optimized_js(problem: JsValue, options: JsValue) -> Result<JsVal
     use bin_packing::three_d::optimization::{OptimizationProblem3D, solve_3d_optimized};
     let problem = from_js_value::<OptimizationProblem3D>(problem, "problem")?;
     number_input::weights(&problem.packing).map_err(to_js_error)?;
-    let options = options_from_js::<bin_packing::optimization::OptimizationOptions>(options)?;
+    let options =
+        options_from_js::<bin_packing::optimization::OptimizationOptions>(options, "options")?;
     let solution = solve_3d_optimized(problem, options).map_err(to_js_error)?;
     number_input::indexed_payloads(
         &solution.effective_problem.item_weights,
@@ -221,7 +222,7 @@ pub fn solve_3d_loading_js(problem: JsValue, options: JsValue) -> Result<JsValue
     use bin_packing::three_d::loading::{LoadingOptions3D, LoadingProblem3D, solve_loading_3d};
     let problem = from_js_value::<LoadingProblem3D>(problem, "problem")?;
     number_input::loading(&problem).map_err(to_js_error)?;
-    let options = options_from_js::<LoadingOptions3D>(options)?;
+    let options = options_from_js::<LoadingOptions3D>(options, "options")?;
     let solution = solve_loading_3d(problem, options).map_err(to_js_error)?;
     number_input::loaded(&solution).map_err(to_js_error)?;
     to_js_value(&solution)
@@ -239,7 +240,8 @@ pub fn solve_3d_loading_optimized_js(
     };
     let problem = from_js_value::<OptimizationProblemLoading3D>(problem, "problem")?;
     number_input::loading(&problem.packing).map_err(to_js_error)?;
-    let options = options_from_js::<bin_packing::optimization::OptimizationOptions>(options)?;
+    let options =
+        options_from_js::<bin_packing::optimization::OptimizationOptions>(options, "options")?;
     let solution = solve_loading_3d_optimized(problem, options).map_err(to_js_error)?;
     number_input::loaded(&solution.solution).map_err(to_js_error)?;
     to_js_value(&solution)
@@ -274,7 +276,7 @@ fn run_solver<P: DeserializeOwned, O: DeserializeOwned + Default, S: Serialize>(
     solver: impl FnOnce(P, O) -> bin_packing::Result<S>,
 ) -> Result<JsValue, JsError> {
     let problem = from_js_value::<P>(problem, "problem")?;
-    let options = options_from_js::<O>(options)?;
+    let options = options_from_js::<O>(options, "options")?;
     let solution = solver(problem, options).map_err(to_js_error)?;
     to_js_value(&solution)
 }
@@ -285,107 +287,86 @@ pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-// Inspect before JSON.stringify can turn non-finite limits into null/unlimited.
+// Inspect in JS before JSON.stringify can coerce non-finite values to null.
+// `Number.prototype.valueOf.call` checks the unforgeable `[[NumberData]]` slot
+// across realms, preventing `Symbol.toStringTag` spoofing, while avoiding
+// per-property JS-to-WASM crossings.
 #[cfg(any(feature = "one-d", feature = "two-d", feature = "three-d", feature = "irregular"))]
-fn check_js_field(value: &JsValue, field: &str) -> Result<(), JsError> {
-    let required = matches!(field, "numerator" | "denominator" | "front_maximum" | "rear_maximum");
-    let nullable = matches!(field, "maximum_weight_above" | "seed");
-    let optional = nullable || matches!(field, "front_tare" | "rear_tare");
-    if required || (optional && !value.is_undefined()) {
-        check_safe_number(value, nullable)?;
-    }
-    if matches!(field, "item_weights" | "bin_max_weights")
-        && !value.is_undefined()
-        && !js_sys::Array::is_array(value)
-    {
-        return Err(JsError::new("weights must be arrays of nonnegative JavaScript safe integers"));
-    }
-    if value.as_f64().is_some_and(|number| !number.is_finite()) {
-        return Err(JsError::new("all numeric input fields must be finite"));
-    }
-    Ok(())
+#[wasm_bindgen(inline_js = r#"
+const requiredIntegers = new Set(['numerator', 'denominator', 'front_maximum', 'rear_maximum']);
+const optionalIntegers = new Set(['maximum_weight_above', 'front_tare', 'rear_tare', 'seed']);
+const numberValueOf = Number.prototype.valueOf;
+
+function isBoxedNumber(value) {
+  try {
+    numberValueOf.call(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
-#[cfg(any(feature = "one-d", feature = "two-d", feature = "three-d", feature = "irregular"))]
-fn check_safe_number(value: &JsValue, nullable: bool) -> Result<(), JsError> {
-    if nullable && value.is_null() {
-        return Ok(());
+function safeInteger(value, nullable, message) {
+  if (nullable && value === null) return;
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error(message);
+}
+
+export function stringify_checked_js(value) {
+  const depths = new WeakMap();
+  const weights = new WeakMap();
+  return JSON.stringify(value, function (field, item) {
+    const depth = (depths.get(this) ?? -1) + 1;
+    if (depth > 128) throw new Error('input exceeds the supported JSON nesting depth');
+    if (requiredIntegers.has(field) || (item !== undefined && optionalIntegers.has(field))) {
+      safeInteger(
+        item,
+        field === 'maximum_weight_above' || field === 'seed',
+        field === 'seed'
+          ? 'seed must be a nonnegative JavaScript safe integer'
+          : 'weights and loading limits must be nonnegative JavaScript safe integers',
+      );
     }
-    if value.as_f64().is_none_or(|number| {
-        !number.is_finite()
-            || number < 0.0
-            || number.fract() != 0.0
-            || number > 9_007_199_254_740_991.0
-    }) {
-        return Err(JsError::new(
-            "weights and loading limits must be nonnegative JavaScript safe integers",
-        ));
+    if (weights.has(this)) {
+      safeInteger(
+        item,
+        weights.get(this),
+        'weights and loading limits must be nonnegative JavaScript safe integers',
+      );
     }
-    Ok(())
+    if (typeof item === 'number' && !Number.isFinite(item)) {
+      throw new Error('all numeric input fields must be finite');
+    }
+    if (item && typeof item === 'object') {
+      if (isBoxedNumber(item) || (!Array.isArray(item) && (field === 'available' || field === 'quantity'))) {
+        throw new Error('numeric input fields must be finite primitive numbers');
+      }
+      depths.set(item, depth);
+      weights.delete(item);
+    }
+    if ((field === 'available' || field === 'quantity') && item !== undefined && item !== null) {
+      safeInteger(item, false, `${field} must be a nonnegative JavaScript safe integer`);
+    }
+    if ((field === 'item_weights' || field === 'bin_max_weights') && item !== undefined) {
+      if (!Array.isArray(item)) {
+        throw new Error('weights must be arrays of nonnegative JavaScript safe integers');
+      }
+      weights.set(item, field === 'bin_max_weights');
+    }
+    return item;
+  });
+}
+"#)]
+extern "C" {
+    #[wasm_bindgen(catch)]
+    fn stringify_checked_js(value: &JsValue) -> Result<JsValue, JsValue>;
 }
 
 #[cfg(any(feature = "one-d", feature = "two-d", feature = "three-d", feature = "irregular"))]
 fn stringify_checked(value: &JsValue, field: &str) -> Result<String, JsError> {
-    // Use the actual holder provided by JSON.stringify. Counting keys
-    // ahead of time rereads proxy lengths and miscounts boxed primitives.
-    // Each object enters and leaves this stack once, with O(depth) space.
-    let mut parents: Vec<(JsValue, Option<bool>)> = Vec::new();
-    let object_tag = js_sys::Reflect::get(&js_sys::Object::new(), &JsValue::from_str("toString"))
-        .and_then(|method| method.dyn_into::<js_sys::Function>())
-        .map_err(|_| JsError::new("Object.prototype.toString is unavailable"))?;
-    // A Proxy apply trap exposes the JS receiver to a Rust closure in
-    // all three wasm-pack targets, including the CommonJS package.
-    let apply =
-        Closure::<dyn FnMut(JsValue, JsValue, js_sys::Array) -> Result<JsValue, JsError>>::new(
-            move |_target: JsValue, holder: JsValue, args: js_sys::Array| {
-                while parents.last().is_some_and(|(obj, _)| obj != &holder) {
-                    parents.pop();
-                }
-                if parents.len() > 128 {
-                    return Err(JsError::new("input exceeds the supported JSON nesting depth"));
-                }
-                let key = args.get(0).as_string().unwrap_or_default();
-                let value = args.get(1);
-                if let Some((_, Some(nullable))) = parents.last() {
-                    check_safe_number(&value, *nullable)?;
-                }
-                check_js_field(&value, &key)?;
-                if value.is_object() {
-                    // Number wrappers unbox after the replacer and can turn a
-                    // nonfinite value into null. instanceof misses other realms.
-                    if !js_sys::Array::is_array(&value)
-                        && (matches!(key.as_str(), "available" | "quantity")
-                            || value.is_instance_of::<js_sys::Number>()
-                            || object_tag
-                                .call0(&value)
-                                .map_err(|_| JsError::new("invalid JSON object"))?
-                                == "[object Number]")
-                    {
-                        return Err(JsError::new(
-                            "numeric input fields must be finite primitive numbers",
-                        ));
-                    }
-                    let nullable = match key.as_str() {
-                        "item_weights" => Some(false),
-                        "bin_max_weights" => Some(true),
-                        _ => None,
-                    };
-                    parents.push((value.clone(), nullable));
-                }
-                Ok(value)
-            },
-        );
-    let handler = js_sys::Object::new();
-    if !js_sys::Reflect::set(&handler, &JsValue::from_str("apply"), apply.as_ref())
-        .map_err(|_| JsError::new("cannot install JSON input validation"))?
-    {
-        return Err(JsError::new("cannot install JSON input validation"));
-    }
-    let replacer = js_sys::Proxy::new(apply.as_ref(), &handler);
     let message = format!(
         "failed to decode `{field}`: input must be JSON-serializable with finite numbers and safe integer loading limits"
     );
-    js_sys::JSON::stringify_with_replacer(value, replacer.as_ref())
+    stringify_checked_js(value)
         .map_err(|error| {
             if let Some(js_error) = error.dyn_ref::<js_sys::Error>() {
                 JsError::new(&format!(
@@ -420,13 +401,16 @@ fn from_js_value<T: DeserializeOwned>(value: JsValue, field: &str) -> Result<T, 
 }
 
 #[cfg(any(feature = "one-d", feature = "two-d", feature = "three-d", feature = "irregular"))]
-fn options_from_js<T: DeserializeOwned + Default>(value: JsValue) -> Result<T, JsError> {
+fn options_from_js<T: DeserializeOwned + Default>(
+    value: JsValue,
+    field: &str,
+) -> Result<T, JsError> {
     if value.is_undefined() || value.is_null() {
         return Ok(T::default());
     }
-    let json = stringify_checked(&value, "options")?;
+    let json = stringify_checked(&value, field)?;
     serde_json::from_str(&json)
-        .map_err(|error| JsError::new(&format!("failed to decode `options`: {error}")))
+        .map_err(|error| JsError::new(&format!("failed to decode `{field}`: {error}")))
 }
 
 #[cfg(any(feature = "one-d", feature = "two-d", feature = "three-d", feature = "irregular"))]
@@ -474,7 +458,7 @@ pub fn solve_2d_candidates_js(
     options: JsValue,
     limits: JsValue,
 ) -> Result<JsValue, JsError> {
-    let limits = options_from_js::<bin_packing::two_d::CandidateOptions2D>(limits)?;
+    let limits = options_from_js::<bin_packing::two_d::CandidateOptions2D>(limits, "limits")?;
     run_solver(problem, options, |p, o| candidates::solve(p, o, &limits))
 }
 
@@ -485,6 +469,6 @@ pub fn solve_2d_grid_refined_js(
     options: JsValue,
     limits: JsValue,
 ) -> Result<JsValue, JsError> {
-    let limits = options_from_js::<bin_packing::two_d::TwoDRefineOptions>(limits)?;
+    let limits = options_from_js::<bin_packing::two_d::TwoDRefineOptions>(limits, "limits")?;
     run_solver(problem, options, |p, o| bin_packing::two_d::solve_2d_grid_refined(p, o, limits))
 }

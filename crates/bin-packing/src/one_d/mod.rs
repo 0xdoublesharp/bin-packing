@@ -51,7 +51,9 @@ pub fn solve_1d(problem: OneDProblem, options: OneDOptions) -> Result<OneDSoluti
         ));
     }
 
-    if problem.stock.iter().any(|stock| stock.available.is_some()) {
+    if problem.stock.iter().any(|stock| stock.available.is_some())
+        && !(problem.stock.len() == 1 && solution.unplaced.is_empty() && solution.exact)
+    {
         let required_counts = estimate_required_stock_counts(&problem, &options)?;
         solution.set_required_stock_counts(&problem.stock, &required_counts);
         solution
@@ -127,9 +129,8 @@ fn solve_auto(
         && problem.demands.len() <= options.auto_exact_max_types
         && problem.total_quantity() <= options.auto_exact_max_quantity;
 
-    if should_attempt_exact
-        && let Ok(exact) = exact::solve_with_incumbent(problem, options, Some(&best))
-    {
+    if should_attempt_exact {
+        let exact = exact::solve_with_incumbent(problem, options, Some(&best))?;
         let lower = best.lower_bound.into_iter().chain(exact.lower_bound).reduce(f64::max);
         if exact.is_better_than(&best) || exact.exact {
             best = exact;
@@ -326,6 +327,77 @@ mod tests {
         assert_eq!(solution.stock_requirements[0].additional_quantity_needed, 1);
         assert!(
             solution.metrics.notes.iter().any(|note| note.contains("relaxed-inventory auto solve"))
+        );
+    }
+
+    #[test]
+    fn solve_exact_single_stock_with_inventory_skips_relaxed_resolve() {
+        let problem = OneDProblem {
+            stock: vec![Stock1D {
+                name: "bar".to_string(),
+                length: 10,
+                kerf: 0,
+                trim: 0,
+                cost: 1.0,
+                available: Some(4),
+            }],
+            demands: vec![CutDemand1D { name: "cut".to_string(), length: 5, quantity: 4 }],
+        };
+
+        let solution = solve_1d(problem, OneDOptions::default()).expect("solve");
+
+        assert!(solution.exact);
+        assert!(solution.unplaced.is_empty());
+        assert_eq!(solution.stock_count, 2);
+        assert_eq!(solution.stock_requirements.len(), 1);
+        assert_eq!(solution.stock_requirements[0].used_quantity, 2);
+        assert_eq!(solution.stock_requirements[0].required_quantity, 2);
+        assert_eq!(solution.stock_requirements[0].additional_quantity_needed, 0);
+        assert!(
+            !solution
+                .metrics
+                .notes
+                .iter()
+                .any(|note| note.contains("relaxed-inventory auto solve"))
+        );
+    }
+
+    #[test]
+    fn solve_non_exact_complete_single_stock_with_inventory_estimates_requirements() {
+        let problem = OneDProblem {
+            stock: vec![Stock1D {
+                name: "bar".to_string(),
+                length: 10,
+                kerf: 0,
+                trim: 0,
+                cost: 1.0,
+                available: Some(4),
+            }],
+            demands: vec![CutDemand1D { name: "cut".to_string(), length: 5, quantity: 4 }],
+        };
+
+        let solution = solve_1d(
+            problem.clone(),
+            OneDOptions { algorithm: OneDAlgorithm::FirstFitDecreasing, ..OneDOptions::default() },
+        )
+        .expect("ffd solve");
+        assert!(!solution.exact);
+        assert!(solution.unplaced.is_empty());
+        assert_eq!(solution.stock_count, 2);
+        assert!(
+            solution.metrics.notes.iter().any(|note| note.contains("relaxed-inventory auto solve"))
+        );
+
+        let mut multi = problem;
+        multi.stock.push(Stock1D { name: "bar-b".to_string(), ..multi.stock[0].clone() });
+        let multi_solution = solve_1d(multi, OneDOptions::default()).expect("multi-stock solve");
+        assert!(multi_solution.unplaced.is_empty());
+        assert!(
+            multi_solution
+                .metrics
+                .notes
+                .iter()
+                .any(|note| note.contains("relaxed-inventory auto solve"))
         );
     }
 }

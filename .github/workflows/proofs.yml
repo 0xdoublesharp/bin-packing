@@ -1,30 +1,71 @@
 name: Lean proofs
 on:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      revision:
+        type: string
+        required: false
   pull_request:
     paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/bin-packing/src/**/*.rs'
+      - 'crates/bin-packing/tests/lean_certificates.rs'
+      - 'bindings/number_input.rs'
+      - 'bindings/candidates.rs'
+      - 'bindings/node/Cargo.toml'
+      - 'bindings/node/package.json'
+      - 'bindings/node/pnpm-lock.yaml'
+      - 'bindings/node/wrapper.js'
+      - 'bindings/node/src/**/*.rs'
+      - 'bindings/wasm/Cargo.toml'
+      - 'bindings/wasm/package.json'
+      - 'bindings/wasm/pnpm-lock.yaml'
+      - 'bindings/wasm/scripts/build.mjs'
+      - 'bindings/wasm/src/**/*.rs'
+      - 'bindings/test/lean-certificates.cjs'
       - 'proofs/**'
       - 'scripts/check-proofs.sh'
-      - '.github/workflows/proofs.yml'
       - 'scripts/check-rust-proofs.py'
-      - 'crates/bin-packing/tests/lean_certificates.rs'
+      - '.github/workflows/proofs.yml'
   push:
     branches: [main]
     paths:
-      - 'crates/bin-packing/src/**/*.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'rust-toolchain.toml'
+      - 'crates/bin-packing/src/**/*.rs'
+      - 'crates/bin-packing/tests/lean_certificates.rs'
+      - 'bindings/number_input.rs'
+      - 'bindings/candidates.rs'
+      - 'bindings/node/Cargo.toml'
+      - 'bindings/node/package.json'
+      - 'bindings/node/pnpm-lock.yaml'
+      - 'bindings/node/wrapper.js'
+      - 'bindings/node/src/**/*.rs'
+      - 'bindings/wasm/Cargo.toml'
+      - 'bindings/wasm/package.json'
+      - 'bindings/wasm/pnpm-lock.yaml'
+      - 'bindings/wasm/scripts/build.mjs'
+      - 'bindings/wasm/src/**/*.rs'
+      - 'bindings/test/lean-certificates.cjs'
       - 'proofs/**'
       - 'scripts/check-proofs.sh'
-      - '.github/workflows/proofs.yml'
       - 'scripts/check-rust-proofs.py'
-      - 'crates/bin-packing/tests/lean_certificates.rs'
+      - '.github/workflows/proofs.yml'
 
 permissions:
   contents: read
 
 concurrency:
-  group: proofs-${{ github.ref }}
-  cancel-in-progress: true
+  group: proofs-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  NODE_VERSION: "26"
 
 jobs:
   proofs:
@@ -32,7 +73,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
+      - name: Install Rust toolchain
+        run: rustup show
+      - name: Install wasm target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Enable pnpm
+        run: npm install --global pnpm@12.29.0
       - name: Install pinned Lean toolchain
         run: |
           cd "$RUNNER_TEMP"
@@ -44,3 +100,19 @@ jobs:
           "$HOME/.elan/bin/elan" toolchain install "$(cat "$GITHUB_WORKSPACE/proofs/lean-toolchain")"
       - name: Verify Rust certificates, refinement theorems and trusted base
         run: ./scripts/check-proofs.sh
+      - name: Build Node binding for Lean certificate check
+        run: |
+          pnpm --dir bindings/node install --frozen-lockfile
+          pnpm --dir bindings/node run build
+      - uses: actions/cache@v5
+        id: wasm-tools
+        with:
+          path: ~/.cargo/bin/wasm-pack
+          key: wasm-pack-linux-x64-0.15.1
+      - name: Install wasm-pack
+        if: steps.wasm-tools.outputs.cache-hit != 'true'
+        run: cargo install wasm-pack --locked --version 0.15.1
+      - name: Build WASM Node binding for Lean certificate check
+        run: npm --prefix bindings/wasm run build:nodejs
+      - name: Verify Node and WASM binding certificates and safe-integer MIR
+        run: ./scripts/check-proofs.sh --bindings

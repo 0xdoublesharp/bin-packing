@@ -3,8 +3,8 @@
 use arbitrary::{Arbitrary, Unstructured};
 use bin_packing::BinPackingError;
 use bin_packing::three_d::{
-    Bin3D, BinLayout3D, BoxDemand3D, Placement3D, RotationMask3D, ThreeDAlgorithm, ThreeDOptions,
-    ThreeDProblem, ThreeDSolution, solve_3d,
+    Bin3D, BinLayout3D, BoxDemand3D, Placement3D, Rotation3D, RotationMask3D, ThreeDAlgorithm,
+    ThreeDOptions, ThreeDProblem, ThreeDSolution, solve_3d,
 };
 use bin_packing_fuzz::{MAX_DEMAND_TYPES, demands_match};
 use libfuzzer_sys::fuzz_target;
@@ -81,16 +81,22 @@ fn map_algorithm(value: u8) -> ThreeDAlgorithm {
 }
 
 fn map_rotation_mask(value: u8) -> RotationMask3D {
-    match value % 9 {
-        0 => RotationMask3D::XYZ,
-        1 => RotationMask3D::XZY,
-        2 => RotationMask3D::YXZ,
-        3 => RotationMask3D::YZX,
-        4 => RotationMask3D::ZXY,
-        5 => RotationMask3D::ZYX,
-        6 => RotationMask3D::UPRIGHT,
-        _ => RotationMask3D::ALL,
+    let bits = (value % 63) + 1;
+    let flags = [
+        RotationMask3D::XYZ,
+        RotationMask3D::XZY,
+        RotationMask3D::YXZ,
+        RotationMask3D::YZX,
+        RotationMask3D::ZXY,
+        RotationMask3D::ZYX,
+    ];
+    let mut mask = RotationMask3D::NONE;
+    for (bit, flag) in flags.into_iter().enumerate() {
+        if bits & (1 << bit) != 0 {
+            mask = mask.union(flag);
+        }
     }
+    mask
 }
 
 fn build_problem(input: &ThreeDModuleSeed, algorithm: ThreeDAlgorithm) -> ThreeDProblem {
@@ -150,7 +156,7 @@ fn build_bin(index: usize, seed: &BinSeed, algorithm: ThreeDAlgorithm) -> Bin3D 
         width: u32::from(seed.width).clamp(8, MAX_DIMENSION),
         height: u32::from(seed.height).clamp(8, MAX_DIMENSION),
         depth: u32::from(seed.depth).clamp(8, MAX_DIMENSION),
-        cost: 1.0 + f64::from(seed.cost_units % 8),
+        cost: f64::from(seed.cost_units % 8),
         quantity,
     }
 }
@@ -163,7 +169,7 @@ fn build_demand(
 ) -> BoxDemand3D {
     let allowed_rotations =
         rotation_mask_for_algorithm(map_rotation_mask(seed.rotation_mask), algorithm);
-    let (width, height, depth) = clamp_demand_extents(seed, bins, allowed_rotations);
+    let (width, height, depth) = clamp_demand_extents(index, seed, bins, allowed_rotations);
     let name =
         if seed.duplicate_name { format!("dup_{}", index % 2) } else { format!("item_{index}") };
 
@@ -181,26 +187,43 @@ fn rotation_mask_for_algorithm(mask: RotationMask3D, algorithm: ThreeDAlgorithm)
     if algorithm == ThreeDAlgorithm::BranchAndBound { RotationMask3D::XYZ } else { mask }
 }
 
+fn inverse_rotation_bounds(rotation: Rotation3D, bin: &Bin3D) -> (u32, u32, u32) {
+    match rotation {
+        Rotation3D::Xyz => (bin.width, bin.height, bin.depth),
+        Rotation3D::Xzy => (bin.width, bin.depth, bin.height),
+        Rotation3D::Yxz => (bin.height, bin.width, bin.depth),
+        Rotation3D::Yzx => (bin.depth, bin.width, bin.height),
+        Rotation3D::Zxy => (bin.height, bin.depth, bin.width),
+        Rotation3D::Zyx => (bin.depth, bin.height, bin.width),
+    }
+}
+
 fn clamp_demand_extents(
+    index: usize,
     seed: &DemandSeed,
     bins: &[Bin3D],
     allowed_rotations: RotationMask3D,
 ) -> (u32, u32, u32) {
-    let max_fit =
-        bins.iter().flat_map(|bin| [bin.width, bin.height, bin.depth]).min().unwrap_or(8).max(1);
-    let mut extents = (
-        u32::from(seed.width.max(1)).min(max_fit),
-        u32::from(seed.height.max(1)).min(max_fit),
-        u32::from(seed.depth.max(1)).min(max_fit),
+    let max_w = bins.iter().map(|bin| bin.width).max().unwrap_or(8).max(1);
+    let max_h = bins.iter().map(|bin| bin.height).max().unwrap_or(8).max(1);
+    let max_d = bins.iter().map(|bin| bin.depth).max().unwrap_or(8).max(1);
+    let raw = (
+        u32::from(seed.width.max(1)).min(max_w),
+        u32::from(seed.height.max(1)).min(max_h),
+        u32::from(seed.depth.max(1)).min(max_d),
     );
-
-    if fits_some_bin(extents, bins, allowed_rotations) {
-        return extents;
+    if fits_some_bin(raw, bins, allowed_rotations) {
+        return raw;
     }
 
-    let fallback = max_fit.clamp(1, 8);
-    extents = (fallback, fallback, fallback);
-    extents
+    let target = &bins[index % bins.len()];
+    let rotation = allowed_rotations.iter().next().unwrap_or(Rotation3D::Xyz);
+    let (limit_w, limit_h, limit_d) = inverse_rotation_bounds(rotation, target);
+    (
+        u32::from(seed.width.max(1)).min(limit_w.max(1)),
+        u32::from(seed.height.max(1)).min(limit_h.max(1)),
+        u32::from(seed.depth.max(1)).min(limit_d.max(1)),
+    )
 }
 
 fn fits_some_bin(
@@ -230,15 +253,15 @@ fn assert_three_d_solution(problem: &ThreeDProblem, solution: &ThreeDSolution) {
         let mut used_volume = 0_u64;
         for placement in &layout.placements {
             assert!(
-                placement.x.saturating_add(placement.width) <= bin.width,
+                u64::from(placement.x) + u64::from(placement.width) <= u64::from(bin.width),
                 "placement exceeds bin width: {placement:?} in {layout:?}",
             );
             assert!(
-                placement.y.saturating_add(placement.height) <= bin.height,
+                u64::from(placement.y) + u64::from(placement.height) <= u64::from(bin.height),
                 "placement exceeds bin height: {placement:?} in {layout:?}",
             );
             assert!(
-                placement.z.saturating_add(placement.depth) <= bin.depth,
+                u64::from(placement.z) + u64::from(placement.depth) <= u64::from(bin.depth),
                 "placement exceeds bin depth: {placement:?} in {layout:?}",
             );
             assert!(
@@ -304,12 +327,12 @@ fn matching_bin_index(problem: &ThreeDProblem, layout: &BinLayout3D) -> usize {
 fn assert_non_overlapping(placements: &[Placement3D]) {
     for (left_index, left) in placements.iter().enumerate() {
         for right in placements.iter().skip(left_index + 1) {
-            let separated = left.x.saturating_add(left.width) <= right.x
-                || right.x.saturating_add(right.width) <= left.x
-                || left.y.saturating_add(left.height) <= right.y
-                || right.y.saturating_add(right.height) <= left.y
-                || left.z.saturating_add(left.depth) <= right.z
-                || right.z.saturating_add(right.depth) <= left.z;
+            let separated = u64::from(left.x) + u64::from(left.width) <= u64::from(right.x)
+                || u64::from(right.x) + u64::from(right.width) <= u64::from(left.x)
+                || u64::from(left.y) + u64::from(left.height) <= u64::from(right.y)
+                || u64::from(right.y) + u64::from(right.height) <= u64::from(left.y)
+                || u64::from(left.z) + u64::from(left.depth) <= u64::from(right.z)
+                || u64::from(right.z) + u64::from(right.depth) <= u64::from(left.z);
             assert!(separated, "3D placements overlap: {left:?} vs {right:?}");
         }
     }

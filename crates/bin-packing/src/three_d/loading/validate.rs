@@ -138,6 +138,7 @@ fn validate_stack(
         return Err(invalid("stacks must contain a bounded nonempty set of items"));
     }
     let mut top = 0u32;
+    let mut prev_y = 0u32;
     let mut compatible = None;
     let mut lower_group = None;
     for (index, item) in stack.items.iter().enumerate() {
@@ -166,12 +167,18 @@ fn validate_stack(
         let expected_y = if index == 0 {
             0
         } else {
-            top.checked_sub(rule.nesting_height)
-                .ok_or_else(|| invalid("nested item extends below floor"))?
+            let y = top
+                .checked_sub(rule.nesting_height)
+                .ok_or_else(|| invalid("nested item extends below floor"))?;
+            if y <= prev_y {
+                return Err(invalid("nested item sits at or below supporting item"));
+            }
+            y
         };
         if item.y != expected_y {
             return Err(invalid("item bottom differs from declared nesting rule"));
         }
+        prev_y = expected_y;
         top = expected_y.checked_add(height).ok_or_else(|| invalid("stack height overflow"))?;
         if problem.unloading != UnloadingConstraint3D::None
             && lower_group.is_some_and(|group| rule.group_id > group)

@@ -9,11 +9,11 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use geo::{BoundingRect, CoordsIter, Validation};
+use geo::{CoordsIter, Validation};
 
 use super::geometry::{
     PreparedShape, Role, actual_bounds, anchor_vertices, constraint, contact_bounds, covered_by,
-    overlaps, prepare_shape, rectangle_center, transform,
+    overlaps, prepare_shape, rectangle_center, ring_bounds, transform,
 };
 use super::{
     IrregularLayout, IrregularObjective, IrregularOptions, IrregularPlacement, IrregularProblem,
@@ -43,23 +43,89 @@ fn strip_tick(span: f64, bits: i32) -> Option<f64> {
     Some(tick)
 }
 
+/// Lower-wall coordinate at least `margin` above `lo` under exact `clears`.
+fn margin_lower(lo: f64, margin: f64) -> f64 {
+    let mut target = lo + margin;
+    if margin > 0.0 && !super::geometry::clears(target, lo, margin) {
+        target = target.next_up();
+    }
+    target
+}
+
+/// Upper-wall coordinate at least `margin` below `hi` under exact `clears`.
+fn margin_upper(hi: f64, margin: f64) -> f64 {
+    let mut target = hi - margin;
+    if margin > 0.0 && !super::geometry::clears(hi, target, margin) {
+        target = target.next_down();
+    }
+    target
+}
+
+/// Translation aligning `bound_min` to at least `target` without 1-ULP underflow.
+fn nudge_lower(target: f64, bound_min: f64) -> f64 {
+    let mut t = target - bound_min;
+    if bound_min + t < target {
+        t = t.next_up();
+    }
+    t
+}
+
+/// Translation aligning `bound_max` to at most `target` without 1-ULP overflow.
+fn nudge_upper(target: f64, bound_max: f64) -> f64 {
+    let mut t = target - bound_max;
+    if bound_max + t > target {
+        t = t.next_down();
+    }
+    t
+}
+
+/// Align `[lo, hi]` to `target` within `[min_wall, max_wall]`, clamping sub-nanometre
+/// upper-wall overshoot when the part fits inside both walls.
+fn align_in_walls(target: f64, lo: f64, hi: f64, min_wall: f64, max_wall: f64) -> f64 {
+    let mut t = nudge_lower(target, lo);
+    if hi + t > max_wall && hi + t - max_wall <= 1e-9 {
+        let upper = nudge_upper(max_wall, hi);
+        if lo + upper >= min_wall {
+            t = upper;
+        }
+    }
+    t
+}
+
 struct Oriented {
     geometry: PreparedShape,
+    anchors: Vec<Point2D>,
+    anchors_sampled: bool,
     angle: f64,
     mirrored: bool,
 }
 
 struct PreparedBin {
     geometry: PreparedShape,
+    anchors: Vec<Point2D>,
+    anchors_sampled: bool,
     defects: Vec<PreparedShape>,
+    defect_anchors: Vec<(Vec<Point2D>, bool)>,
+}
+
+struct PreparedGeometry {
+    bins: Vec<PreparedBin>,
+    demands: Vec<PreparedShape>,
+    total_quantity: usize,
+    angular_sampling: bool,
 }
 
 struct PreparedProblem {
-    bins: Vec<PreparedBin>,
-    demands: Vec<PreparedShape>,
+    geometry: PreparedGeometry,
     orientations: Vec<Vec<Oriented>>,
-    total_quantity: usize,
-    angular_sampling: bool,
+}
+
+impl std::ops::Deref for PreparedProblem {
+    type Target = PreparedGeometry;
+
+    fn deref(&self) -> &Self::Target {
+        &self.geometry
+    }
 }
 
 fn charge_vertices(total: &mut usize, shape: &PreparedShape) -> Result<()> {
@@ -111,7 +177,10 @@ fn open_objective(objective: IrregularObjective) -> bool {
     )
 }
 
-fn prepare(problem: &IrregularProblem, options: &IrregularOptions) -> Result<PreparedProblem> {
+fn prepare_geometry(
+    problem: &IrregularProblem,
+    options: &IrregularOptions,
+) -> Result<PreparedGeometry> {
     validate_options(options)?;
     if problem.bins.is_empty()
         || problem.bins.len() > 64
@@ -151,7 +220,9 @@ fn prepare(problem: &IrregularProblem, options: &IrregularOptions) -> Result<Pre
     for bin in &problem.bins {
         let geometry = prepare_shape(&bin.shape, options, Role::Bin)?;
         charge_vertices(&mut vertices, &geometry)?;
+        let (anchors, anchors_sampled) = anchor_vertices(&geometry);
         let mut defects = Vec::new();
+        let mut defect_anchors = Vec::new();
         for defect in &bin.defects {
             let prepared = prepare_shape(defect, options, Role::Item)?;
             if !covered_by(&prepared, &geometry, 0.0) {
@@ -161,14 +232,13 @@ fn prepare(problem: &IrregularProblem, options: &IrregularOptions) -> Result<Pre
                 ));
             }
             charge_vertices(&mut vertices, &prepared)?;
+            defect_anchors.push(anchor_vertices(&prepared));
             defects.push(prepared);
         }
-        bins.push(PreparedBin { geometry, defects });
+        bins.push(PreparedBin { geometry, anchors, anchors_sampled, defects, defect_anchors });
     }
     let mut demands = Vec::new();
-    let mut orientations = Vec::new();
     let mut angular_sampling = false;
-    let mut oriented_vertices = 0usize;
     for demand in &problem.demands {
         if demand.name.trim().is_empty()
             || !demand.profit.is_finite()
@@ -181,7 +251,6 @@ fn prepare(problem: &IrregularProblem, options: &IrregularOptions) -> Result<Pre
         }
         let shape = prepare_shape(&demand.shape, options, Role::Item)?;
         charge_vertices(&mut vertices, &shape)?;
-        let mut angles = Vec::new();
         for range in &demand.allowed_rotations {
             if !range.start.is_finite()
                 || !range.end.is_finite()
@@ -195,6 +264,23 @@ fn prepare(problem: &IrregularProblem, options: &IrregularOptions) -> Result<Pre
             }
             let span = range.end - range.start;
             angular_sampling |= span > 0.0 && shape.circle.is_none();
+        }
+        demands.push(shape);
+    }
+    Ok(PreparedGeometry { bins, demands, total_quantity, angular_sampling })
+}
+
+fn prepare_orientations(
+    problem: &IrregularProblem,
+    options: &IrregularOptions,
+    geometry: &PreparedGeometry,
+) -> Result<Vec<Vec<Oriented>>> {
+    let mut orientations = Vec::with_capacity(problem.demands.len());
+    let mut oriented_vertices = 0usize;
+    for (demand, shape) in problem.demands.iter().zip(&geometry.demands) {
+        let mut angles = Vec::new();
+        for range in &demand.allowed_rotations {
+            let span = range.end - range.start;
             if shape.circle.is_some() {
                 if angles.is_empty() {
                     angles.push(range.start);
@@ -238,17 +324,26 @@ fn prepare(problem: &IrregularProblem, options: &IrregularOptions) -> Result<Pre
         let mut variants = Vec::new();
         for mirrored in [false, true].into_iter().take(mirrors) {
             for &angle in &angles {
+                let rotated = transform(shape, angle, mirrored, 0.0, 0.0);
+                let (anchors, anchors_sampled) = anchor_vertices(&rotated);
                 variants.push(Oriented {
-                    geometry: transform(&shape, angle, mirrored, 0.0, 0.0),
+                    geometry: rotated,
+                    anchors,
+                    anchors_sampled,
                     angle,
                     mirrored,
                 });
             }
         }
-        demands.push(shape);
         orientations.push(variants);
     }
-    Ok(PreparedProblem { bins, demands, orientations, total_quantity, angular_sampling })
+    Ok(orientations)
+}
+
+fn prepare(problem: &IrregularProblem, options: &IrregularOptions) -> Result<PreparedProblem> {
+    let geometry = prepare_geometry(problem, options)?;
+    let orientations = prepare_orientations(problem, options, &geometry)?;
+    Ok(PreparedProblem { geometry, orientations })
 }
 
 #[derive(Clone)]
@@ -256,6 +351,7 @@ struct Placed {
     placement: IrregularPlacement,
     // Sibling beam states share all previously placed, immutable polygons.
     geometry: Rc<PreparedShape>,
+    anchors: Option<Rc<(Vec<Point2D>, bool)>>,
 }
 
 #[derive(Clone)]
@@ -419,19 +515,25 @@ fn circle_directions() -> impl Iterator<Item = (f64, f64)> {
 fn anchors(
     bin: &PreparedBin,
     existing: &[Placed],
-    oriented: &PreparedShape,
+    contacts: &[(Point2D, f64)],
+    base_omitted: bool,
+    oriented: &Oriented,
     options: &IrregularOptions,
     boundary_spacing: f64,
 ) -> (Vec<Point2D>, bool) {
     let mut priority = Vec::new();
-    let (bounds, container) = contact_bounds(oriented, &bin.geometry);
-    let width = bounds.width();
-    let height = bounds.height();
-    for x in [container.min().x + boundary_spacing, container.max().x - boundary_spacing - width] {
-        for y in
-            [container.min().y + boundary_spacing, container.max().y - boundary_spacing - height]
-        {
-            push_anchor(&mut priority, Point2D { x: x - bounds.min().x, y: y - bounds.min().y });
+    let (bounds, container) = contact_bounds(&oriented.geometry, &bin.geometry);
+    let xs = [
+        nudge_lower(margin_lower(container.min().x, boundary_spacing), bounds.min().x),
+        nudge_upper(margin_upper(container.max().x, boundary_spacing), bounds.max().x),
+    ];
+    let ys = [
+        nudge_lower(margin_lower(container.min().y, boundary_spacing), bounds.min().y),
+        nudge_upper(margin_upper(container.max().y, boundary_spacing), bounds.max().y),
+    ];
+    for x in xs {
+        for y in ys {
+            push_anchor(&mut priority, Point2D { x, y });
         }
     }
     let center = rectangle_center(container);
@@ -442,7 +544,7 @@ fn anchors(
     );
     // Circle centers have analytic contact loci. These witnesses avoid losing
     // useful tangencies among thousands of sampled polygon-vertex alignments.
-    if let Some(item) = oriented.circle {
+    if let Some(item) = oriented.geometry.circle {
         if let Some(container) = bin.geometry.circle {
             let radius = container.radius - item.radius - boundary_spacing;
             if radius >= 0.0 {
@@ -476,47 +578,48 @@ fn anchors(
             }
         }
     }
-    let (item_vertices, mut omitted) = anchor_vertices(oriented);
-    let (bin_vertices, bin_sampled) = anchor_vertices(&bin.geometry);
-    omitted |= bin_sampled;
-    let mut contacts: Vec<_> = bin_vertices.into_iter().map(|p| (p, boundary_spacing)).collect();
+    let item_vertices = &oriented.anchors;
+    let mut omitted = base_omitted | oriented.anchors_sampled;
     for other in existing {
-        let (bounds, other_bounds) = contact_bounds(oriented, &other.geometry);
-        let (vertices, sampled) = anchor_vertices(&other.geometry);
-        omitted |= sampled;
-        contacts.extend(vertices.into_iter().map(|p| (p, options.item_spacing)));
+        let (bounds, other_bounds) = contact_bounds(&oriented.geometry, &other.geometry);
         // Hole lower-left anchors make enclosed material voids available to
         // unrelated parts instead of treating a holed item as its bounding box.
         for polygon in &other.geometry.geometry.0 {
             for hole in polygon.interiors() {
-                if let Some(hole) = hole.bounding_rect() {
-                    push_anchor(
-                        &mut priority,
-                        Point2D {
-                            x: hole.min().x + options.item_spacing - bounds.min().x,
-                            y: hole.min().y + options.item_spacing - bounds.min().y,
-                        },
-                    );
-                }
+                let hole = ring_bounds(hole);
+                push_anchor(
+                    &mut priority,
+                    Point2D {
+                        x: nudge_lower(hole.min().x + options.item_spacing, bounds.min().x),
+                        y: nudge_lower(hole.min().y + options.item_spacing, bounds.min().y),
+                    },
+                );
             }
         }
         for (x, y) in [
-            (other_bounds.max().x + options.item_spacing, other_bounds.min().y),
-            (other_bounds.min().x, other_bounds.max().y + options.item_spacing),
-            (other_bounds.min().x - bounds.width() - options.item_spacing, other_bounds.min().y),
-            (other_bounds.min().x, other_bounds.min().y - bounds.height() - options.item_spacing),
+            (
+                nudge_lower(other_bounds.max().x + options.item_spacing, bounds.min().x),
+                nudge_lower(other_bounds.min().y, bounds.min().y),
+            ),
+            (
+                nudge_lower(other_bounds.min().x, bounds.min().x),
+                nudge_lower(other_bounds.max().y + options.item_spacing, bounds.min().y),
+            ),
+            (
+                nudge_upper(other_bounds.min().x - options.item_spacing, bounds.max().x),
+                nudge_lower(other_bounds.min().y, bounds.min().y),
+            ),
+            (
+                nudge_lower(other_bounds.min().x, bounds.min().x),
+                nudge_upper(other_bounds.min().y - options.item_spacing, bounds.max().y),
+            ),
         ] {
-            push_anchor(&mut priority, Point2D { x: x - bounds.min().x, y: y - bounds.min().y });
+            push_anchor(&mut priority, Point2D { x, y });
         }
     }
-    for defect in &bin.defects {
-        let (vertices, sampled) = anchor_vertices(defect);
-        omitted |= sampled;
-        contacts.extend(vertices.into_iter().map(|p| (p, options.defect_spacing)));
-    }
     let mut points = Vec::new();
-    'contacts: for (contact, gap) in contacts {
-        for vertex in &item_vertices {
+    'contacts: for &(contact, gap) in contacts {
+        for vertex in item_vertices {
             for (dx, dy) in [(0.0, 0.0), (gap, 0.0), (-gap, 0.0), (0.0, gap), (0.0, -gap)]
                 .into_iter()
                 .take(if gap == 0.0 { 1 } else { 5 })
@@ -642,20 +745,39 @@ fn candidates(
         {
             continue;
         }
+        let bin = &prepared.bins[source];
         let placed = existing.map_or(&[][..], |bin| bin.placements.as_slice());
         let boundary_spacing = options.bin_spacing.max(problem.bins[source].spacing);
+        if work.spent == work.limit || call_probes == per_call {
+            work.omitted = true;
+            return retained;
+        }
+        let mut contacts = Vec::with_capacity(
+            bin.anchors.len() + bin.defect_anchors.iter().map(|(v, _)| v.len()).sum::<usize>(),
+        );
+        let mut base_omitted = bin.anchors_sampled;
+        contacts.extend(bin.anchors.iter().map(|&p| (p, boundary_spacing)));
+        for other in placed {
+            if let Some(cached) = &other.anchors {
+                base_omitted |= cached.1;
+                contacts.extend(cached.0.iter().map(|&p| (p, options.item_spacing)));
+            } else {
+                let (vertices, sampled) = anchor_vertices(&other.geometry);
+                base_omitted |= sampled;
+                contacts.extend(vertices.into_iter().map(|p| (p, options.item_spacing)));
+            }
+        }
+        for (vertices, sampled) in &bin.defect_anchors {
+            base_omitted |= *sampled;
+            contacts.extend(vertices.iter().map(|&p| (p, options.defect_spacing)));
+        }
         for oriented in &prepared.orientations[demand] {
             if work.spent == work.limit || call_probes == per_call {
                 work.omitted = true;
                 return retained;
             }
-            let (translations, omitted) = anchors(
-                &prepared.bins[source],
-                placed,
-                &oriented.geometry,
-                options,
-                boundary_spacing,
-            );
+            let (translations, omitted) =
+                anchors(bin, placed, &contacts, base_omitted, oriented, options, boundary_spacing);
             work.omitted |= omitted || translations.len() > options.max_candidates_per_item;
             for translation in translations.into_iter().take(options.max_candidates_per_item) {
                 if work.spent == work.limit || call_probes == per_call {
@@ -666,14 +788,13 @@ fn candidates(
                 call_probes += 1;
                 let geometry =
                     transform(&oriented.geometry, 0.0, false, translation.x, translation.y);
-                if !feasible(&geometry, &prepared.bins[source], placed, options, boundary_spacing) {
+                if !feasible(&geometry, bin, placed, options, boundary_spacing) {
                     continue;
                 }
                 let candidate = Candidate {
                     target: if existing.is_none() { state.layouts.len() } else { target },
                     source,
-                    capacity: (prepared.bins[source].geometry.material_area
-                        / prepared.demands[demand].material_area)
+                    capacity: (bin.geometry.material_area / prepared.demands[demand].material_area)
                         .floor()
                         .min(problem.demands[demand].quantity as f64)
                         .max(1.0),
@@ -686,6 +807,7 @@ fn candidates(
                             mirrored: oriented.mirrored,
                         },
                         geometry: Rc::new(geometry),
+                        anchors: None,
                     },
                 };
                 let insertion = retained.partition_point(|other| {
@@ -703,11 +825,12 @@ fn candidates(
     retained
 }
 
-fn place(state: &mut State, candidate: Candidate) {
+fn place(state: &mut State, mut candidate: Candidate) {
     if candidate.target == state.layouts.len() {
         state.usage[candidate.source] += 1;
         state.layouts.push(OpenBin { source: candidate.source, placements: Vec::new() });
     }
+    candidate.placed.anchors = Some(Rc::new(anchor_vertices(&candidate.placed.geometry)));
     state.counts[candidate.placed.placement.demand_index] += 1;
     state.layouts[candidate.target].placements.push(candidate.placed);
 }
@@ -793,16 +916,14 @@ pub(super) fn solve(
     }
     let order: Vec<_> = rows
         .into_iter()
+        .filter(|&row| {
+            options.objective != IrregularObjective::Knapsack || problem.demands[row].profit > 0.0
+        })
         .flat_map(|row| std::iter::repeat_n(row, problem.demands[row].quantity))
         .collect();
     let mut construction = Work { spent: 0, limit: MAX_CONSTRUCTION_PROBES, omitted: false };
     let mut best = State::new(&problem);
     for &demand in &order {
-        if options.objective == IrregularObjective::Knapsack
-            && problem.demands[demand].profit == 0.0
-        {
-            continue;
-        }
         let mut moves = candidates(
             &problem,
             &prepared,
@@ -876,18 +997,18 @@ fn invalid(reason: &str) -> BinPackingError {
 }
 
 pub(super) fn validate(problem: &IrregularProblem, solution: &IrregularSolution) -> Result<()> {
-    let prepared = prepare(problem, &solution.options)?;
+    let prepared = prepare_geometry(problem, &solution.options)?;
     validate_prepared(problem, &prepared, solution)
 }
 
 fn validate_prepared(
     problem: &IrregularProblem,
-    prepared: &PreparedProblem,
+    prepared: &PreparedGeometry,
     solution: &IrregularSolution,
 ) -> Result<()> {
     let strip = solution.algorithm == STRIP_ALGORITHM;
     if strip
-        && (!strip::eligible(problem, prepared, &solution.options)
+        && (!strip::eligible_geometry(problem, prepared, &solution.options)
             || !solution.feasible
             || !solution.search_truncated
             || !(prepared.total_quantity..=profile::MAX_FRONTS).contains(&solution.explored_states)
@@ -1058,5 +1179,133 @@ mod tests {
             push_anchor(&mut anchors, point);
         }
         assert_eq!(anchors, [corner]);
+    }
+
+    #[test]
+    fn wall_margins_nudges_and_alignment_preserve_exact_clearance() {
+        assert_eq!(margin_lower(0.0, 0.0), 0.0);
+        assert_eq!(margin_lower(0.0, 1.0), 1.0);
+        let lo = margin_lower(0.1, 0.7);
+        assert!(super::super::geometry::clears(lo, 0.1, 0.7));
+        assert_eq!(lo, 0.8);
+
+        assert_eq!(margin_upper(1.0, 0.0), 1.0);
+        assert_eq!(margin_upper(2.0, 1.0), 1.0);
+        let hi = margin_upper(1.0, 0.7);
+        assert!(super::super::geometry::clears(1.0, hi, 0.7));
+        assert_eq!(hi, 0.3);
+
+        let tiny = f64::EPSILON / 4.0;
+        let t_lo = nudge_lower(tiny, 1.0);
+        assert!(1.0 + t_lo >= tiny);
+        assert_eq!(nudge_lower(1.0, 0.0), 1.0);
+
+        let t_hi = nudge_upper(-tiny, -1.0);
+        assert!(-1.0 + t_hi <= -tiny);
+        assert_eq!(nudge_upper(1.0, 0.0), 1.0);
+
+        assert_eq!(align_in_walls(1.0, 0.0, 1.0, 0.0, 5.0), 1.0);
+        assert_eq!(align_in_walls(4.5, 0.0, 1.0, 0.0, 5.0), 4.5);
+        assert_eq!(align_in_walls(4.0 + 1e-12, 0.0, 1.0, 0.0, 5.0), 4.0);
+        assert_eq!(align_in_walls(0.0, 0.0, 1.0 + 1e-12, 0.0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn prepare_orientations_enforces_oriented_vertex_cap() {
+        use crate::irregular::RotationRange2D;
+        use crate::irregular::tests::{bin, fixed_demand, rectangle};
+
+        let ring = Contour2D::Polygon {
+            vertices: (0..2048)
+                .map(|i| {
+                    let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / 2048.0).sin_cos();
+                    Point2D { x: cos, y: sin }
+                })
+                .collect(),
+        };
+        let shape = Shape2D { components: vec![Polygon2D { exterior: ring, holes: Vec::new() }] };
+        let options = IrregularOptions { max_orientations: 128, ..Default::default() };
+        let mut prepared_shape = prepare_shape(&shape, &options, Role::Item).expect("2048-gon");
+        let poly = prepared_shape.geometry.0[0].clone();
+        prepared_shape.geometry.0.resize(16, poly);
+
+        let mut demand = fixed_demand(rectangle(1.0, 1.0), 1);
+        demand.can_mirror = true;
+        demand.allowed_rotations =
+            (0..64).map(|i| RotationRange2D { start: f64::from(i), end: f64::from(i) }).collect();
+        let problem =
+            IrregularProblem { bins: vec![bin(rectangle(10.0, 10.0))], demands: vec![demand] };
+        let geometry = PreparedGeometry {
+            bins: Vec::new(),
+            demands: vec![prepared_shape],
+            total_quantity: 1,
+            angular_sampling: false,
+        };
+        assert!(matches!(
+            prepare_orientations(&problem, &options, &geometry),
+            Err(BinPackingError::InvalidConstraint { field, reason })
+                if field == "geometry" && reason == "oriented demands exceed 2097152 vertices"
+        ));
+    }
+
+    #[test]
+    fn candidates_respects_entry_budgets_and_uncached_placed_anchors() {
+        use crate::irregular::tests::{bin, fixed_demand, rectangle};
+
+        let problem = IrregularProblem {
+            bins: vec![bin(rectangle(4.0, 4.0))],
+            demands: vec![fixed_demand(rectangle(1.0, 1.0), 2)],
+        };
+        let options = IrregularOptions::default();
+        let prepared = prepare(&problem, &options).expect("prepared");
+        let empty = State::new(&problem);
+
+        let mut exhausted = Work { spent: 1, limit: 1, omitted: false };
+        assert!(
+            candidates(&problem, &prepared, &options, &empty, 0, &mut exhausted, 10).is_empty()
+        );
+        assert!(exhausted.omitted);
+
+        let mut capped = Work { spent: 0, limit: 10, omitted: false };
+        assert!(candidates(&problem, &prepared, &options, &empty, 0, &mut capped, 0).is_empty());
+        assert!(capped.omitted);
+
+        let mut state = State::new(&problem);
+        state.usage[0] = 1;
+        state.counts[0] = 1;
+        let first_geom = transform(&prepared.orientations[0][0].geometry, 0.0, false, 0.0, 0.0);
+        state.layouts.push(OpenBin {
+            source: 0,
+            placements: vec![Placed {
+                placement: IrregularPlacement {
+                    demand_index: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    rotation_degrees: 0.0,
+                    mirrored: false,
+                },
+                geometry: Rc::new(first_geom),
+                anchors: None,
+            }],
+        });
+        let mut work = Work { spent: 0, limit: 100, omitted: false };
+        let found = candidates(&problem, &prepared, &options, &state, 0, &mut work, 100);
+        assert!(!found.is_empty());
+    }
+
+    #[test]
+    fn all_zero_profit_knapsack_returns_empty_valid_solution() {
+        use crate::irregular::tests::{bin, fixed_demand, rectangle};
+
+        let mut free = fixed_demand(rectangle(1.0, 1.0), 2);
+        free.profit = 0.0;
+        let problem =
+            IrregularProblem { bins: vec![bin(rectangle(4.0, 4.0))], demands: vec![free] };
+        let options =
+            IrregularOptions { objective: IrregularObjective::Knapsack, ..Default::default() };
+        let result = solve(problem, options, false).expect("zero-profit knapsack");
+        assert!(result.layouts.is_empty());
+        assert_eq!(result.total_profit, 0.0);
+        assert_eq!(result.unplaced_quantities, [2]);
     }
 }

@@ -1101,3 +1101,86 @@ fn axle_limit_can_reject_a_second_item_in_an_existing_stack() {
     assert!(s.layouts.iter().all(|l| l.axle_loads == Some(AxleLoads3D { front: 1, rear: 1 })));
     validate_loading_3d(&p, &s).expect("valid split");
 }
+
+#[test]
+fn loading_heterogeneous_nesting_cannot_sit_at_or_below_supporting_item() {
+    let mut p = problem(1, 10, 1, vec![demand(1, 2, 1, 2), demand(1, 4, 1, 1)]);
+    p.item_rules = vec![
+        StackItemRules3D { nesting_height: 0, group_id: 1, ..Default::default() },
+        StackItemRules3D { nesting_height: 3, group_id: 0, ..Default::default() },
+    ];
+    p.unloading = UnloadingConstraint3D::OnlyZMovements;
+    let result = solve(p.clone());
+    assert_eq!(result.bin_count, 2);
+    assert!(result.unplaced.is_empty());
+    for layout in &result.layouts {
+        for stack in &layout.stacks {
+            assert!(stack.items.windows(2).all(|pair| pair[1].y > pair[0].y));
+        }
+    }
+    validate_loading_3d(&p, &result).expect("valid split without inverted nesting");
+
+    let forged_below = certificate(
+        vec![StackColumn3D {
+            x: 0,
+            z: 0,
+            width: 1,
+            depth: 1,
+            height: 5,
+            weight: 0,
+            items: vec![
+                StackedItem3D { demand_index: 0, y: 0, rotation: Rotation3D::Xyz },
+                StackedItem3D { demand_index: 0, y: 2, rotation: Rotation3D::Xyz },
+                StackedItem3D { demand_index: 1, y: 1, rotation: Rotation3D::Xyz },
+            ],
+        }],
+        0,
+    );
+    assert!(matches!(
+        validate_loading_3d(&p, &forged_below),
+        Err(BinPackingError::InvalidSolution { reason })
+            if reason == "nested item sits at or below supporting item"
+    ));
+
+    p.item_rules[1].nesting_height = 2;
+    let forged_equal = certificate(
+        vec![StackColumn3D {
+            x: 0,
+            z: 0,
+            width: 1,
+            depth: 1,
+            height: 6,
+            weight: 0,
+            items: vec![
+                StackedItem3D { demand_index: 0, y: 0, rotation: Rotation3D::Xyz },
+                StackedItem3D { demand_index: 0, y: 2, rotation: Rotation3D::Xyz },
+                StackedItem3D { demand_index: 1, y: 2, rotation: Rotation3D::Xyz },
+            ],
+        }],
+        0,
+    );
+    assert!(matches!(
+        validate_loading_3d(&p, &forged_equal),
+        Err(BinPackingError::InvalidSolution { reason })
+            if reason == "nested item sits at or below supporting item"
+    ));
+}
+
+#[test]
+fn loading_negative_zero_bin_cost_ties_with_positive_zero() {
+    let mut p = problem(2, 2, 2, vec![demand(2, 2, 2, 1)]);
+    p.packing.problem.bins[0].cost = 0.0;
+    p.packing.problem.bins.push(Bin3D {
+        name: "neg_zero".into(),
+        cost: -0.0,
+        ..p.packing.problem.bins[0].clone()
+    });
+    let result = solve_loading_3d(
+        p.clone(),
+        LoadingOptions3D { objective: PackingObjective3D::TotalCost, ..Default::default() },
+    )
+    .expect("zero-cost bins");
+    assert_eq!(result.bin_count, 1);
+    assert_eq!(result.layouts[0].bin_index, 0);
+    validate_loading_3d(&p, &result).expect("valid");
+}

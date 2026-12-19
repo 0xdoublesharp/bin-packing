@@ -95,6 +95,8 @@ pub struct ConstrainedSolution2D {
     pub search_truncated: bool,
 }
 
+const MAX_SEARCH_STATES: usize = 100_000;
+
 /// Pack rectangles while excluding damaged material and trimmed borders.
 ///
 /// A fixed-order beam retains distinct parent families; a completed greedy
@@ -116,7 +118,7 @@ pub fn solve_2d_constrained(
     options: ConstrainedOptions2D,
 ) -> Result<ConstrainedSolution2D> {
     validate_problem(&problem)?;
-    if !(1..=64).contains(&options.beam_width) || options.max_states > 100_000 {
+    if !(1..=64).contains(&options.beam_width) || options.max_states > MAX_SEARCH_STATES {
         return Err(invalid_constraint(
             "search",
             "beam_width must be 1..=64 and max_states at most 100000",
@@ -254,6 +256,7 @@ pub fn validate_2d_constrained(
         || result.layouts.len() != solution.demand_indices.len()
         || result.sheet_count != result.layouts.len()
         || result.guillotine
+        || solution.explored_states > MAX_SEARCH_STATES
     {
         return Err(invalid_solution("layout count, provenance, or guillotine claim"));
     }
@@ -933,11 +936,11 @@ fn repair_allocations(
     let total = suffix[0];
     let mut pairs = Vec::new();
     for (left, a) in problem.problem.sheets.iter().enumerate() {
-        if !canonical_eligible(problem, left) {
+        if a.quantity == Some(0) || !canonical_eligible(problem, left) {
             continue;
         }
         for (right, b) in problem.problem.sheets.iter().enumerate().skip(left) {
-            if canonical_eligible(problem, right) {
+            if b.quantity != Some(0) && canonical_eligible(problem, right) {
                 let capacity = u64::from(a.width) * u64::from(a.height)
                     + u64::from(b.width) * u64::from(b.height);
                 if total <= capacity {
@@ -1044,15 +1047,8 @@ fn repair_allocations(
                     bin.placed.iter().map(|part| part.rect.area()).sum::<u64>();
                 candidate.bins.push(bin);
             }
-            if problem
-                .problem
-                .sheets
-                .iter()
-                .zip(&candidate.used)
-                .any(|(source, &count)| source.quantity.is_some_and(|limit| count > limit))
-            {
-                continue;
-            }
+            // Stock inventory limits are already enforced by the pair-selection
+            // and single-stock complement guards above.
             candidate.remaining.fill(0);
             if compare_states(&candidate, best, options.objective).is_lt() {
                 *best = candidate;
@@ -1096,7 +1092,7 @@ fn canonical_seeds(
     };
     let mut seeds = Vec::new();
     let mut seen = BTreeSet::new();
-    for columns in 1..=count {
+    'grids: for columns in 1..=count {
         let rows = count.div_ceil(columns);
         let cells = columns * rows;
         if cells > count + 1 {
@@ -1134,14 +1130,15 @@ fn canonical_seeds(
                         if seen.insert(key) {
                             seeds.push(seed);
                         }
-                        if seeds.len() == 64 {
-                            return seeds;
+                        if seeds.len() == 63 {
+                            break 'grids;
                         }
                     }
                 }
             }
         }
     }
+    seeds.push(Vec::new());
     seeds
 }
 
@@ -1721,6 +1718,14 @@ mod tests {
             (
                 "guillotine",
                 |s| s.solution.guillotine = true,
+                "layout count, provenance, or guillotine claim",
+            ),
+            (
+                "explored states cap",
+                |s| {
+                    s.explored_states = MAX_SEARCH_STATES + 1;
+                    s.solution.metrics.explored_states = MAX_SEARCH_STATES + 1;
+                },
                 "layout count, provenance, or guillotine claim",
             ),
             (
@@ -2763,11 +2768,13 @@ mod tests {
         assert_eq!(canonical_seeds(&problem, 0, &[1, 1]).len(), 1);
         assert!(canonical_seeds(&problem, 0, &[1, 1])[0].is_empty());
         let seeds = canonical_seeds(&problem, 0, &[3, 1]);
-        assert!(!seeds.is_empty());
-        assert!(seeds.iter().all(
+        assert!(seeds.len() >= 2);
+        assert!(seeds.last().is_some_and(Vec::is_empty));
+        let grids = &seeds[..seeds.len() - 1];
+        assert!(grids.iter().all(
             |seed| seed.len() == 3 && seed.iter().all(|p| p.demand == 0 && p.rect.area() == 1)
         ));
-        assert!(seeds.iter().any(|seed| {
+        assert!(grids.iter().any(|seed| {
             let max_x = seed.iter().map(|p| p.rect.x).max().expect("three cells");
             let min_x = seed.iter().map(|p| p.rect.x).min().expect("three cells");
             let max_y = seed.iter().map(|p| p.rect.y).max().expect("three cells");
@@ -2815,12 +2822,34 @@ mod tests {
         for _ in 0..4 {
             best.skip(0);
         }
+        let mut diagnostics = RepairDiagnostics::default();
+        let mut explored = 0;
+        assert!(!repair_allocations(
+            &problem,
+            &free,
+            &options,
+            &mut best,
+            &mut explored,
+            &mut diagnostics
+        ));
+        assert!(best.bins.is_empty());
+        assert_eq!(explored, 0);
+        assert_eq!(diagnostics.canonical_calls, 0);
+
+        let mut infeasible = simple_problem();
+        infeasible.problem.sheets[0].quantity = Some(2);
+        infeasible.problem.demands = vec![demand("big", 6, 6, 3)];
+        let free = initial_free_rectangles(&infeasible);
+        let mut best = State::new(&infeasible);
+        for _ in 0..3 {
+            best.skip(0);
+        }
         for checks in [0, options.max_states * 16] {
             let mut diagnostics =
                 RepairDiagnostics { allocation_checks: checks, ..Default::default() };
             let mut explored = 0;
             assert!(!repair_allocations(
-                &problem,
+                &infeasible,
                 &free,
                 &options,
                 &mut best,
@@ -2852,7 +2881,8 @@ mod tests {
         p.problem.demands[0] = demand("small", 1, 1, 11);
         let seeds = canonical_seeds(&p, 0, &[11]);
         assert_eq!(seeds.len(), 64);
-        for seed in seeds {
+        assert!(seeds.last().is_some_and(Vec::is_empty));
+        for seed in &seeds[..63] {
             assert_eq!(seed.len(), 11);
             assert_eq!(
                 seed.iter().map(|x| (x.rect.x, x.rect.y)).collect::<BTreeSet<_>>().len(),
@@ -2939,5 +2969,108 @@ mod tests {
             assert_eq!(best.used, [copies, 0]);
             assert_eq!(best.cost, copies as f64);
         }
+    }
+
+    #[test]
+    fn repair_bins_hits_visited_cap_and_dead_end_choices() {
+        let mut many = simple_problem();
+        many.problem.sheets = vec![sheet("base", 10, 10, 1.0)];
+        many.problem.demands = [
+            (1, 1),
+            (1, 2),
+            (2, 1),
+            (1, 3),
+            (3, 1),
+            (2, 2),
+            (2, 3),
+            (3, 2),
+            (1, 4),
+            (5, 6),
+            (6, 5),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (w, h))| demand(&format!("p{i}"), w, h, 1))
+        .collect();
+        let free = initial_free_rectangles(&many);
+        let mut best = State::new(&many);
+        best.bins = vec![Bin { stock: 0, free: Vec::new(), placed: Vec::new() }; 2];
+        let options = ConstrainedOptions2D {
+            objective: PackingObjective2D::BinCount,
+            beam_width: 64,
+            max_states: 12_000,
+        };
+        let mut explored = 0;
+        let mut diagnostics = RepairDiagnostics::default();
+        assert!(repair_bins(&many, &free, &options, &mut best, &mut explored, &mut diagnostics));
+        assert_eq!(explored, 12_000);
+        assert_eq!(best.bins.len(), 2);
+
+        let mut capped = simple_problem();
+        capped.problem.sheets = vec![Sheet2D { quantity: Some(1), ..sheet("one", 5, 5, 1.0) }];
+        capped.problem.demands = vec![demand("full", 5, 5, 2)];
+        let free = initial_free_rectangles(&capped);
+        let mut best = State::new(&capped);
+        best.bins = vec![Bin { stock: 0, free: Vec::new(), placed: Vec::new() }; 4];
+        let mut explored = 0;
+        let mut diagnostics = RepairDiagnostics::default();
+        assert!(!repair_bins(
+            &capped,
+            &free,
+            &ConstrainedOptions2D::default(),
+            &mut best,
+            &mut explored,
+            &mut diagnostics,
+        ));
+        assert_eq!(explored, 1);
+    }
+
+    #[test]
+    fn repair_allocations_skips_ineligible_right_stocks_and_accepts_single_sheet_profile() {
+        let mut mixed = simple_problem();
+        mixed.problem.sheets = vec![
+            Sheet2D { quantity: Some(2), ..sheet("ok", 10, 10, 1.0) },
+            Sheet2D { quantity: Some(0), ..sheet("empty", 10, 10, 1.0) },
+            Sheet2D { quantity: Some(2), kerf: 1, ..sheet("kerfed", 10, 10, 1.0) },
+        ];
+        mixed.problem.demands = vec![demand("big", 6, 6, 3)];
+        let free = initial_free_rectangles(&mixed);
+        let options = ConstrainedOptions2D { max_states: 64, ..Default::default() };
+        let mut best = State::new(&mixed);
+        for _ in 0..3 {
+            best.skip(0);
+        }
+        let mut explored = 0;
+        let mut diagnostics = RepairDiagnostics::default();
+        assert!(!repair_allocations(
+            &mixed,
+            &free,
+            &options,
+            &mut best,
+            &mut explored,
+            &mut diagnostics,
+        ));
+        assert!(best.bins.is_empty());
+
+        let mut single = simple_problem();
+        single.problem.sheets = vec![Sheet2D { quantity: Some(1), ..sheet("one", 10, 10, 1.0) }];
+        single.problem.demands = vec![demand("half", 5, 5, 2)];
+        let free = initial_free_rectangles(&single);
+        let mut best = State::new(&single);
+        best.skip(0);
+        best.skip(0);
+        let mut explored = 0;
+        let mut diagnostics = RepairDiagnostics::default();
+        assert!(repair_allocations(
+            &single,
+            &free,
+            &options,
+            &mut best,
+            &mut explored,
+            &mut diagnostics,
+        ));
+        assert_eq!(best.bins.len(), 1);
+        assert_eq!(best.used, vec![1]);
+        assert_eq!(best.remaining, vec![0]);
     }
 }

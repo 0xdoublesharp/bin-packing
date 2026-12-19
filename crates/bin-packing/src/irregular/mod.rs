@@ -17,11 +17,14 @@
 //!
 //! A larger [`IrregularOptions::max_states`] lets the solver try additional
 //! orientations and slide complementary edges together. On defect-free
-//! rectangular strips with 65–128 copies, relocation can shorten an existing
-//! layout. It requires at most 32 orientations across rows, one component per
-//! part, and at most 64 prepared coordinates per orientation. A bounded cache
-//! can further restrict which positions are tried. Each improvement must pass
-//! the original geometry checks.
+//! rectangular single-axis strips ([`IrregularObjective::OpenDimensionX`] or
+//! [`IrregularObjective::OpenDimensionY`], not
+//! [`IrregularObjective::OpenDimensionXY`]) with 65–128 copies, relocation can
+//! shorten an existing layout when `max_states >= count * count` (with
+//! remaining budget). It requires non-circular parts, at most 32 orientations
+//! across rows, one component per part, and at most 64 prepared coordinates per
+//! orientation. A bounded cache can further restrict which positions are tried.
+//! Each improvement must pass the original geometry checks.
 //!
 //! # Quote a fixed-height roll
 //!
@@ -2469,5 +2472,252 @@ mod tests {
             assert!(result.feasible);
             assert_eq!(result.layouts[0].placements[0].rotation_degrees, expected);
         }
+    }
+
+    #[test]
+    fn curved_multi_component_shape_checks_full_span_and_preserves_components() {
+        let mut shape = circle(-999_990.0, 0.0, 1.0);
+        shape.components.extend(
+            polygon(&[
+                (999_990.0, 0.0),
+                (999_990.000_1, 0.0),
+                (999_990.000_1, 0.000_1),
+                (999_990.0, 0.000_1),
+            ])
+            .components,
+        );
+        let problem = IrregularProblem {
+            bins: vec![bin(rectangle(10.0, 10.0))],
+            demands: vec![fixed_demand(shape, 1)],
+        };
+        assert!(matches!(
+            solve_irregular(
+                problem,
+                IrregularOptions { curve_tolerance: 1e-3, ..Default::default() },
+            ),
+            Err(crate::BinPackingError::InvalidConstraint { field, .. })
+                if field == "curve_tolerance"
+        ));
+        let sub_ulp = IrregularProblem {
+            bins: vec![bin(rectangle(10.0, 10.0))],
+            demands: vec![fixed_demand(circle(1000.0, 0.0, 1e-16), 1)],
+        };
+        assert!(matches!(
+            solve_irregular(sub_ulp, IrregularOptions::default()),
+            Err(crate::BinPackingError::InvalidConstraint { field, .. })
+                if field == "circle.radius"
+        ));
+    }
+
+    #[test]
+    fn off_origin_and_rotated_strip_preserves_decimal_bin_spacing() {
+        let square = polygon(&[(100.0, 100.0), (200.0, 100.0), (200.0, 200.0), (100.0, 200.0)]);
+        for angle in [0.0, 180.0] {
+            let mut row = fixed_demand(square.clone(), 65);
+            row.allowed_rotations = vec![RotationRange2D { start: angle, end: angle }];
+            let problem =
+                IrregularProblem { bins: vec![bin(rectangle(5000.0, 300.0))], demands: vec![row] };
+            let options = IrregularOptions {
+                objective: IrregularObjective::OpenDimensionX,
+                bin_spacing: 0.3,
+                ..Default::default()
+            };
+            let result = assert_valid(&problem, options);
+            assert!(result.feasible);
+            assert_eq!(result.layouts.len(), 1);
+            assert_eq!(result.layouts[0].placements.len(), 65);
+            assert_eq!(result.unplaced_quantities, [0]);
+        }
+    }
+
+    #[test]
+    fn multi_row_strip_compaction_sorts_interleaved_seed_and_clamps_wall_y() {
+        let stock = bin(polygon(&[(0.0, 0.1), (400.0, 0.1), (400.0, 9.7), (0.0, 9.7)]));
+        let problem = IrregularProblem {
+            bins: vec![stock],
+            demands: vec![
+                fixed_demand(rectangle(6.0, 6.0), 35),
+                fixed_demand(rectangle(3.0, 3.0), 35),
+            ],
+        };
+        let options = IrregularOptions {
+            objective: IrregularObjective::OpenDimensionX,
+            bin_spacing: 0.3,
+            max_states: 20_000,
+            ..Default::default()
+        };
+        let result = assert_valid(&problem, options);
+        assert!(result.feasible);
+        assert_eq!(result.layouts.len(), 1);
+        assert_eq!(result.layouts[0].placements.len(), 70);
+        assert_eq!(result.unplaced_quantities, [0, 0]);
+    }
+
+    #[test]
+    fn distant_line_cutting_small_arc_is_rejected_as_self_intersecting() {
+        let shape = curve(
+            Point2D { x: -1e-4, y: 0.0 },
+            vec![
+                CurveSegment2D::Arc {
+                    end: Point2D { x: 1e-4, y: 0.0 },
+                    center: Point2D { x: 0.0, y: 0.0 },
+                    clockwise: true,
+                },
+                CurveSegment2D::Line { end: Point2D { x: 1e5, y: 0.0 } },
+                CurveSegment2D::Line { end: Point2D { x: 1e5, y: 5e-5 } },
+                CurveSegment2D::Line { end: Point2D { x: -1e5, y: 5e-5 } },
+                CurveSegment2D::Line { end: Point2D { x: -1e5, y: 0.0 } },
+                CurveSegment2D::Line { end: Point2D { x: -1e-4, y: 0.0 } },
+            ],
+        );
+        let problem = IrregularProblem {
+            bins: vec![bin(rectangle(3e5, 10.0))],
+            demands: vec![fixed_demand(shape, 1)],
+        };
+        assert!(matches!(
+            solve_irregular(problem, IrregularOptions::default()),
+            Err(crate::BinPackingError::InvalidConstraint { field, .. }) if field == "shape"
+        ));
+    }
+
+    #[test]
+    fn rotated_tangent_fillet_and_arc_s_curve_are_accepted() {
+        for angle in [0.3_f64, 0.7, 1.1, 2.3] {
+            let (sin, cos) = angle.sin_cos();
+            let rot = |x: f64, y: f64| Point2D {
+                x: 100.0 + x * cos - y * sin,
+                y: 200.0 + x * sin + y * cos,
+            };
+            let shape = curve(
+                rot(0.0, 0.0),
+                vec![
+                    CurveSegment2D::Line { end: rot(10.0, 0.0) },
+                    CurveSegment2D::Arc {
+                        end: rot(12.0, 2.0),
+                        center: rot(10.0, 2.0),
+                        clockwise: false,
+                    },
+                    CurveSegment2D::Arc {
+                        end: rot(14.0, 4.0),
+                        center: rot(14.0, 2.0),
+                        clockwise: true,
+                    },
+                    CurveSegment2D::Line { end: rot(18.0, 4.0) },
+                    CurveSegment2D::Line { end: rot(18.0, 8.0) },
+                    CurveSegment2D::Line { end: rot(0.0, 8.0) },
+                    CurveSegment2D::Line { end: rot(0.0, 0.0) },
+                ],
+            );
+            let problem = IrregularProblem {
+                bins: vec![bin(rectangle(40.0, 40.0))],
+                demands: vec![fixed_demand(shape, 1)],
+            };
+            let result = assert_valid(&problem, IrregularOptions::default());
+            assert!(result.feasible, "rotated tangent curve at angle {angle} should fit");
+        }
+    }
+
+    #[test]
+    fn knapsack_beam_search_leaves_zero_profit_items_unplaced() {
+        let problem = IrregularProblem {
+            bins: vec![bin(rectangle(4.0, 4.0))],
+            demands: vec![
+                IrregularDemand { profit: 10.0, ..fixed_demand(rectangle(1.0, 1.0), 1) },
+                IrregularDemand { profit: 0.0, ..fixed_demand(rectangle(1.0, 1.0), 1) },
+            ],
+        };
+        for max_states in [0, 64] {
+            let options = IrregularOptions {
+                objective: IrregularObjective::Knapsack,
+                max_states,
+                ..Default::default()
+            };
+            let result = assert_valid(&problem, options);
+            assert_eq!(result.unplaced_quantities, [0, 1]);
+            assert_eq!(result.total_profit, 10.0);
+            assert_eq!(result.layouts.len(), 1);
+            assert_eq!(result.layouts[0].placements.len(), 1);
+            assert_eq!(result.layouts[0].placements[0].demand_index, 0);
+        }
+    }
+
+    #[test]
+    fn validator_does_not_reject_valid_solutions_on_max_orientations() {
+        let problem = IrregularProblem {
+            bins: vec![bin(rectangle(4.0, 4.0))],
+            demands: vec![demand(rectangle(2.0, 1.0), 1)],
+        };
+        let mut result = assert_valid(
+            &problem,
+            IrregularOptions {
+                rotation_step_degrees: 10.0,
+                max_orientations: 32,
+                ..Default::default()
+            },
+        );
+        result.options.max_orientations = 1;
+        validate_irregular(&problem, &result).expect("validator skips orientation materialization");
+        assert!(matches!(
+            solve_irregular(problem, result.options),
+            Err(crate::BinPackingError::InvalidConstraint { field, .. })
+                if field == "max_orientations"
+        ));
+    }
+
+    #[test]
+    fn nonrectangular_bin_large_order_centers_parts_that_only_fit_centered() {
+        let problem = IrregularProblem {
+            bins: vec![bin(circle(0.0, 0.0, 10.0))],
+            demands: vec![fixed_demand(rectangle(12.0, 12.0), 65)],
+        };
+        let result = assert_valid(&problem, IrregularOptions::default());
+        assert!(result.feasible);
+        assert_eq!(result.layouts.len(), 65);
+        assert_eq!(result.unplaced_quantities, [0]);
+    }
+
+    #[test]
+    fn curved_bin_rejects_hole_dropped_by_buffer_quantization() {
+        let mut stock_shape = circle(0.0, 0.0, 500_000.0);
+        stock_shape.components[0].holes.push(Contour2D::Polygon {
+            vertices: vec![
+                Point2D { x: 0.0, y: 0.0 },
+                Point2D { x: 0.001, y: 0.0 },
+                Point2D { x: 0.001, y: 0.001 },
+                Point2D { x: 0.0, y: 0.001 },
+            ],
+        });
+        let problem = IrregularProblem {
+            bins: vec![bin(stock_shape)],
+            demands: vec![fixed_demand(rectangle(10.0, 10.0), 1)],
+        };
+        assert!(matches!(
+            solve_irregular(
+                problem,
+                IrregularOptions { curve_tolerance: 0.2, ..IrregularOptions::default() }
+            ),
+            Err(crate::BinPackingError::InvalidConstraint { field, .. })
+                if field == "curve_tolerance"
+        ));
+    }
+
+    #[test]
+    fn decimal_bin_origin_plus_margin_rounds_up_to_preserve_clearance() {
+        // 0.1 + 0.7 rounds to 0.7999999999999999_f64 < 0.8 under decimal_grid.
+        let problem = IrregularProblem {
+            bins: vec![bin(polygon(&[(0.1, 0.1), (100.1, 0.1), (100.1, 10.1), (0.1, 10.1)]))],
+            demands: vec![fixed_demand(rectangle(1.0, 1.0), 65)],
+        };
+        let result = assert_valid(
+            &problem,
+            IrregularOptions {
+                objective: IrregularObjective::OpenDimensionX,
+                bin_spacing: 0.7,
+                ..IrregularOptions::default()
+            },
+        );
+        assert!(result.feasible);
+        assert_eq!(result.unplaced_quantities, [0]);
+        assert_eq!(result.layouts[0].placements.len(), 65);
     }
 }

@@ -73,7 +73,7 @@ pub(super) fn solve_branch_and_bound(
     options: &ThreeDOptions,
 ) -> Result<ThreeDSolution> {
     let rotated = problem.demands.iter().any(|d| d.allowed_rotations != RotationMask3D::XYZ);
-    let capped = !problem.bins.is_empty() && problem.bins[0].quantity.is_some();
+    let capped = problem.bins.iter().any(|b| b.quantity.is_some());
     let single_bin_type = problem.bins.len() == 1;
 
     if !single_bin_type || capped || rotated {
@@ -450,6 +450,20 @@ mod tests {
             panic!("expected Unsupported, got {err:?}");
         };
         assert!(msg.contains("capped=true"), "structured message flags capped: {msg}");
+
+        let mut second_capped = bin("C", 10, 10, 10);
+        second_capped.quantity = Some(2);
+        let multi = ThreeDProblem {
+            bins: vec![bin("A", 10, 10, 10), second_capped],
+            demands: vec![demand("x", 1, 1, 1, 1)],
+        };
+        let err = solve_branch_and_bound(&multi, &default_options())
+            .expect_err("later capped bin should be flagged");
+        let BinPackingError::Unsupported(msg) = err else {
+            panic!("expected Unsupported, got {err:?}");
+        };
+        assert!(msg.contains("bins.len()=2"), "structured message includes bin count: {msg}");
+        assert!(msg.contains("capped=true"), "structured message flags later capped bin: {msg}");
     }
 
     #[test]

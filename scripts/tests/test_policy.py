@@ -1,5 +1,6 @@
 import importlib.util
 from pathlib import Path
+import tempfile
 import unittest
 
 SPEC = importlib.util.spec_from_file_location('policy', Path(__file__).parents[1] / 'check_policy.py')
@@ -53,3 +54,21 @@ class PolicyTests(unittest.TestCase):
         pages = {'AGENTS.md': '[tests](crates/test)', 'README.md': '[node](bindings/node/)',
                  'crates/test/example.rs': None, 'bindings/node/README.md': 'Install with npm.'}
         self.assertEqual(POLICY.errors(pages), [])
+
+    def test_reference_style_links_count_for_reachability_and_missing_targets(self):
+        pages = {'AGENTS.md': '', 'README.md': '[guide]: docs/guide.md\n', 'docs/guide.md': '# Guide\n'}
+        self.assertEqual(POLICY.errors(pages), [])
+        pages['README.md'] = '[missing]: docs/missing.md\n'
+        self.assertIn('README.md: missing tracked target docs/missing.md', POLICY.errors(pages))
+
+    def test_load_tracked_files_skips_missing_and_non_utf8_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'README.md').write_text('# Home\n')
+            (root / 'skills').mkdir()
+            (root / 'skills/icon.bin').write_bytes(b'\x89PNG\xff\xfe')
+            (root / 'src').mkdir()
+            (root / 'src/lib.rs').write_text('fn main() {}\n')
+            files = POLICY.load_tracked_files(
+                root, ['README.md', 'deleted.md', 'skills/icon.bin', 'src/lib.rs'])
+            self.assertEqual(files, {'README.md': '# Home\n', 'src/lib.rs': None})

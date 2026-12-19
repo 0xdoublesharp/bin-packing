@@ -206,9 +206,16 @@ pub(super) fn solve_rotation_search_for_auto(
             ImprovementSearch::Unsupported => {}
         }
     }
-    let runs = if exhaustive { 1usize << k } else { options.multistart_runs.max(1) };
+    let exhaustive_fallback = exhaustive && k <= 8;
+    let runs = if exhaustive_fallback {
+        1usize << k
+    } else if exhaustive {
+        options.multistart_runs.clamp(1, 64)
+    } else {
+        options.multistart_runs.max(1)
+    };
     let mut forced = Vec::new();
-    if !exhaustive
+    if !exhaustive_fallback
         && let [sheet] = problem.sheets.as_slice()
         && sheet.quantity.is_none_or(|q| q >= problem.demands.iter().map(|d| d.quantity).sum())
     {
@@ -225,7 +232,7 @@ pub(super) fn solve_rotation_search_for_auto(
     let mut best_sheets = incumbent_sheets;
     let mut best_mask: Option<(usize, Vec<u64>)> = None;
     for run in 0..runs {
-        let mut mask = if exhaustive {
+        let mut mask = if exhaustive_fallback {
             vec![run as u64]
         } else {
             let mut rng = SmallRng::seed_from_u64(crate::parallel::iteration_seed(base_seed, run));
@@ -353,14 +360,17 @@ pub(super) fn solve_mixed_rotations(
                 maxrects::sort_items_descending(&mut items);
             }
             trials += 1;
-            let candidate = maxrects::pack_with_order(
+            let Ok(candidate) = maxrects::pack_with_order(
                 &indexed,
                 &options,
                 &items,
                 "mixed_rotations",
                 trials,
                 MaxRectsStrategy::BestAreaFit,
-            )?;
+            ) else {
+                rejected += 1;
+                continue;
+            };
             if bounded_search::validate_solution(&indexed, &candidate).is_err() {
                 rejected += 1;
                 continue;
@@ -668,5 +678,62 @@ mod tests {
         assert!(
             solve_rotation_search_for_auto(&p, &opts, 3, 1).expect("mixed").unplaced.is_empty()
         );
+    }
+
+    #[test]
+    fn mixed_rotations_tolerates_candidate_cost_overflow() {
+        let problem = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "stock".into(),
+                width: 6,
+                height: 4,
+                kerf: 0,
+                edge_kerf_relief: false,
+                cost: f64::MAX,
+                quantity: None,
+            }],
+            demands: vec![RectDemand2D {
+                name: "panel".into(),
+                width: 4,
+                height: 3,
+                quantity: 2,
+                can_rotate: true,
+            }],
+        };
+        let solution =
+            solve_mixed_rotations(problem, TwoDOptions::default()).expect("baseline retained");
+        assert_eq!(solution.sheet_count, 1);
+        assert!(solution.unplaced.is_empty());
+        assert!(solution.total_cost.is_finite());
+    }
+
+    #[test]
+    fn auto_rotation_fallback_bounds_unsupported_sixteen_type_sweep() {
+        // 33 demand rows bypass `winning_mask_improving` (which supports <= 32 rows),
+        // while 16 rotatable types would otherwise trigger 1 << 16 = 65,536 sequential runs.
+        let problem = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "sheet".into(),
+                width: 60,
+                height: 1,
+                kerf: 0,
+                edge_kerf_relief: false,
+                cost: 1.0,
+                quantity: None,
+            }],
+            demands: (0..33)
+                .map(|i| RectDemand2D {
+                    name: i.to_string(),
+                    width: if i < 16 { 2 } else { 1 },
+                    height: 1,
+                    can_rotate: i < 16,
+                    quantity: 1,
+                })
+                .collect(),
+        };
+        let solution = solve_rotation_search_for_auto(&problem, &TwoDOptions::default(), 2, 1)
+            .expect("bounded sampled fallback succeeds");
+        assert_eq!(solution.sheet_count, 1);
+        assert!(solution.unplaced.is_empty());
     }
 }

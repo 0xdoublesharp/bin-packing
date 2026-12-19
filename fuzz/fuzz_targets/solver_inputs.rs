@@ -226,10 +226,10 @@ fn build_one_d_problem(seed: OneDSeed) -> OneDProblem {
     }
 
     // Every demand must fit at least one stock type, otherwise `solve_1d` errors
-    // out with `Infeasible1D`. We clamp each demand length to the smallest usable
-    // stock length so the solver has something to do.
-    let min_usable =
-        stock.iter().map(|stock| stock.length.saturating_sub(stock.trim)).min().unwrap_or(8).max(1);
+    // out with `Infeasible1D`. Clamp to the largest usable stock length so
+    // heterogeneous stock mixes can include items that exceed smaller bars.
+    let max_usable =
+        stock.iter().map(|stock| stock.length.saturating_sub(stock.trim)).max().unwrap_or(8).max(1);
 
     let demands = seed
         .demands
@@ -238,13 +238,13 @@ fn build_one_d_problem(seed: OneDSeed) -> OneDProblem {
         .enumerate()
         .map(|(index, demand)| CutDemand1D {
             name: format!("cut_{index}"),
-            length: u32::from(demand.length.max(1)).min(min_usable),
+            length: u32::from(demand.length.max(1)).min(max_usable),
             quantity: usize::from(demand.quantity % (MAX_QUANTITY as u8)).max(1),
         })
         .collect::<Vec<_>>();
 
     let demands = if demands.is_empty() {
-        vec![CutDemand1D { name: "cut_0".to_string(), length: min_usable.min(8), quantity: 1 }]
+        vec![CutDemand1D { name: "cut_0".to_string(), length: max_usable.min(8), quantity: 1 }]
     } else {
         demands
     };
@@ -258,9 +258,8 @@ fn build_stock(index: usize, seed: StockSeed) -> Stock1D {
     let length = u32::from(seed.length).clamp(16, MAX_DIMENSION_1D);
     let trim = u32::from(seed.trim % ((MAX_TRIM + 1) as u8)).min(length.saturating_sub(1));
     let kerf = u32::from(seed.kerf) % (MAX_KERF + 1);
-    // Cost is deterministic, finite, positive — NaN/negative are rejected by
-    // TwoDProblem::validate, so we map seed.cost_units into a clean range.
-    let cost = 1.0 + f64::from(seed.cost_units % 8);
+    // Cost is deterministic, finite, and non-negative (including 0.0).
+    let cost = f64::from(seed.cost_units % 8);
     let available = seed.available.map(|raw| usize::from(raw % ((MAX_AVAILABLE + 1) as u8)).max(1));
 
     Stock1D { name: format!("stock_{index}"), length, kerf, trim, cost, available }
@@ -287,36 +286,21 @@ fn build_two_d_problem(seed: &TwoDSeed) -> TwoDProblem {
         });
     }
 
-    // Clamp demand dimensions so every rectangle fits the smallest sheet (after
-    // accounting for rotation). This keeps the solver away from hard infeasibility
-    // which short-circuits the interesting code paths.
-    let (min_width, min_height) = sheets
-        .iter()
-        .map(|sheet| (sheet.width, sheet.height))
-        .fold((u32::MAX, u32::MAX), |(min_w, min_h), (w, h)| (min_w.min(w), min_h.min(h)));
-    // For rotatable demands we clamp both sides to `min(min_width, min_height)`
-    // so that EITHER orientation fits the smallest sheet's width and height.
-    // Clamping width to `min_width` alone allows a demand to be
-    // `min_width × min_height` which, when rotated, becomes
-    // `min_height × min_width` — that rotated orientation cannot legally
-    // fit a sheet of exactly `min_width × min_height` unless both axes
-    // can accommodate the swapped dims.
-    let rotatable_side_cap = min_width.min(min_height);
-
+    // Clamp each demand to fit at least one target sheet in an allowed
+    // orientation, allowing heterogeneous sheet mixes and forced-rotation fits.
     let demands = seed
         .demands
         .iter()
         .take(MAX_TWO_D_DEMANDS)
         .enumerate()
         .map(|(index, demand)| {
+            let target = &sheets[index % sheets.len()];
             let raw_width = u32::from(demand.width.max(1));
             let raw_height = u32::from(demand.height.max(1));
-            // Force the rectangle into the bounding box that fits every sheet so
-            // it's always placeable in at least one orientation.
-            let (width, height) = if demand.can_rotate {
-                (raw_width.min(rotatable_side_cap), raw_height.min(rotatable_side_cap))
+            let (width, height) = if demand.can_rotate && (demand.width ^ demand.height) & 1 == 1 {
+                (raw_width.min(target.height), raw_height.min(target.width))
             } else {
-                (raw_width.min(min_width), raw_height.min(min_height))
+                (raw_width.min(target.width), raw_height.min(target.height))
             };
             RectDemand2D {
                 name: format!("rect_{index}"),
@@ -331,8 +315,8 @@ fn build_two_d_problem(seed: &TwoDSeed) -> TwoDProblem {
     let demands = if demands.is_empty() {
         vec![RectDemand2D {
             name: "rect_0".to_string(),
-            width: min_width.clamp(1, 8),
-            height: min_height.clamp(1, 8),
+            width: sheets[0].width.clamp(1, 8),
+            height: sheets[0].height.clamp(1, 8),
             quantity: 1,
             can_rotate: true,
         }]
@@ -346,7 +330,7 @@ fn build_two_d_problem(seed: &TwoDSeed) -> TwoDProblem {
 fn build_sheet(index: usize, seed: &SheetSeed) -> Sheet2D {
     let width = u32::from(seed.width).clamp(16, MAX_DIMENSION_2D);
     let height = u32::from(seed.height).clamp(16, MAX_DIMENSION_2D);
-    let cost = 1.0 + f64::from(seed.cost_units % 8);
+    let cost = f64::from(seed.cost_units % 8);
     let quantity = seed.quantity.map(|raw| usize::from(raw % ((MAX_AVAILABLE + 1) as u8)).max(1));
 
     // Clamp kerf to satisfy Sheet2D validation: kerf * 2 < min(width, height).
@@ -372,7 +356,7 @@ fn build_bin(index: usize, seed: BinSeed) -> Bin3D {
     let width = u32::from(seed.width).clamp(16, MAX_DIMENSION_3D_FUZZ);
     let height = u32::from(seed.height).clamp(16, MAX_DIMENSION_3D_FUZZ);
     let depth = u32::from(seed.depth).clamp(16, MAX_DIMENSION_3D_FUZZ);
-    let cost = 1.0 + f64::from(seed.cost_units % 8);
+    let cost = f64::from(seed.cost_units % 8);
     let quantity = seed.quantity.map(|raw| usize::from(raw % ((MAX_AVAILABLE + 1) as u8)).max(1));
     Bin3D { name: format!("bin_{index}"), width, height, depth, cost, quantity }
 }
@@ -396,29 +380,38 @@ fn build_three_d_problem(seed: ThreeDSeed) -> ThreeDProblem {
         });
     }
 
-    let min_dim = bins.iter().flat_map(|b| [b.width, b.height, b.depth]).min().unwrap_or(32);
-
     let demands = seed
         .demands
         .into_iter()
         .take(MAX_THREE_D_DEMANDS)
         .enumerate()
-        .map(|(i, d)| BoxDemand3D {
-            name: format!("item_{i}"),
-            width: u32::from(d.width.max(1)).min(min_dim),
-            height: u32::from(d.height.max(1)).min(min_dim),
-            depth: u32::from(d.depth.max(1)).min(min_dim),
-            quantity: usize::from(d.quantity % (MAX_QUANTITY as u8)).max(1),
-            allowed_rotations: RotationMask3D::ALL,
+        .map(|(i, d)| {
+            let target = &bins[i % bins.len()];
+            let (bw, bh, bd) = match i % 6 {
+                0 => (target.width, target.height, target.depth),
+                1 => (target.width, target.depth, target.height),
+                2 => (target.height, target.width, target.depth),
+                3 => (target.height, target.depth, target.width),
+                4 => (target.depth, target.width, target.height),
+                _ => (target.depth, target.height, target.width),
+            };
+            BoxDemand3D {
+                name: format!("item_{i}"),
+                width: u32::from(d.width.max(1)).min(bw),
+                height: u32::from(d.height.max(1)).min(bh),
+                depth: u32::from(d.depth.max(1)).min(bd),
+                quantity: usize::from(d.quantity % (MAX_QUANTITY as u8)).max(1),
+                allowed_rotations: RotationMask3D::ALL,
+            }
         })
         .collect::<Vec<_>>();
 
     let demands = if demands.is_empty() {
         vec![BoxDemand3D {
             name: "item_0".to_string(),
-            width: min_dim.clamp(1, 8),
-            height: min_dim.clamp(1, 8),
-            depth: min_dim.clamp(1, 8),
+            width: bins[0].width.clamp(1, 8),
+            height: bins[0].height.clamp(1, 8),
+            depth: bins[0].depth.clamp(1, 8),
             quantity: 1,
             allowed_rotations: RotationMask3D::ALL,
         }]
@@ -454,22 +447,22 @@ fn assert_one_d_invariants(problem: &OneDProblem, solution: &OneDSolution) {
             .expect("layout should reference a declared stock type");
 
         // Kerf accounting: the used length is the sum of cut lengths plus kerf
-        // for every cut after the first. Use saturating arithmetic to match the
-        // library and to survive any pathologically large fuzz inputs.
-        let cuts_sum = layout.cuts.iter().map(|cut| cut.length).fold(0_u32, u32::saturating_add);
-        let kerf_count = u32::try_from(layout.cuts.len().saturating_sub(1)).unwrap_or(u32::MAX);
-        let expected_used = cuts_sum.saturating_add(stock.kerf.saturating_mul(kerf_count));
+        // for every cut after the first, computed in u64 so overflow is never masked.
+        let cuts_sum = layout.cuts.iter().map(|cut| u64::from(cut.length)).sum::<u64>();
+        let kerf_count = u64::try_from(layout.cuts.len().saturating_sub(1)).unwrap_or(u64::MAX);
+        let expected_used = cuts_sum + u64::from(stock.kerf) * kerf_count;
 
         let usable = stock.length.saturating_sub(stock.trim);
         assert!(
-            layout.used_length <= usable,
+            u64::from(layout.used_length) <= u64::from(usable),
             "used length {} exceeds usable {} on stock {}",
             layout.used_length,
             usable,
             layout.stock_name,
         );
         assert_eq!(
-            layout.used_length, expected_used,
+            u64::from(layout.used_length),
+            expected_used,
             "used length mismatch on stock {}",
             layout.stock_name
         );
@@ -620,18 +613,18 @@ fn assert_two_d_invariants(problem: &TwoDProblem, solution: &TwoDSolution) {
         // one kerf past the sheet's right and bottom edges. Without the
         // flag, the strict bound applies.
         let max_x = if sheet.edge_kerf_relief {
-            sheet.width.saturating_add(sheet.kerf)
+            u64::from(sheet.width) + u64::from(sheet.kerf)
         } else {
-            sheet.width
+            u64::from(sheet.width)
         };
         let max_y = if sheet.edge_kerf_relief {
-            sheet.height.saturating_add(sheet.kerf)
+            u64::from(sheet.height) + u64::from(sheet.kerf)
         } else {
-            sheet.height
+            u64::from(sheet.height)
         };
         for placement in &layout.placements {
-            let placement_right = placement.x.saturating_add(placement.width);
-            let placement_bottom = placement.y.saturating_add(placement.height);
+            let placement_right = u64::from(placement.x) + u64::from(placement.width);
+            let placement_bottom = u64::from(placement.y) + u64::from(placement.height);
             assert!(
                 placement_right <= max_x,
                 "placement extends past effective sheet width: {placement:?} on sheet {} (max_x={max_x})",
@@ -681,17 +674,12 @@ fn assert_two_d_invariants(problem: &TwoDProblem, solution: &TwoDSolution) {
             // Sum the on-sheet portion of each placement so this matches
             // `from_layouts.used_area`, which clips to sheet bounds when
             // `edge_kerf_relief` is on.
-            let on_sheet_w = placement
-                .x
-                .saturating_add(placement.width)
-                .min(sheet.width)
-                .saturating_sub(placement.x);
-            let on_sheet_h = placement
-                .y
-                .saturating_add(placement.height)
-                .min(sheet.height)
-                .saturating_sub(placement.y);
-            used_area = used_area.saturating_add(u64::from(on_sheet_w) * u64::from(on_sheet_h));
+            let on_sheet_w =
+                placement_right.min(u64::from(sheet.width)).saturating_sub(u64::from(placement.x));
+            let on_sheet_h = placement_bottom
+                .min(u64::from(sheet.height))
+                .saturating_sub(u64::from(placement.y));
+            used_area = used_area.saturating_add(on_sheet_w * on_sheet_h);
         }
 
         assert_eq!(layout.used_area, used_area, "layout used_area mismatch");
@@ -795,24 +783,33 @@ fn assert_three_d_invariants(problem: &ThreeDProblem, solution: &ThreeDSolution)
     for layout in &solution.layouts {
         let bin = bin_lookup.get(&layout.bin_name).expect("layout bin must be declared");
 
-        // Check placements non-overlapping.
+        // Check placements non-overlapping in widened u64 arithmetic.
         for (i, a) in layout.placements.iter().enumerate() {
             for b in layout.placements.iter().skip(i + 1) {
-                let separated = a.x.saturating_add(a.width) <= b.x
-                    || b.x.saturating_add(b.width) <= a.x
-                    || a.y.saturating_add(a.height) <= b.y
-                    || b.y.saturating_add(b.height) <= a.y
-                    || a.z.saturating_add(a.depth) <= b.z
-                    || b.z.saturating_add(b.depth) <= a.z;
+                let separated = u64::from(a.x) + u64::from(a.width) <= u64::from(b.x)
+                    || u64::from(b.x) + u64::from(b.width) <= u64::from(a.x)
+                    || u64::from(a.y) + u64::from(a.height) <= u64::from(b.y)
+                    || u64::from(b.y) + u64::from(b.height) <= u64::from(a.y)
+                    || u64::from(a.z) + u64::from(a.depth) <= u64::from(b.z)
+                    || u64::from(b.z) + u64::from(b.depth) <= u64::from(a.z);
                 assert!(separated, "3D placements overlap: {a:?} vs {b:?}");
             }
         }
 
         let mut used_vol = 0_u64;
         for p in &layout.placements {
-            assert!(p.x.saturating_add(p.width) <= bin.width, "x out of bounds: {p:?}");
-            assert!(p.y.saturating_add(p.height) <= bin.height, "y out of bounds: {p:?}");
-            assert!(p.z.saturating_add(p.depth) <= bin.depth, "z out of bounds: {p:?}");
+            assert!(
+                u64::from(p.x) + u64::from(p.width) <= u64::from(bin.width),
+                "x out of bounds: {p:?}"
+            );
+            assert!(
+                u64::from(p.y) + u64::from(p.height) <= u64::from(bin.height),
+                "y out of bounds: {p:?}"
+            );
+            assert!(
+                u64::from(p.z) + u64::from(p.depth) <= u64::from(bin.depth),
+                "z out of bounds: {p:?}"
+            );
             assert!(p.width > 0 && p.height > 0 && p.depth > 0, "zero-dim placement: {p:?}");
 
             let demand = problem

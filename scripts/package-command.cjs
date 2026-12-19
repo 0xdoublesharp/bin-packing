@@ -6,7 +6,9 @@ const root = resolve(__dirname, '..');
 const cwd = process.cwd();
 const [tool, ...args] = process.argv.slice(2);
 let command, parameters;
-if (existsSync(resolve(root, '.scratch.json'))) {
+const activeForRoot = process.env.BIN_PACKING_SCRATCH_ACTIVE === '1' &&
+  (!process.env.BIN_PACKING_SOURCE || resolve(process.env.BIN_PACKING_SOURCE) === root);
+if (existsSync(resolve(root, '.scratch.json')) && !activeForRoot) {
   command = process.env.BIN_PACKING_PYTHON || 'python3';
   parameters = [resolve(root, 'scripts/scratch.py'), 'run', '--cwd', relative(root, cwd),
     process.execPath, relative(cwd, __filename), tool, ...args];

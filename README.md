@@ -107,7 +107,7 @@ uses shelves. Budget memory for every placement and its serialized form.
 ## Formal verification and coverage
 
 [![Coverage](https://github.com/0xdoublesharp/bin-packing/actions/workflows/coverage.yml/badge.svg)](.github/workflows/coverage.yml)
-[![Rust coverage](https://img.shields.io/badge/Rust_0.8.2-99.47%25_lines_%C2%B7_99.20%25_branches-brightgreen)](scripts/check-coverage.py)
+[![Rust coverage](https://img.shields.io/badge/Rust_0.9.0-99.63%25_lines_%C2%B7_99.51%25_branches-brightgreen)](scripts/check-coverage.py)
 [![Lean](https://img.shields.io/badge/proofs-Lean-6554a4)](proofs)
 
 Lean checks layout certificates and selected Rust calculations for bounds,

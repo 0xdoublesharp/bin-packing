@@ -67,6 +67,7 @@ pub enum TwoDAlgorithm {
 
 /// A sheet stock entry that demands can be placed on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Sheet2D {
     /// Human-readable identifier for this sheet type.
     pub name: String,
@@ -112,6 +113,7 @@ pub(crate) fn effective_bounds(sheet: &Sheet2D) -> (u32, u32) {
 
 /// A demand for a set of identical rectangular pieces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RectDemand2D {
     /// Human-readable identifier for the demand.
     pub name: String,
@@ -220,6 +222,7 @@ pub struct TwoDSolution {
 
 /// Input problem passed to [`solve_2d`](super::solve_2d).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TwoDProblem {
     /// Available sheet types.
     pub sheets: Vec<Sheet2D>,
@@ -229,6 +232,7 @@ pub struct TwoDProblem {
 
 /// Options controlling how [`solve_2d`](super::solve_2d) runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TwoDOptions {
     /// Algorithm to dispatch to.
     #[serde(default)]
@@ -375,13 +379,13 @@ pub(super) fn projected_fresh_sheet_fit_count(
             .flat_map(|(shelf_index, shelf)| {
                 item.orientations_on(sheet).filter_map(move |(width, height, _)| {
                     // Every projected shelf already contains a positive-width part.
-                    let gap = sheet.kerf;
+                    let next_x = shelf.used_width.saturating_add(sheet.kerf);
                     (height <= shelf.height
-                        && shelf.used_width.saturating_add(gap).saturating_add(width) <= eff_w)
+                        && next_x < sheet.width
+                        && next_x.saturating_add(width) <= eff_w)
                         .then(|| {
-                            let remaining_width = eff_w.saturating_sub(
-                                shelf.used_width.saturating_add(gap).saturating_add(width),
-                            );
+                            let remaining_width =
+                                eff_w.saturating_sub(next_x.saturating_add(width));
                             (shelf_index, width, remaining_width, height)
                         })
                 })
@@ -401,10 +405,13 @@ pub(super) fn projected_fresh_sheet_fit_count(
         let y = base_y.saturating_add(sheet.kerf);
         // Both orientations start at the same height. Choosing the wider
         // one minimizes leftover width, and squares have a single orientation.
-        let new_shelf = item
-            .orientations_on(sheet)
-            .filter(|(_, height, _)| y.saturating_add(*height) <= eff_h)
-            .max_by_key(|&(width, _, _)| width);
+        let new_shelf = (y < sheet.height)
+            .then(|| {
+                item.orientations_on(sheet)
+                    .filter(|(_, height, _)| y.saturating_add(*height) <= eff_h)
+                    .max_by_key(|&(width, _, _)| width)
+            })
+            .flatten();
 
         if let Some((width, height, _)) = new_shelf {
             shelves.push(ShelfProjection { y, height, used_width: width });
@@ -538,6 +545,15 @@ impl TwoDProblem {
             if !sheet.cost.is_finite() || sheet.cost < 0.0 {
                 return Err(BinPackingError::InvalidInput(format!(
                     "sheet `{}` must have a finite non-negative cost",
+                    sheet.name
+                )));
+            }
+
+            if let Some(quantity) = sheet.quantity
+                && quantity > MAX_QUANTITY
+            {
+                return Err(BinPackingError::InvalidInput(format!(
+                    "sheet `{}` quantity {quantity} exceeds the supported maximum of {MAX_QUANTITY}",
                     sheet.name
                 )));
             }
@@ -1101,6 +1117,35 @@ mod tests {
     }
 
     #[test]
+    fn serde_rejects_unknown_fields_and_typos_on_two_d_inputs() {
+        assert!(
+            serde_json::from_value::<Sheet2D>(
+                json!({ "name": "sheet", "width": 12, "height": 8, "available": 5 })
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<RectDemand2D>(json!({
+                "name": "panel",
+                "width": 5,
+                "height": 4,
+                "quantity": 1,
+                "canRotate": false
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<TwoDProblem>(json!({
+                "sheets": [{ "name": "sheet", "width": 12, "height": 8 }],
+                "demands": [{ "name": "panel", "width": 5, "height": 4, "quantity": 1 }],
+                "extra": true
+            }))
+            .is_err()
+        );
+        assert!(serde_json::from_value::<TwoDOptions>(json!({ "beamWidth": 8 })).is_err());
+    }
+
+    #[test]
     fn validation_rejects_missing_or_invalid_two_d_inputs() {
         let missing_sheets = TwoDProblem { sheets: Vec::new(), demands: sample_problem().demands };
         assert!(matches!(
@@ -1251,6 +1296,13 @@ mod tests {
             boundary.demands[0].quantity = over;
             assert!(
                 matches!(boundary.validate(), Err(BinPackingError::InvalidInput(message)) if message == format!("demand `panel` quantity {over} exceeds the supported maximum of {MAX_QUANTITY}"))
+            );
+            boundary.demands[0].quantity = 1;
+            boundary.sheets[0].quantity = Some(MAX_QUANTITY);
+            assert!(boundary.validate().is_ok());
+            boundary.sheets[0].quantity = Some(over);
+            assert!(
+                matches!(boundary.validate(), Err(BinPackingError::InvalidInput(message)) if message == format!("sheet `sheet` quantity {over} exceeds the supported maximum of {MAX_QUANTITY}"))
             );
         }
     }

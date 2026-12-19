@@ -36,6 +36,7 @@ pub enum OneDAlgorithm {
 
 /// A linear stock entry that demands can be cut from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Stock1D {
     /// Human-readable identifier for this stock type.
     pub name: String,
@@ -57,6 +58,7 @@ pub struct Stock1D {
 
 /// A demand for a set of identical 1D cuts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CutDemand1D {
     /// Human-readable identifier for the demand.
     pub name: String,
@@ -84,9 +86,9 @@ pub struct StockLayout1D {
     pub stock_length: u32,
     /// Length occupied by placed cuts (including kerf contributions).
     pub used_length: u32,
-    /// Remaining length after the placed cuts.
+    /// Unused usable length remaining after trim, placed cuts, and inter-cut kerf.
     pub remaining_length: u32,
-    /// Length wasted on this layout.
+    /// Usable length wasted on this layout (equal to `remaining_length`; excludes stock trim).
     pub waste: u32,
     /// Cost of consuming this stock piece.
     pub cost: f64,
@@ -145,7 +147,7 @@ pub struct OneDSolution {
     pub total_waste: u64,
     /// Total material cost across all layouts.
     pub total_cost: f64,
-    /// Per-stock layouts in descending order of utilization.
+    /// Per-stock layouts in descending order of used length, then stock name.
     pub layouts: Vec<StockLayout1D>,
     /// Per-stock requirement summary, including any shortage against declared availability.
     #[serde(default)]
@@ -158,6 +160,7 @@ pub struct OneDSolution {
 
 /// Input problem passed to [`solve_1d`](super::solve_1d).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OneDProblem {
     /// Available stock types.
     pub stock: Vec<Stock1D>,
@@ -167,6 +170,7 @@ pub struct OneDProblem {
 
 /// Options controlling how [`solve_1d`](super::solve_1d) runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OneDOptions {
     /// Algorithm to dispatch to.
     #[serde(default)]
@@ -320,6 +324,15 @@ impl OneDProblem {
                 return Err(BinPackingError::InvalidInput(format!(
                     "stock `{}` must have a finite non-negative cost",
                     stock.name
+                )));
+            }
+
+            if let Some(available) = stock.available
+                && available > MAX_QUANTITY
+            {
+                return Err(BinPackingError::InvalidInput(format!(
+                    "stock `{}` available {} exceeds the supported maximum of {MAX_QUANTITY}",
+                    stock.name, available
                 )));
             }
         }
@@ -1162,5 +1175,50 @@ mod tests {
             .expect("unlimited alternatives");
         assert!(plan.layouts.iter().all(|layout| layout.stock_name == "short"));
         assert_eq!(plan.total_cost, plan.stock_count as f64);
+    }
+
+    #[test]
+    fn serde_rejects_unknown_fields_on_one_d_inputs() {
+        assert!(
+            serde_json::from_value::<Stock1D>(json!({
+                "name": "bar",
+                "length": 12,
+                "quantity": 2
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<CutDemand1D>(json!({
+                "name": "cut",
+                "length": 4,
+                "quantity": 1,
+                "extra": true
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<OneDProblem>(json!({
+                "stock": [{ "name": "bar", "length": 12 }],
+                "demands": [{ "name": "cut", "length": 4, "quantity": 1 }],
+                "unknown": 1
+            }))
+            .is_err()
+        );
+        assert!(serde_json::from_value::<OneDOptions>(json!({ "unknown_option": 1 })).is_err());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn validation_rejects_stock_available_above_max() {
+        let mut problem = sample_problem();
+        problem.stock[0].available = Some(MAX_QUANTITY);
+        problem.validate().expect("u32::MAX availability should validate");
+
+        problem.stock[0].available = Some(MAX_QUANTITY + 1);
+        assert!(matches!(
+            problem.validate(),
+            Err(BinPackingError::InvalidInput(message))
+                if message.contains("available") && message.contains("exceeds the supported maximum")
+        ));
     }
 }

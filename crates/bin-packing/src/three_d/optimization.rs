@@ -85,7 +85,7 @@ impl Model for ConstrainedProblem3D {
             .map(|s| u128::from(s.width) * u128::from(s.height) * u128::from(s.depth))
             .max()
             .unwrap_or(1);
-        load.div_ceil(capacity) as usize
+        load.div_ceil(capacity).min(usize::MAX as u128) as usize
     }
     fn open_bound(&self, axes: &[usize]) -> u128 {
         let load: u128 = self

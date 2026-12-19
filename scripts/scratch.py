@@ -92,7 +92,7 @@ def sync_sources(source, root):
         ['git', '-C', str(source), 'ls-files', '-z', '--cached', '--others', '--exclude-standard'])
     names = set(os.fsdecode(name) for name in output.split(b'\0') if name)
     names -= {LOCAL, CARGO_CONFIG}
-    workspace = root / 'workspace'
+    workspace = (root / 'workspace').resolve()
     manifest = root / 'sources.json'
     previous = set(json.loads(manifest.read_text())) if manifest.exists() else set()
     current = set()
@@ -101,13 +101,17 @@ def sync_sources(source, root):
         if relative.is_absolute() or '..' in relative.parts:
             raise ValueError(f'Invalid source path: {name}')
         original, destination = source / relative, workspace / relative
-        if not original.exists():
-            continue  # A tracked source can be deleted but not yet staged.
         if original.is_symlink():
             raise ValueError(f'Source symlinks need explicit handling: {name}')
+        if not original.exists():
+            continue  # A tracked source can be deleted but not yet staged.
         if not original.is_file():
             raise ValueError(f'Unsupported source entry: {name}')
-        if not destination.resolve().is_relative_to(workspace):
+        if not destination.parent.resolve().is_relative_to(workspace):
+            raise ValueError(f'Build output replaced a source parent with a symlink: {name}')
+        if destination.is_symlink():
+            destination.unlink()
+        elif not destination.resolve().is_relative_to(workspace):
             raise ValueError(f'Build output replaced a source parent with a symlink: {name}')
         destination.parent.mkdir(parents=True, exist_ok=True)
         if not destination.exists() or original.read_bytes() != destination.read_bytes():
@@ -117,9 +121,13 @@ def sync_sources(source, root):
         current.add(name)
     for name in previous - current:
         stale = workspace / name
-        if not stale.resolve().is_relative_to(workspace):
+        if not stale.parent.resolve().is_relative_to(workspace):
             raise ValueError(f'Stale source escaped build workspace: {name}')
-        if stale.is_file():
+        if stale.is_symlink():
+            stale.unlink()
+        elif not stale.resolve().is_relative_to(workspace):
+            raise ValueError(f'Stale source escaped build workspace: {name}')
+        elif stale.is_file():
             stale.unlink()
     manifest.write_text(json.dumps(sorted(current)) + '\n')
     return workspace

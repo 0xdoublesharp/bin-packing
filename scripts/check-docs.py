@@ -44,6 +44,7 @@ def own_blob_path(repository):
 def local_link_errors(root):
     """Check inline/reference links and Markdown anchors without fetching the web."""
     errors = []
+    resolved_root = root.resolve()
     cargo = root / 'Cargo.toml'
     package = tomllib.loads(cargo.read_text())['workspace']['package'] if cargo.exists() else {}
     version = package.get('version')
@@ -57,7 +58,13 @@ def local_link_errors(root):
         for raw in links:
             target = urlsplit(raw.strip('<>'))
             own = own_blob.fullmatch(target.path) if own_blob else None
-            if target.netloc == 'github.com' and own and own[1] in {'main', f'v{version}'}:
+            if target.netloc == 'github.com' and own:
+                if own[1] not in {'main', f'v{version}'}:
+                    errors.append(
+                        f'{page.relative_to(root)}: stale repository version link {raw} '
+                        f'(expected main or v{version})'
+                    )
+                    continue
                 target = target._replace(scheme='', netloc='', path=own[2])
                 destination = root / unquote(target.path)
             else:
@@ -66,6 +73,9 @@ def local_link_errors(root):
                 continue
             if target.path.startswith('/'):
                 errors.append(f'{page.relative_to(root)}: nonportable absolute local link {raw}; use a code path for external evidence')
+                continue
+            if not destination.resolve().is_relative_to(resolved_root):
+                errors.append(f'{page.relative_to(root)}: local link escapes repository {raw}')
                 continue
             if not destination.exists():
                 errors.append(f'{page.relative_to(root)}: missing {raw}')

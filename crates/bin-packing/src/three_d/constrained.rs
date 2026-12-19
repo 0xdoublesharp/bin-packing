@@ -1,6 +1,7 @@
 //! Payload-aware, indexed 3D packing with an explicit material objective.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -153,39 +154,57 @@ pub fn solve_3d_constrained(
     }
 
     let mut explored_states = 0;
-    let mut truncated = best.truncated || options.max_states == 0;
     // With one stock type, complete one-bin packing attains the minimum count.
     // Its material cost and waste are also fixed. Both supported full objectives
     // are therefore already attained; running a beam cannot improve them.
     let single_bin_bound_met =
         problem.problem.bins.len() == 1 && best.bins.len() == 1 && best.unplaced.is_empty();
-    if options.max_states > 0 && !single_bin_bound_met {
+    let run_beam = options.max_states > 0 && !single_bin_bound_met;
+    let mut truncated = if run_beam { false } else { best.truncated || options.max_states == 0 };
+    if run_beam {
+        let any_stock_capped = problem.problem.bins.iter().any(|bin| bin.quantity.is_some());
+        let move_limit = options.beam_width.saturating_mul(2).min(MAX_MOVES);
         let mut beam = vec![State::new()];
         'search: for (position, &demand) in order.iter().enumerate() {
             let mut next = Vec::new();
             let complete = position + 1 == order.len();
-            for state in &beam {
+            let remaining_depth = order.len() - position;
+            for (state_index, state) in beam.iter().enumerate() {
+                if explored_states == options.max_states {
+                    truncated = true;
+                    break 'search;
+                }
+                let remaining_branches =
+                    (beam.len() - state_index).saturating_mul(remaining_depth).max(1);
+                let allowance = ((options.max_states - explored_states) / remaining_branches)
+                    .max(1)
+                    .min(move_limit + usize::from(any_stock_capped));
                 let (moves, omitted) = candidate_moves(
                     &problem,
                     &demands[demand],
                     state,
                     options.objective,
                     remaining_copies(&order, position, demand),
-                    options.beam_width.saturating_mul(2).min(MAX_MOVES),
+                    move_limit,
                     CandidateRule::TightSpace,
                 );
-                truncated |= omitted;
-                for movement in moves {
-                    if explored_states == options.max_states {
-                        truncated = true;
-                        break 'search;
-                    }
+                let move_budget = if any_stock_capped && !moves.is_empty() {
+                    allowance.saturating_sub(1).max(1)
+                } else {
+                    allowance
+                };
+                let expand_skip = moves.is_empty() || (any_stock_capped && allowance > 1);
+                truncated |=
+                    omitted || moves.len() > move_budget || (any_stock_capped && !expand_skip);
+                // `allowance <= options.max_states - explored_states`, and the move
+                // loop plus optional skip branch expand at most `allowance` states.
+                for movement in moves.into_iter().take(move_budget) {
                     explored_states += 1;
                     let mut candidate = state.clone();
                     candidate.truncated |= omitted;
                     candidate.place(&problem, demand, movement);
+                    truncated |= candidate.truncated;
                     if complete {
-                        truncated |= candidate.truncated;
                         if compare_states(&candidate, &best, options.objective).is_lt() {
                             best = candidate;
                         }
@@ -194,27 +213,28 @@ pub fn solve_3d_constrained(
                     }
                 }
                 // Skipping a feasible item can preserve scarce stock for more
-                // later items. It is an explicit alternative, not lost demand.
-                if explored_states == options.max_states {
-                    truncated = true;
-                    break 'search;
-                }
-                explored_states += 1;
-                let mut skipped = state.clone();
-                skipped.unplaced.push(demand);
-                if complete {
+                // later items. When stock is uncapped, skipping is only needed
+                // if no placement fits.
+                if expand_skip {
+                    explored_states += 1;
+                    let mut skipped = state.clone();
+                    skipped.unplaced.push(demand);
                     truncated |= skipped.truncated;
-                    if compare_states(&skipped, &best, options.objective).is_lt() {
-                        best = skipped;
+                    if complete {
+                        if compare_states(&skipped, &best, options.objective).is_lt() {
+                            best = skipped;
+                        }
+                    } else {
+                        next.push(skipped);
                     }
-                } else {
-                    next.push(skipped);
                 }
             }
             if complete {
                 break;
             }
             next.sort_by(|a, b| compare_states(a, b, options.objective));
+            let mut seen = BTreeSet::new();
+            next.retain(|state| seen.insert(state_key(state)));
             if next.len() > options.beam_width {
                 truncated = true;
                 next.truncate(options.beam_width);
@@ -327,9 +347,9 @@ pub fn validate_3d_constrained(
             weight = weight
                 .checked_add(problem.weight(demand_index))
                 .ok_or_else(|| invalid("bin payload overflows u64"))?;
-            used = used
-                .checked_add(volume_u64(placement.width, placement.height, placement.depth))
-                .ok_or_else(|| invalid("used volume overflows u64"))?;
+            // Non-overlapping placements inside a validated bin cannot exceed
+            // `MAX_DIMENSION_3D^3 = 2^45 << u64::MAX`.
+            used += volume_u64(placement.width, placement.height, placement.depth);
         }
         if weight != result.bin_weights[layout_index]
             || problem.max_weight(source).is_some_and(|cap| weight > cap)
@@ -469,7 +489,7 @@ impl State {
                 height: source.height,
                 depth: source.depth,
             };
-            self.cost += source.cost;
+            self.cost += normalize_cost(source.cost);
             self.waste += space.volume();
             self.bins.push(OpenBin {
                 source: movement.source,
@@ -494,6 +514,43 @@ impl State {
     }
 }
 
+fn normalize_cost(cost: f64) -> f64 {
+    if cost == 0.0 { 0.0 } else { cost }
+}
+
+type PlacementKey = (u32, u32, u32, u32, u32, u32, usize, u8);
+type BinKey = (usize, Vec<PlacementKey>);
+type StateKey = (Vec<BinKey>, Vec<usize>);
+
+fn state_key(state: &State) -> StateKey {
+    let mut bins: Vec<BinKey> = state
+        .bins
+        .iter()
+        .map(|bin| {
+            let mut placements: Vec<PlacementKey> = bin
+                .placements
+                .iter()
+                .map(|p| {
+                    (
+                        p.space.x,
+                        p.space.y,
+                        p.space.z,
+                        p.space.width,
+                        p.space.height,
+                        p.space.depth,
+                        p.demand,
+                        p.rotation.bit(),
+                    )
+                })
+                .collect();
+            placements.sort_unstable();
+            (bin.source, placements)
+        })
+        .collect();
+    bins.sort_unstable();
+    (bins, state.unplaced.clone())
+}
+
 fn compare_states(first: &State, second: &State, objective: PackingObjective3D) -> Ordering {
     first.unplaced.len().cmp(&second.unplaced.len()).then_with(|| match objective {
         PackingObjective3D::BinCount => first
@@ -501,10 +558,9 @@ fn compare_states(first: &State, second: &State, objective: PackingObjective3D) 
             .len()
             .cmp(&second.bins.len())
             .then_with(|| first.waste.cmp(&second.waste))
-            .then_with(|| first.cost.total_cmp(&second.cost)),
-        PackingObjective3D::TotalCost => first
-            .cost
-            .total_cmp(&second.cost)
+            .then_with(|| normalize_cost(first.cost).total_cmp(&normalize_cost(second.cost))),
+        PackingObjective3D::TotalCost => normalize_cost(first.cost)
+            .total_cmp(&normalize_cost(second.cost))
             .then_with(|| first.bins.len().cmp(&second.bins.len()))
             .then_with(|| first.waste.cmp(&second.waste)),
     })
@@ -530,10 +586,9 @@ fn compare_moves(first: &Movement, second: &Movement, objective: PackingObjectiv
             .cmp(&second.new_bin)
             .then_with(|| second.capacity.cmp(&first.capacity))
             .then_with(|| first.residual.cmp(&second.residual))
-            .then_with(|| first.cost.total_cmp(&second.cost)),
-        PackingObjective3D::TotalCost => first
-            .cost
-            .total_cmp(&second.cost)
+            .then_with(|| normalize_cost(first.cost).total_cmp(&normalize_cost(second.cost))),
+        PackingObjective3D::TotalCost => normalize_cost(first.cost)
+            .total_cmp(&normalize_cost(second.cost))
             .then_with(|| first.new_bin.cmp(&second.new_bin))
             .then_with(|| second.capacity.cmp(&first.capacity))
             .then_with(|| first.residual.cmp(&second.residual)),
@@ -677,7 +732,7 @@ fn candidate_moves(
                         CandidateRule::TightSpace => (space.y, space.z, space.x),
                         CandidateRule::LowCorner => (space.y, space.x, space.z),
                     },
-                    cost: if new_bin { stock.cost } else { 0.0 },
+                    cost: if new_bin { normalize_cost(stock.cost) } else { 0.0 },
                 };
                 let insertion = moves.partition_point(|candidate| {
                     !compare_moves(candidate, &movement, objective).is_gt()
@@ -757,25 +812,21 @@ fn subtract_space(spaces: &mut Vec<FreeCuboid3D>, used: FreeCuboid3D) -> bool {
             });
         }
     }
-    next.sort_unstable_by_key(|space| {
-        (space.x, space.y, space.z, space.width, space.height, space.depth)
+    next.sort_unstable_by(|a, b| {
+        b.volume().cmp(&a.volume()).then_with(|| {
+            (a.x, a.y, a.z, a.width, a.height, a.depth)
+                .cmp(&(b.x, b.y, b.z, b.width, b.height, b.depth))
+        })
     });
     next.dedup();
-    let mut retained = Vec::new();
-    for (index, &space) in next.iter().enumerate() {
-        if !next
-            .iter()
-            .enumerate()
-            .any(|(other, &container)| other != index && contains(container, space))
-        {
+    let mut retained = Vec::with_capacity(next.len().min(MAX_FREE_SPACES));
+    for space in next {
+        if !retained.iter().any(|&container| contains(container, space)) {
             retained.push(space);
         }
     }
     let truncated = retained.len() > MAX_FREE_SPACES;
-    if truncated {
-        retained.sort_by_key(|space| std::cmp::Reverse(space.volume()));
-        retained.truncate(MAX_FREE_SPACES);
-    }
+    retained.truncate(MAX_FREE_SPACES);
     *spaces = retained;
     truncated
 }
@@ -1551,5 +1602,189 @@ mod tests {
         assert!(subtract_space(&mut spaces, base));
         assert_eq!(spaces.len(), MAX_FREE_SPACES);
         assert!(spaces.iter().all(|space| space.height > 1));
+    }
+
+    #[test]
+    fn exhaustive_beam_search_reports_not_truncated_and_normalizes_negative_zero_cost() {
+        let problem = ConstrainedProblem3D {
+            problem: ThreeDProblem {
+                bins: vec![
+                    Bin3D {
+                        name: "small".into(),
+                        width: 5,
+                        height: 5,
+                        depth: 5,
+                        cost: 1.0,
+                        quantity: None,
+                    },
+                    Bin3D {
+                        name: "large".into(),
+                        width: 10,
+                        height: 5,
+                        depth: 5,
+                        cost: 3.0,
+                        quantity: None,
+                    },
+                ],
+                demands: vec![
+                    BoxDemand3D {
+                        name: "first".into(),
+                        width: 5,
+                        height: 5,
+                        depth: 5,
+                        quantity: 1,
+                        allowed_rotations: RotationMask3D::XYZ,
+                    },
+                    BoxDemand3D {
+                        name: "second".into(),
+                        width: 4,
+                        height: 5,
+                        depth: 5,
+                        quantity: 1,
+                        allowed_rotations: RotationMask3D::XYZ,
+                    },
+                ],
+            },
+            item_weights: Vec::new(),
+            bin_max_weights: Vec::new(),
+        };
+        let result = solve_3d_constrained(problem.clone(), ConstrainedOptions3D::default())
+            .expect("exhaustive beam search");
+        assert_eq!(result.solution.bin_count, 1);
+        assert!(result.solution.unplaced.is_empty());
+        assert!(!result.search_truncated);
+        validate_3d_constrained(&problem, &result).expect("valid");
+
+        // `-0.0` bin cost must tie with `+0.0` so declaration order wins.
+        let zero_cost = ConstrainedProblem3D {
+            problem: ThreeDProblem {
+                bins: vec![
+                    Bin3D {
+                        name: "pos_zero".into(),
+                        width: 5,
+                        height: 5,
+                        depth: 5,
+                        cost: 0.0,
+                        quantity: None,
+                    },
+                    Bin3D {
+                        name: "neg_zero".into(),
+                        width: 5,
+                        height: 5,
+                        depth: 5,
+                        cost: -0.0,
+                        quantity: None,
+                    },
+                ],
+                demands: vec![BoxDemand3D {
+                    name: "cube".into(),
+                    width: 5,
+                    height: 5,
+                    depth: 5,
+                    quantity: 1,
+                    allowed_rotations: RotationMask3D::XYZ,
+                }],
+            },
+            item_weights: Vec::new(),
+            bin_max_weights: Vec::new(),
+        };
+        let solved = solve_3d_constrained(
+            zero_cost.clone(),
+            ConstrainedOptions3D {
+                objective: PackingObjective3D::TotalCost,
+                ..ConstrainedOptions3D::default()
+            },
+        )
+        .expect("zero-cost solve");
+        assert_eq!(solved.bin_indices, vec![0]);
+        assert!(!solved.search_truncated);
+        validate_3d_constrained(&zero_cost, &solved).expect("valid");
+    }
+
+    #[test]
+    fn capped_stock_beam_does_not_drop_final_move_when_budget_allows_skip() {
+        let problem = ConstrainedProblem3D {
+            problem: ThreeDProblem {
+                bins: vec![
+                    Bin3D {
+                        name: "expensive".into(),
+                        width: 5,
+                        height: 5,
+                        depth: 5,
+                        cost: 10.0,
+                        quantity: Some(1),
+                    },
+                    Bin3D {
+                        name: "cheap".into(),
+                        width: 5,
+                        height: 5,
+                        depth: 5,
+                        cost: 1.0,
+                        quantity: Some(1),
+                    },
+                ],
+                demands: vec![BoxDemand3D {
+                    name: "cube".into(),
+                    width: 5,
+                    height: 5,
+                    depth: 5,
+                    quantity: 1,
+                    allowed_rotations: RotationMask3D::XYZ,
+                }],
+            },
+            item_weights: Vec::new(),
+            bin_max_weights: Vec::new(),
+        };
+        let solved = solve_3d_constrained(
+            problem.clone(),
+            ConstrainedOptions3D {
+                objective: PackingObjective3D::TotalCost,
+                beam_width: 1,
+                max_states: 100,
+            },
+        )
+        .expect("capped solve");
+        assert_eq!(solved.bin_indices, vec![1]);
+        assert!(!solved.search_truncated);
+        validate_3d_constrained(&problem, &solved).expect("valid");
+    }
+
+    #[test]
+    fn capped_stock_marks_truncation_when_tight_budget_omits_skip_branch() {
+        let problem = ConstrainedProblem3D {
+            problem: ThreeDProblem {
+                bins: vec![Bin3D {
+                    name: "capped".into(),
+                    width: 5,
+                    height: 5,
+                    depth: 5,
+                    cost: 1.0,
+                    quantity: Some(2),
+                }],
+                demands: vec![BoxDemand3D {
+                    name: "cube".into(),
+                    width: 5,
+                    height: 5,
+                    depth: 5,
+                    quantity: 2,
+                    allowed_rotations: RotationMask3D::XYZ,
+                }],
+            },
+            item_weights: Vec::new(),
+            bin_max_weights: Vec::new(),
+        };
+        let solved = solve_3d_constrained(
+            problem.clone(),
+            ConstrainedOptions3D {
+                objective: PackingObjective3D::BinCount,
+                beam_width: 2,
+                max_states: 1,
+            },
+        )
+        .expect("tight-budget capped solve");
+        assert_eq!(solved.solution.bin_count, 2);
+        assert_eq!(solved.explored_states, 1);
+        assert!(solved.search_truncated);
+        validate_3d_constrained(&problem, &solved).expect("valid");
     }
 }

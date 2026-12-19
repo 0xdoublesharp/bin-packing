@@ -578,6 +578,58 @@ fn candidate_extreme_points(placements: &[Placement3D], bin: &Bin3D) -> Vec<(u32
     eps.into_iter().collect()
 }
 
+fn working_bin_used_volumes(working: &WorkingState) -> Vec<u64> {
+    working
+        .bins
+        .iter()
+        .map(|bin| {
+            bin.items
+                .iter()
+                .map(|it| volume_u64(it.placement.width, it.placement.height, it.placement.depth))
+                .sum()
+        })
+        .collect()
+}
+
+/// Lightweight `O(B log B)` pre-filter matching `build_solution`'s layout sort
+/// and cost summation order before cloning `WorkingState` or placements.
+fn ranking_could_improve(
+    working: &WorkingState,
+    problem: &ThreeDProblem,
+    used_volumes: &[u64],
+    current_best: &ThreeDSolution,
+    updates: [(usize, u64); 2],
+    empties_first: bool,
+) -> bool {
+    let [(bin_a, new_used_a), (bin_b, new_used_b)] = updates;
+    let mut entries: Vec<(u64, &str, f64)> = working
+        .bins
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| !(empties_first && idx == bin_a))
+        .map(|(idx, bin)| {
+            let used = if idx == bin_a {
+                new_used_a
+            } else if idx == bin_b {
+                new_used_b
+            } else {
+                used_volumes[idx]
+            };
+            let stock = &problem.bins[bin.bin_index];
+            (used, stock.name.as_str(), stock.cost)
+        })
+        .collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    let total_cost: f64 = entries.iter().map(|entry| entry.2).sum();
+    if !total_cost.is_finite() {
+        return false;
+    }
+    if empties_first {
+        return true;
+    }
+    total_cost.total_cmp(&current_best.total_cost).is_lt()
+}
+
 /// When a move must empty its source, only singletons small enough
 /// for at least one destination can improve the solution.
 fn try_move_once(
@@ -586,33 +638,62 @@ fn try_move_once(
     current_best: &ThreeDSolution,
     must_empty: bool,
 ) -> Option<ThreeDSolution> {
-    let max_free = current_best.layouts.iter().map(|l| l.waste_volume).max()?;
+    let used_volumes = working_bin_used_volumes(working);
+    let free_volumes: Vec<u64> = working
+        .bins
+        .iter()
+        .zip(&used_volumes)
+        .map(|(bin, &used)| {
+            let stock = &problem.bins[bin.bin_index];
+            volume_u64(stock.width, stock.height, stock.depth).saturating_sub(used)
+        })
+        .collect();
+    let max_free = free_volumes.iter().copied().max()?;
     let bin_count = working.bins.len();
+    type DstCacheEntry = (Vec<Placement3D>, Vec<(u32, u32, u32)>);
+    let mut dst_cache: Vec<Option<DstCacheEntry>> = vec![None; bin_count];
     for src_bin in 0..bin_count {
         let item_count = working.bins[src_bin].items.len();
         if must_empty && item_count != 1 {
             continue;
         }
+        let empties_src = item_count == 1;
         for src_item in 0..item_count {
             let item_snapshot = &working.bins[src_bin].items[src_item];
-            if volume_u64(
+            let item_vol = volume_u64(
                 item_snapshot.original_w,
                 item_snapshot.original_h,
                 item_snapshot.original_d,
-            ) > max_free
-            {
+            );
+            if item_vol > max_free {
                 continue;
             }
             for dst_bin in 0..bin_count {
-                if dst_bin == src_bin {
+                if dst_bin == src_bin || item_vol > free_volumes[dst_bin] {
                     continue;
                 }
-                let dst_placements: Vec<Placement3D> =
-                    working.bins[dst_bin].items.iter().map(|it| it.placement.clone()).collect();
+                if !ranking_could_improve(
+                    working,
+                    problem,
+                    &used_volumes,
+                    current_best,
+                    [
+                        (src_bin, used_volumes[src_bin].saturating_sub(item_vol)),
+                        (dst_bin, used_volumes[dst_bin].saturating_add(item_vol)),
+                    ],
+                    empties_src,
+                ) {
+                    continue;
+                }
                 let dst_bin_type = &problem.bins[working.bins[dst_bin].bin_index];
-                let eps = candidate_extreme_points(&dst_placements, dst_bin_type);
+                let (dst_placements, eps) = &*dst_cache[dst_bin].get_or_insert_with(|| {
+                    let placements: Vec<Placement3D> =
+                        working.bins[dst_bin].items.iter().map(|it| it.placement.clone()).collect();
+                    let eps = candidate_extreme_points(&placements, dst_bin_type);
+                    (placements, eps)
+                });
                 for (rotation, w, h, d) in item_snapshot.orientations() {
-                    for &(ex, ey, ez) in &eps {
+                    for &(ex, ey, ez) in eps {
                         if !placement_feasible(
                             ex,
                             ey,
@@ -623,7 +704,7 @@ fn try_move_once(
                             dst_bin_type.width,
                             dst_bin_type.height,
                             dst_bin_type.depth,
-                            &dst_placements,
+                            dst_placements,
                         ) {
                             continue;
                         }
@@ -643,14 +724,13 @@ fn try_move_once(
                         trial.bins[dst_bin]
                             .items
                             .push(WorkingItem { placement: new_placement, ..moved_item });
-                        // Drop any bin that became empty.
+                        // Drop any bin that became empty. `ranking_could_improve`
+                        // already verified that the sorted cost sum is finite and
+                        // strictly improves on `current_best`.
                         trial.bins.retain(|bin| !bin.items.is_empty());
-                        if let Some(snapshot) = trial.to_solution(problem)
-                            && snapshot.is_better_than(current_best)
-                        {
-                            *working = trial;
-                            return Some(snapshot);
-                        }
+                        let snapshot = trial.to_solution(problem)?;
+                        *working = trial;
+                        return Some(snapshot);
                     }
                 }
             }
@@ -666,6 +746,7 @@ fn try_swap_once(
     problem: &ThreeDProblem,
     current_best: &ThreeDSolution,
 ) -> Option<ThreeDSolution> {
+    let used_volumes = working_bin_used_volumes(working);
     let bin_count = working.bins.len();
     for bin_a in 0..bin_count {
         for bin_b in (bin_a + 1)..bin_count {
@@ -673,9 +754,14 @@ fn try_swap_once(
             let items_b = working.bins[bin_b].items.len();
             for ia in 0..items_a {
                 for ib in 0..items_b {
-                    if let Some(snapshot) =
-                        try_apply_swap(working, problem, current_best, bin_a, ia, bin_b, ib)
-                    {
+                    if let Some(snapshot) = try_apply_swap_with_volumes(
+                        working,
+                        problem,
+                        current_best,
+                        &used_volumes,
+                        (bin_a, ia),
+                        (bin_b, ib),
+                    ) {
                         return Some(snapshot);
                     }
                 }
@@ -685,6 +771,7 @@ fn try_swap_once(
     None
 }
 
+#[cfg(test)]
 fn try_apply_swap(
     working: &mut WorkingState,
     problem: &ThreeDProblem,
@@ -694,10 +781,53 @@ fn try_apply_swap(
     bin_b: usize,
     ib: usize,
 ) -> Option<ThreeDSolution> {
-    let item_a = working.bins[bin_a].items[ia].clone();
-    let item_b = working.bins[bin_b].items[ib].clone();
+    let used_volumes = working_bin_used_volumes(working);
+    try_apply_swap_with_volumes(
+        working,
+        problem,
+        current_best,
+        &used_volumes,
+        (bin_a, ia),
+        (bin_b, ib),
+    )
+}
+
+fn try_apply_swap_with_volumes(
+    working: &mut WorkingState,
+    problem: &ThreeDProblem,
+    current_best: &ThreeDSolution,
+    used_volumes: &[u64],
+    (bin_a, ia): (usize, usize),
+    (bin_b, ib): (usize, usize),
+) -> Option<ThreeDSolution> {
+    let item_a = &working.bins[bin_a].items[ia];
+    let item_b = &working.bins[bin_b].items[ib];
+    let vol_a = volume_u64(item_a.original_w, item_a.original_h, item_a.original_d);
+    let vol_b = volume_u64(item_b.original_w, item_b.original_h, item_b.original_d);
+    if vol_a == vol_b {
+        return None;
+    }
     let bin_a_type = &problem.bins[working.bins[bin_a].bin_index];
     let bin_b_type = &problem.bins[working.bins[bin_b].bin_index];
+    let new_used_a = used_volumes[bin_a].saturating_sub(vol_a).saturating_add(vol_b);
+    let new_used_b = used_volumes[bin_b].saturating_sub(vol_b).saturating_add(vol_a);
+    if new_used_a > volume_u64(bin_a_type.width, bin_a_type.height, bin_a_type.depth)
+        || new_used_b > volume_u64(bin_b_type.width, bin_b_type.height, bin_b_type.depth)
+    {
+        return None;
+    }
+    if !ranking_could_improve(
+        working,
+        problem,
+        used_volumes,
+        current_best,
+        [(bin_a, new_used_a), (bin_b, new_used_b)],
+        false,
+    ) {
+        return None;
+    }
+    let item_a = item_a.clone();
+    let item_b = item_b.clone();
 
     // Placements around the swap target (without the outgoing item).
     let others_a: Vec<Placement3D> = working.placements_in_bin_excluding(bin_a, ia);
@@ -778,12 +908,11 @@ fn try_apply_swap(
                 allowed_rotations: item_a.allowed_rotations,
                 placement: new_b,
             };
-            if let Some(snapshot) = trial.to_solution(problem)
-                && snapshot.is_better_than(current_best)
-            {
-                *working = trial;
-                return Some(snapshot);
-            }
+            // `ranking_could_improve` already verified that the sorted cost sum
+            // is finite and strictly improves on `current_best`.
+            let snapshot = trial.to_solution(problem)?;
+            *working = trial;
+            return Some(snapshot);
         }
     }
     None
@@ -1838,5 +1967,62 @@ mod tests {
         let mut state = WorkingState::from_solution(&swap, &p).expect("working");
         assert!(try_apply_swap(&mut state, &p, &swap, 1, 0, 2, 0).is_none());
         assert_eq!(state.to_solution(&p).expect("unchanged").layouts, swap.layouts);
+    }
+
+    #[test]
+    fn repair_target_bins_skips_guillotine_single_bin_and_zero_rounds() {
+        let problem = joint_repair_problem();
+        let ffd_options = ThreeDOptions {
+            algorithm: ThreeDAlgorithm::FirstFitDecreasingVolume,
+            ..options_with_seed(7)
+        };
+        let baseline = crate::three_d::solve_3d(problem.clone(), ffd_options.clone()).expect("ffd");
+        assert!(baseline.bin_count >= 2);
+        let guillotine_opts = ThreeDOptions { guillotine_required: true, ..ffd_options.clone() };
+        assert_eq!(repair_target_bins(baseline.clone(), &problem, &guillotine_opts), baseline);
+        let zero_round_opts = ThreeDOptions { improvement_rounds: 0, ..ffd_options };
+        assert_eq!(repair_target_bins(baseline.clone(), &problem, &zero_round_opts), baseline);
+        let single = solve_first_fit_decreasing_volume(&trivial_problem(), &options_with_seed(7))
+            .expect("single");
+        assert_eq!(single.bin_count, 1);
+        assert_eq!(
+            repair_target_bins(single.clone(), &trivial_problem(), &options_with_seed(7)),
+            single
+        );
+    }
+
+    #[test]
+    fn mixed_cost_prefilter_distinguishes_improving_and_neutral_reorders() {
+        let mut problem = joint_repair_problem();
+        let expensive = (1u64 << 53) as f64;
+        problem.bins[0].width = 8;
+        problem.bins.push(Bin3D {
+            name: "expensive".into(),
+            width: 10,
+            cost: expensive,
+            ..problem.bins[0].clone()
+        });
+        for (demand, width) in problem.demands.iter_mut().zip([4, 4, 7, 6]) {
+            demand.width = width;
+            demand.quantity = 1;
+        }
+        let seed = build_solution(
+            "fixture",
+            &problem.bins,
+            vec![
+                (0, vec![strip_placement("same", 0, 4), strip_placement("same", 4, 4)]),
+                (0, vec![strip_placement("same", 0, 7)]),
+                (1, vec![strip_placement("same", 0, 6)]),
+            ],
+            vec![],
+            SolverMetrics3D::default(),
+            false,
+        )
+        .expect("seed");
+        let working = WorkingState::from_solution(&seed, &problem).expect("working");
+        let used = working_bin_used_volumes(&working);
+        assert!(ranking_could_improve(&working, &problem, &used, &seed, [(0, 4), (2, 10)], false));
+        assert!(!ranking_could_improve(&working, &problem, &used, &seed, [(0, 7), (1, 8)], false));
+        assert!(ranking_could_improve(&working, &problem, &used, &seed, [(0, 0), (2, 14)], true));
     }
 }

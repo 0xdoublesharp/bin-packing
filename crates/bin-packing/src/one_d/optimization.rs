@@ -1,8 +1,9 @@
 //! Profit, feasibility and open-length search for linear stock.
 
+use super::arc_flow::{Objective, solve_with_objective_internal};
 use super::{
-    CutAssignment1D, OneDAlgorithm, OneDOptions, OneDProblem, OneDSolution, SolverMetrics1D,
-    solve_1d_arc_flow, solve_1d_min_cost,
+    CutAssignment1D, CutDemand1D, OneDAlgorithm, OneDOptions, OneDProblem, OneDSolution,
+    SolverMetrics1D,
 };
 use crate::optimization::{Candidate, Model};
 pub use crate::optimization::{OptimizationOptions, OptimizationReport, PackingObjective};
@@ -119,22 +120,26 @@ impl Model for OneDProblem {
             effective.stock[0].length = extents[0];
             effective.stock[0].available = Some(effective.stock[0].available.unwrap_or(1).min(1));
         }
-        let mut indexed = effective.clone();
-        indexed.demands = self
-            .demands
-            .iter()
-            .enumerate()
-            .filter(|(i, d)| {
-                quantities[*i] > 0
-                    && effective.stock.iter().any(|s| d.length <= s.length.saturating_sub(s.trim))
-            })
-            .map(|(index, d)| {
-                let mut d = d.clone();
-                d.name = format!("objective_{index}");
-                d.quantity = quantities[index];
-                d
-            })
-            .collect();
+        let indexed = OneDProblem {
+            stock: effective.stock.clone(),
+            demands: self
+                .demands
+                .iter()
+                .enumerate()
+                .filter(|(i, d)| {
+                    quantities[*i] > 0
+                        && effective
+                            .stock
+                            .iter()
+                            .any(|s| d.length <= s.length.saturating_sub(s.trim))
+                })
+                .map(|(index, d)| CutDemand1D {
+                    name: format!("objective_{index}"),
+                    length: d.length,
+                    quantity: quantities[index],
+                })
+                .collect(),
+        };
         let native_options = OneDOptions {
             algorithm: OneDAlgorithm::Auto,
             seed: Some(options.seed),
@@ -145,7 +150,8 @@ impl Model for OneDProblem {
             auto_exact_max_types: 0,
             auto_exact_max_quantity: 0,
         };
-        let mut solution = if indexed.demands.is_empty() {
+        let empty_subset = indexed.demands.is_empty();
+        let mut solution = if empty_subset {
             OneDSolution::from_bins(
                 "objective_empty",
                 false,
@@ -162,9 +168,9 @@ impl Model for OneDProblem {
                 },
             )
         } else if options.objective == PackingObjective::TotalCost {
-            solve_1d_min_cost(indexed, native_options)?
+            solve_with_objective_internal(indexed, native_options, Objective::Cost, false)?
         } else {
-            solve_1d_arc_flow(indexed, native_options)?
+            solve_with_objective_internal(indexed, native_options, Objective::Count, false)?
         };
         let mut selected = vec![0; self.demands.len()];
         let mut stocks = Vec::new();
@@ -197,7 +203,7 @@ impl Model for OneDProblem {
         // The native estimate belongs to the compact selected subproblem, not
         // to the original demands that this result conserves as placed/unplaced.
         solution.stock_requirements.clear();
-        let truncated = !solution.exact;
+        let truncated = !empty_subset && !solution.exact;
         if !matches!(options.objective, PackingObjective::BinCount | PackingObjective::TotalCost)
             || selected.iter().zip(&self.demands).any(|(&n, d)| n < d.quantity)
         {
@@ -224,7 +230,7 @@ impl Model for OneDProblem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::one_d::{CutDemand1D, Stock1D};
+    use crate::one_d::Stock1D;
     fn problem() -> OptimizationProblem1D {
         OptimizationProblem1D {
             packing: OneDProblem {
@@ -356,5 +362,37 @@ mod tests {
         assert!(
             matches!(Model::validate(&p), Err(BinPackingError::InvalidConstraint{field,..}) if field=="stock.cost")
         );
+    }
+
+    #[test]
+    fn exhaustive_knapsack_with_zero_profit_demand_is_not_truncated() {
+        let p = OptimizationProblem1D {
+            packing: OneDProblem {
+                stock: vec![Stock1D {
+                    name: "bar".into(),
+                    length: 10,
+                    kerf: 0,
+                    trim: 0,
+                    cost: 1.0,
+                    available: Some(1),
+                }],
+                demands: vec![CutDemand1D { name: "free".into(), length: 5, quantity: 1 }],
+            },
+            profits: vec![0.0],
+            minimum_quantities: Vec::new(),
+        };
+        let result = solve_1d_optimized(
+            p,
+            OptimizationOptions {
+                objective: PackingObjective::Knapsack,
+                max_evaluations: 64,
+                ..Default::default()
+            },
+        )
+        .expect("exhaustive zero-profit knapsack");
+        assert!(!result.report.search_truncated);
+        assert_eq!(result.report.selected_quantities, vec![0]);
+        assert_eq!(result.report.total_profit, 0.0);
+        assert!(result.report.primary_optimal);
     }
 }

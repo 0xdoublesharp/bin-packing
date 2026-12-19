@@ -121,9 +121,8 @@ impl Sheet<'_> {
         if shape.circle.is_none() && !super::super::geometry::is_rectangle(shape) {
             for polygon in &shape.geometry.0 {
                 for hole in polygon.interiors() {
-                    if let Some(bounds) = hole.bounding_rect() {
-                        self.pockets.push(self.axes(bounds.min().x + gap, bounds.min().y + gap));
-                    }
+                    let bounds = ring_bounds(hole);
+                    self.pockets.push(self.axes(bounds.min().x + gap, bounds.min().y + gap));
                 }
             }
             for p in shape
@@ -161,6 +160,13 @@ impl Sheet<'_> {
                     if copies < 1. { f64::INFINITY } else { (length + gap) / copies }
                 };
                 choices.sort_by(|a, b| pitch(a).total_cmp(&pitch(b)));
+            }
+        }
+        if !super::super::geometry::is_rectangle(&self.bin.geometry) {
+            let center = rectangle_center(self.bin.geometry.bounds);
+            for variant in &choices {
+                let b = variant.geometry.bounds;
+                self.offer(center.x - b.width() * 0.5, center.y - b.height() * 0.5);
             }
         }
         let mut deferred = Vec::new();
@@ -203,8 +209,8 @@ impl Sheet<'_> {
                 }
                 work.spent += 1;
                 let b = variant.geometry.bounds;
-                let tx = x - b.min().x;
-                let ty = y - b.min().y;
+                let tx = nudge_lower(x, b.min().x);
+                let ty = nudge_lower(y, b.min().y);
                 if tx.abs() > 4_000_000.
                     || ty.abs() > 4_000_000.
                     || b.max().x + tx > self.bin.geometry.bounds.max().x
@@ -282,7 +288,6 @@ pub(super) fn solve(
         }
         if let Some(trial) = sweep(problem, prepared, &options, rows, &mut work)
             && score(&trial) < score(&best)
-            && validate_prepared(problem, prepared, &trial).is_ok()
         {
             best = trial;
         }
@@ -365,9 +370,18 @@ fn compact(
             row == p.demand_index && v.angle == p.rotation_degrees && v.mirrored == p.mirrored
         })?;
         let lo = variants[variant].1.geometry.bounds.min();
-        let (x, y) = axes(p.x + lo.x - b.min().x - margin, p.y + lo.y - b.min().y - margin);
+        let (x, raw_y) = axes(p.x + lo.x - b.min().x - margin, p.y + lo.y - b.min().y - margin);
+        let max_y = nudge_upper(height, pieces[variant].height()).max(0.0);
+        let y = if (-1e-9..0.0).contains(&raw_y) {
+            0.0
+        } else if raw_y > max_y && raw_y - max_y <= 1e-9 {
+            max_y
+        } else {
+            raw_y
+        };
         seed.push(insertion::Position { variant, x, y });
     }
+    seed.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
     let improved =
         insertion::relocate(&pieces, &seed, height, gap, options.max_candidates_per_item, moves)?;
     work.spent += moves;
@@ -392,12 +406,15 @@ fn reconstruct<'a>(
     let mut state = State::new(problem);
     state.usage[0] = 1;
     let mut placements = Vec::with_capacity(prepared.total_quantity);
+    let (min_x, max_x) = (margin_lower(b.min().x, margin), margin_upper(b.max().x, margin));
+    let (min_y, max_y) = (margin_lower(b.min().y, margin), margin_upper(b.max().y, margin));
     for (row, oriented, u, v) in steps {
         let lo = oriented.geometry.bounds.min();
+        let hi = oriented.geometry.bounds.max();
         let (dx, dy) =
             if options.objective == IrregularObjective::OpenDimensionY { (v, u) } else { (u, v) };
-        let x = b.min().x + margin + dx - lo.x;
-        let y = b.min().y + margin + dy - lo.y;
+        let x = align_in_walls(min_x + dx, lo.x, hi.x, min_x, max_x);
+        let y = align_in_walls(min_y + dy, lo.y, hi.y, min_y, max_y);
         let placement = IrregularPlacement {
             demand_index: row,
             x,
@@ -406,7 +423,7 @@ fn reconstruct<'a>(
             mirrored: oriented.mirrored,
         };
         let geometry = Rc::new(transform(&oriented.geometry, 0., false, x, y));
-        placements.push(Placed { placement, geometry });
+        placements.push(Placed { placement, geometry, anchors: None });
         state.counts[row] += 1;
     }
     state.layouts.push(OpenBin { source: 0, placements });
@@ -497,7 +514,7 @@ fn sweep(
         }
     }
     let mut best = None;
-    let mut shortest = axes(b.width(), b.height()).0;
+    let mut shortest = f64::INFINITY;
     // Try a balanced sweep, a tight local fit, then a strong length bias.
     for penalty in [4, 0, 32] {
         if probes > work.limit - work.spent {
@@ -515,7 +532,7 @@ fn sweep(
         let trial = reconstruct(problem, prepared, options, work, steps);
         let layout = &trial.layouts[0];
         let length = axes(layout.used_width, layout.used_height).0;
-        if length <= shortest {
+        if length <= shortest && validate_prepared(problem, prepared, &trial).is_ok() {
             shortest = length;
             best = Some(trial);
         }
@@ -572,19 +589,17 @@ fn build(
                 },
             };
             let lo = bin.geometry.bounds.min();
-            sheet.offer(lo.x + margin, lo.y + margin);
+            sheet.offer(margin_lower(lo.x, margin), margin_lower(lo.y, margin));
             if !super::super::geometry::is_rectangle(&bin.geometry) {
-                for p in anchor_vertices(&bin.geometry).0 {
-                    sheet.offer(p.x + margin, p.y + margin);
+                for &p in &bin.anchors {
+                    sheet.offer(margin_lower(p.x, margin), margin_lower(p.y, margin));
                 }
-                let center = rectangle_center(bin.geometry.bounds);
-                sheet.offer(center.x, center.y);
             }
             for defect in &bin.defects {
                 sheet.contacts(defect, options.defect_spacing);
                 let hi = defect.bounds.max();
-                sheet.offer(hi.x + options.defect_spacing, lo.y + margin);
-                sheet.offer(lo.x + margin, hi.y + options.defect_spacing);
+                sheet.offer(margin_lower(hi.x, options.defect_spacing), margin_lower(lo.y, margin));
+                sheet.offer(margin_lower(lo.x, margin), margin_lower(hi.y, options.defect_spacing));
             }
             let mut pattern = Vec::new();
             let mut copies = limit - state.usage[source];
@@ -700,5 +715,167 @@ mod tests {
         sheet.fill(0, &prepared.orientations[0], 65, &mut work);
         assert_eq!(sheet.layout.placements.len(), 1);
         assert_eq!(work.spent, 1);
+    }
+
+    #[test]
+    fn anchor_equality_and_partial_ordering_match_total_order() {
+        assert_eq!(Anchor(1.0, 2.0), Anchor(1.0, 2.0));
+        assert_ne!(Anchor(1.0, 2.0), Anchor(1.0, 3.0));
+        assert_eq!(Anchor(1.0, 2.0).partial_cmp(&Anchor(2.0, 1.0)), Some(Ordering::Less));
+        assert_eq!(Anchor(1.0, 3.0).partial_cmp(&Anchor(1.0, 2.0)), Some(Ordering::Greater));
+    }
+
+    #[test]
+    fn frontier_stops_after_failed_restart_and_mid_variant_budget_exhaustion() {
+        use crate::irregular::RotationRange2D;
+
+        let options = IrregularOptions { max_candidates_per_item: 1, ..Default::default() };
+        let mut tall = fixed_demand(rectangle(1.0, 5.0), 65);
+        tall.allowed_rotations.push(RotationRange2D { start: 90.0, end: 90.0 });
+        let problem = IrregularProblem {
+            bins: vec![bin(rectangle(100.0, 4.0))],
+            demands: vec![
+                fixed_demand(rectangle(1.0, 1.0), 1),
+                fixed_demand(rectangle(1.0, 5.0), 65),
+                tall,
+            ],
+        };
+        let prepared = prepare(&problem, &options).expect("prepared");
+        let mut sheet = Sheet {
+            bin: &prepared.bins[0],
+            options: &options,
+            margin: 0.0,
+            frontier: BTreeSet::new(),
+            pockets: Vec::new(),
+            strategy: Strategy::Contact(0),
+            index: Index::default(),
+            layout: IrregularLayout {
+                bin_index: 0,
+                placements: Vec::new(),
+                used_width: 0.0,
+                used_height: 0.0,
+                used_area: 0.0,
+            },
+        };
+        sheet.offer(0.0, 0.0);
+        let mut work = Work { spent: 0, limit: 10, omitted: false };
+        sheet.fill(0, &prepared.orientations[0], 1, &mut work);
+        assert_eq!(sheet.layout.placements.len(), 1);
+
+        sheet.frontier.clear();
+        sheet.offer(0.0, 0.0);
+        sheet.offer(10.0, 0.0);
+        sheet.offer(20.0, 0.0);
+        let mut work = Work { spent: 0, limit: 100, omitted: false };
+        sheet.fill(1, &prepared.orientations[1], 65, &mut work);
+        assert_eq!(sheet.layout.placements.len(), 1);
+
+        sheet.frontier.clear();
+        sheet.offer(0.0, 0.0);
+        let mut work = Work { spent: 0, limit: 1, omitted: false };
+        sheet.fill(2, &prepared.orientations[2], 65, &mut work);
+        assert_eq!(work.spent, 1);
+        assert_eq!(sheet.layout.placements.len(), 1);
+    }
+
+    #[test]
+    fn compact_clamps_negative_wall_rounding_and_rejects_out_of_band_seed() {
+        use crate::irregular::{Contour2D, Polygon2D, Shape2D};
+
+        let shifted = Shape2D {
+            components: vec![Polygon2D {
+                exterior: Contour2D::Polygon {
+                    vertices: [(0.0, 0.1), (200.0, 0.1), (200.0, 4.5), (0.0, 4.5)]
+                        .map(|(x, y)| Point2D { x, y })
+                        .into(),
+                },
+                holes: Vec::new(),
+            }],
+        };
+        let options = IrregularOptions {
+            objective: IrregularObjective::OpenDimensionX,
+            bin_spacing: 0.2,
+            max_states: 20_000,
+            ..Default::default()
+        };
+        let problem = IrregularProblem {
+            bins: vec![bin(shifted)],
+            demands: vec![fixed_demand(rectangle(1.0, 1.0), 65)],
+        };
+        let prepared = prepare(&problem, &options).expect("shifted strip");
+        let placements: Vec<_> = (0..65)
+            .map(|i| IrregularPlacement {
+                demand_index: 0,
+                x: 0.2 + i as f64,
+                y: 0.3,
+                rotation_degrees: 0.0,
+                mirrored: false,
+            })
+            .collect();
+        let mut seed = IrregularSolution {
+            algorithm: ALGORITHM.into(),
+            options: options.clone(),
+            layouts: vec![IrregularLayout {
+                bin_index: 0,
+                used_area: 65.0,
+                used_width: 65.2,
+                used_height: 1.2,
+                placements,
+            }],
+            feasible: true,
+            unplaced_quantities: vec![0],
+            total_cost: 1.0,
+            total_profit: 65.0,
+            explored_states: 0,
+            construction_probes: 0,
+            search_truncated: true,
+        };
+        let mut work = Work { spent: 0, limit: 20_000, omitted: true };
+        assert!(compact(&problem, &prepared, &seed, &mut work).is_some());
+
+        seed.layouts[0].placements[0].y = 4.0;
+        let mut work = Work { spent: 0, limit: 20_000, omitted: true };
+        assert!(compact(&problem, &prepared, &seed, &mut work).is_none());
+    }
+
+    #[test]
+    fn build_sorts_stocks_for_bin_count_and_stops_when_probe_budget_expires() {
+        let mut expensive = bin(rectangle(10.0, 10.0));
+        expensive.cost = 5.0;
+        let mut cheap = bin(rectangle(10.0, 10.0));
+        cheap.cost = 1.0;
+        let mut small = bin(rectangle(5.0, 5.0));
+        small.cost = 0.5;
+        let problem = IrregularProblem {
+            bins: vec![small, expensive, cheap],
+            demands: vec![fixed_demand(rectangle(1.0, 1.0), 65)],
+        };
+        let options = IrregularOptions::default();
+        let prepared = prepare(&problem, &options).expect("bin count problem");
+        let mut work = Work { spent: 0, limit: 10_000, omitted: true };
+        let result = build(&problem, &prepared, &options, &[0], Strategy::Contact(0), &mut work);
+        assert!(result.feasible);
+        assert_eq!(result.layouts.len(), 1);
+        assert_eq!(result.layouts[0].bin_index, 2);
+
+        let budget_problem = IrregularProblem {
+            bins: vec![bin(rectangle(10.0, 10.0))],
+            demands: vec![
+                fixed_demand(rectangle(1.0, 1.0), 1),
+                fixed_demand(rectangle(1.0, 1.0), 65),
+            ],
+        };
+        let budget_prepared = prepare(&budget_problem, &options).expect("budget problem");
+        let mut work = Work { spent: 0, limit: 1, omitted: true };
+        let partial = build(
+            &budget_problem,
+            &budget_prepared,
+            &options,
+            &[0, 1],
+            Strategy::Contact(0),
+            &mut work,
+        );
+        assert_eq!(partial.layouts.len(), 1);
+        assert_eq!(partial.unplaced_quantities, [0, 65]);
     }
 }

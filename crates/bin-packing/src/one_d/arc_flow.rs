@@ -12,7 +12,7 @@ const MAX_DEPTH: usize = 128;
 const MAX_INPUT_QUANTITY: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Objective {
+pub(super) enum Objective {
     Count,
     Cost,
 }
@@ -71,13 +71,14 @@ impl Objective {
 /// Returns the same input validation and feasibility errors as [`super::solve_1d`],
 /// or [`BinPackingError::Unsupported`] when an input cardinality limit is exceeded.
 pub fn solve_1d_arc_flow(problem: OneDProblem, options: OneDOptions) -> Result<OneDSolution> {
-    solve_with_objective(problem, options, Objective::Count)
+    solve_with_objective_internal(problem, options, Objective::Count, true)
 }
 
-fn solve_with_objective(
+pub(super) fn solve_with_objective_internal(
     problem: OneDProblem,
     options: OneDOptions,
     objective: Objective,
+    estimate_requirements: bool,
 ) -> Result<OneDSolution> {
     problem.validate()?;
     if problem.demands.len() > MAX_TYPES
@@ -102,9 +103,34 @@ fn solve_with_objective(
     }
     problem.ensure_feasible_demands()?;
     let incumbent_options = OneDOptions { algorithm: OneDAlgorithm::Auto, ..options.clone() };
-    let mut incumbent = super::solve_1d(problem.clone(), incumbent_options)?;
-    let required: Vec<_> =
-        incumbent.stock_requirements.iter().map(|r| r.required_quantity).collect();
+    let mut incumbent = if estimate_requirements {
+        super::solve_1d(problem.clone(), incumbent_options)?
+    } else {
+        let solution = super::solve_1d_core(&problem, &incumbent_options)?;
+        if !solution.total_cost.is_finite() {
+            return Err(BinPackingError::Unsupported("total stock cost exceeds f64::MAX".into()));
+        }
+        solution
+    };
+    if !estimate_requirements
+        && objective == Objective::Count
+        && problem.stock.len() == 1
+        && incumbent.unplaced.is_empty()
+        && incumbent.exact
+    {
+        incumbent.algorithm = objective.algorithm().into();
+        return Ok(incumbent);
+    }
+    let required: Vec<_> = if estimate_requirements {
+        incumbent.stock_requirements.iter().map(|r| r.required_quantity).collect()
+    } else {
+        Vec::new()
+    };
+    let incumbent_lower_bound = if objective == Objective::Count && incumbent.unplaced.is_empty() {
+        incumbent.lower_bound
+    } else {
+        None
+    };
     incumbent.algorithm = objective.algorithm().into();
     incumbent.exact = false;
     incumbent.lower_bound = None;
@@ -114,6 +140,10 @@ fn solve_with_objective(
     let mut stats = GraphStats::default();
     let mut reason = None;
     for stock in &problem.stock {
+        if stock.available == Some(0) {
+            graphs.push(PatternDag { nodes: Vec::new() });
+            continue;
+        }
         if let Some(graph) = PatternDag::build(&problem, stock, &mut graph_budget, &mut stats) {
             graphs.push(graph);
         } else {
@@ -174,7 +204,13 @@ fn solve_with_objective(
         notes.push("cost-first search: unplaced count, material cost, bar count, waste; procurement quantities remain count-first relaxed-inventory estimates".into());
     }
     let mut solution = search.incumbent;
+    if !solution.total_cost.is_finite() {
+        return Err(BinPackingError::Unsupported("total stock cost exceeds f64::MAX".into()));
+    }
     solution.exact = exact;
+    if solution.unplaced.is_empty() {
+        solution.lower_bound = incumbent_lower_bound;
+    }
     solution.metrics = SolverMetrics1D {
         iterations: 1,
         generated_patterns: 0,
@@ -182,7 +218,7 @@ fn solve_with_objective(
         explored_states: search.states,
         notes,
     };
-    if problem.stock.iter().any(|s| s.available.is_some()) {
+    if estimate_requirements && problem.stock.iter().any(|s| s.available.is_some()) {
         solution.set_required_stock_counts(&problem.stock, &required);
         solution
             .metrics
@@ -209,7 +245,7 @@ fn solve_with_objective(
 /// # Errors
 /// Returns validation, feasibility or bounded-search input errors.
 pub fn solve_1d_min_cost(problem: OneDProblem, options: OneDOptions) -> Result<OneDSolution> {
-    solve_with_objective(problem, options, Objective::Cost)
+    solve_with_objective_internal(problem, options, Objective::Cost, true)
 }
 
 #[derive(Debug)]
@@ -453,10 +489,12 @@ impl Search<'_> {
         }
         if self.memo_limit != 0 {
             let state = State { remaining: self.remaining.clone(), usage: self.usage.clone() };
-            if self.memo.get(&state).is_some_and(|&waste| waste <= self.waste) {
-                return Ok(());
-            }
-            if self.memo.len() < self.memo_limit {
+            if let Some(best_waste) = self.memo.get_mut(&state) {
+                if *best_waste <= self.waste {
+                    return Ok(());
+                }
+                *best_waste = self.waste;
+            } else if self.memo.len() < self.memo_limit {
                 self.memo.insert(state, self.waste);
             }
         }
@@ -684,5 +722,156 @@ mod tests {
         search.remaining[0] = 0;
         search.usage[0] = 1;
         assert!(matches!(search.solution(), Err(BinPackingError::Unsupported(_))));
+    }
+
+    #[test]
+    fn arc_flow_rejects_non_finite_cost_candidates() {
+        let problem = OneDProblem {
+            stock: vec![
+                Stock1D {
+                    name: "cheap".into(),
+                    length: 10,
+                    kerf: 0,
+                    trim: 0,
+                    cost: 1.0,
+                    available: None,
+                },
+                Stock1D {
+                    name: "max_cost".into(),
+                    length: 11,
+                    kerf: 0,
+                    trim: 0,
+                    cost: f64::MAX,
+                    available: None,
+                },
+            ],
+            demands: vec![
+                CutDemand1D { name: "d6".into(), length: 6, quantity: 1 },
+                CutDemand1D { name: "d5".into(), length: 5, quantity: 1 },
+                CutDemand1D { name: "d4".into(), length: 4, quantity: 2 },
+                CutDemand1D { name: "d3".into(), length: 3, quantity: 1 },
+            ],
+        };
+        let error = solve_1d_arc_flow(problem, OneDOptions::default())
+            .expect_err("count-optimal packing with overflowing cost must fail instead of falsely certifying a suboptimal incumbent");
+        assert!(matches!(error, BinPackingError::Unsupported(_)));
+    }
+
+    #[test]
+    fn zero_availability_stock_skips_pattern_dag_construction() {
+        let problem = OneDProblem {
+            stock: vec![Stock1D {
+                name: "unavailable".into(),
+                length: 20,
+                kerf: 0,
+                trim: 0,
+                cost: 1.0,
+                available: Some(0),
+            }],
+            demands: vec![CutDemand1D { name: "cut".into(), length: 5, quantity: 4 }],
+        };
+        let solution = solve_1d_arc_flow(
+            problem,
+            OneDOptions {
+                exact_pattern_limit: 1,
+                column_generation_rounds: 1,
+                ..Default::default()
+            },
+        )
+        .expect("zero-availability search");
+        assert!(solution.exact);
+        assert_eq!(solution.stock_count, 0);
+        assert_eq!(solution.unplaced.len(), 4);
+        assert!(
+            solution
+                .metrics
+                .notes
+                .iter()
+                .any(|note| note.contains("graph_nodes=0 graph_arcs=0 represented_patterns=0"))
+        );
+    }
+
+    #[test]
+    fn memo_updates_existing_entry_in_place_at_capacity() {
+        let problem = singletons(2);
+        let incumbent =
+            crate::one_d::solve_1d(problem.clone(), OneDOptions::default()).expect("incumbent");
+        let state = State { remaining: vec![1], usage: vec![1] };
+        let mut search = Search {
+            objective: Objective::Count,
+            problem: &problem,
+            graphs: &[],
+            incumbent,
+            remaining: vec![1],
+            usage: vec![1],
+            path: vec![(0, vec![1])],
+            waste: 2,
+            memo: HashMap::from([(state, 5)]),
+            memo_limit: 1,
+            budget: Budget::new(4),
+            states: 0,
+            patterns: 0,
+            truncated: None,
+        };
+        search.visit(1., 9).expect("in-place memo update");
+        assert_eq!(search.memo.len(), 1);
+        assert_eq!(search.memo.get(&State { remaining: vec![1], usage: vec![1] }), Some(&2));
+    }
+
+    #[test]
+    fn internal_count_solve_checks_cost_overflow_and_short_circuit_gates() {
+        let mut overflow = singletons(2);
+        overflow.stock[0].cost = f64::MAX;
+        assert!(matches!(
+            solve_with_objective_internal(overflow, OneDOptions::default(), Objective::Count, false),
+            Err(BinPackingError::Unsupported(message))
+                if message == "total stock cost exceeds f64::MAX"
+        ));
+
+        let mut shortage = singletons(2);
+        shortage.stock[0].available = Some(1);
+        let partial = solve_with_objective_internal(
+            shortage,
+            OneDOptions::default(),
+            Objective::Count,
+            false,
+        )
+        .expect("partial arc-flow solve");
+        assert_eq!(partial.stock_count, 1);
+        assert_eq!(partial.unplaced.len(), 1);
+        assert!(partial.exact);
+
+        let non_tight = OneDProblem {
+            stock: vec![Stock1D {
+                name: "bar".into(),
+                length: 10,
+                kerf: 0,
+                trim: 0,
+                cost: 1.0,
+                available: None,
+            }],
+            demands: vec![CutDemand1D { name: "cut".into(), length: 6, quantity: 3 }],
+        };
+        let heuristic_only =
+            OneDOptions { auto_exact_max_quantity: 0, improvement_rounds: 0, ..Default::default() };
+        let solved =
+            solve_with_objective_internal(non_tight, heuristic_only, Objective::Count, false)
+                .expect("arc-flow after non-exact incumbent");
+        assert_eq!(solved.stock_count, 3);
+        assert!(solved.unplaced.is_empty());
+        assert!(solved.exact);
+        assert_eq!(solved.algorithm, "arc_flow");
+
+        let exact_short = solve_with_objective_internal(
+            singletons(2),
+            OneDOptions::default(),
+            Objective::Count,
+            false,
+        )
+        .expect("exact single-stock short-circuit");
+        assert_eq!(exact_short.stock_count, 2);
+        assert!(exact_short.unplaced.is_empty());
+        assert!(exact_short.exact);
+        assert_eq!(exact_short.algorithm, "arc_flow");
     }
 }

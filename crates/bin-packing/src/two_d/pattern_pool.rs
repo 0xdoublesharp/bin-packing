@@ -305,6 +305,8 @@ fn checked_counts(
         if (p.width, p.height) != oriented
             || p.width > sheet.width
             || p.height > sheet.height
+            || p.x >= sheet.width
+            || p.y >= sheet.height
             || u64::from(p.x) + u64::from(p.width) > u64::from(width)
             || u64::from(p.y) + u64::from(p.height) > u64::from(height)
         {
@@ -692,6 +694,8 @@ mod tests {
         assert!(checked_counts(&input, 0, &[rotated]).is_none());
         assert!(checked_counts(&input, 0, &[]).is_none());
         assert!(checked_counts(&input, 0, &[placement("2", 0, 0, 5, 10)]).is_none());
+        assert!(checked_counts(&input, 0, &[placement("0", 10, 0, 5, 10)]).is_none());
+        assert!(checked_counts(&input, 0, &[placement("1", 0, 10, 10, 5)]).is_none());
         assert!(checked_counts(&input, 0, &[placement("0", 6, 0, 5, 10)]).is_none());
         assert!(checked_counts(&input, 0, &[placement("1", 0, 6, 10, 5)]).is_none());
         input.demands[0].quantity = 1;

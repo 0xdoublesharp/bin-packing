@@ -13,6 +13,7 @@ const MAX_MOVES: usize = 64;
 #[derive(Debug, Clone)]
 struct State {
     layouts: Vec<LoadingBinLayout3D>,
+    floor_spaces: Vec<(Vec<FloorRect>, bool)>,
     remaining: Vec<usize>,
     unplaced: Vec<usize>,
     cost: f64,
@@ -22,6 +23,7 @@ impl State {
     fn new(problem: &LoadingProblem3D) -> Self {
         Self {
             layouts: Vec::new(),
+            floor_spaces: Vec::new(),
             remaining: problem.packing.problem.demands.iter().map(|d| d.quantity).collect(),
             unplaced: vec![0; problem.packing.problem.demands.len()],
             cost: 0.0,
@@ -63,13 +65,15 @@ pub(super) fn solve(
     }
     let total: usize = problem.packing.problem.demands.iter().map(|d| d.quantity).sum();
     let priorities = demand_priorities(&problem);
+    let empty_spaces = geometry::empty_floor_spaces(&problem);
     let mut best = State::new(&problem);
     let mut truncated = options.max_states == 0;
     while best.remaining.iter().any(|&count| count > 0) {
-        let (moves, omitted) = candidate_moves(&problem, &best, &priorities, options.objective);
+        let (moves, omitted) =
+            candidate_moves(&problem, &best, &empty_spaces, &priorities, options.objective);
         truncated |= omitted;
         if let Some(&movement) = moves.first() {
-            apply(&problem, &mut best, movement)?;
+            apply(&problem, &empty_spaces, &mut best, movement)?;
         } else {
             for (missing, remaining) in best.unplaced.iter_mut().zip(&mut best.remaining) {
                 *missing += *remaining;
@@ -89,17 +93,16 @@ pub(super) fn solve(
             let mut next = Vec::new();
             for state in &beam {
                 let (moves, omitted) =
-                    candidate_moves(&problem, state, &priorities, options.objective);
+                    candidate_moves(&problem, state, &empty_spaces, &priorities, options.objective);
                 truncated |= omitted || moves.len() > allowance;
                 if moves.is_empty() {
-                    let Some(demand) = state.remaining.iter().position(|&count| count > 0) else {
-                        continue;
-                    };
                     if explored == options.max_states {
                         truncated = true;
                         break 'search;
                     }
                     explored += 1;
+                    // Every state at depth < total has `total - depth >= 1` remaining items.
+                    let demand = state.remaining.iter().position(|&count| count > 0).unwrap_or(0);
                     let mut child = state.clone();
                     child.skip(demand);
                     if complete {
@@ -117,7 +120,7 @@ pub(super) fn solve(
                         }
                         explored += 1;
                         let mut child = state.clone();
-                        apply(&problem, &mut child, movement)?;
+                        apply(&problem, &empty_spaces, &mut child, movement)?;
                         if complete {
                             if compare(&problem, &child, &best, options.objective).is_lt() {
                                 best = child;
@@ -192,6 +195,10 @@ fn demand_priorities(problem: &LoadingProblem3D) -> Vec<usize> {
     priorities
 }
 
+fn normalize_cost(cost: f64) -> f64 {
+    if cost == 0.0 { 0.0 } else { cost }
+}
+
 fn compare_moves(a: &Move, b: &Move, objective: PackingObjective3D) -> Ordering {
     let rank = match objective {
         PackingObjective3D::BinCount => a
@@ -201,9 +208,9 @@ fn compare_moves(a: &Move, b: &Move, objective: PackingObjective3D) -> Ordering 
             .then_with(|| a.stack.is_none().cmp(&b.stack.is_none()))
             .then_with(|| a.priority.cmp(&b.priority))
             .then_with(|| b.capacity.cmp(&a.capacity))
-            .then_with(|| a.cost.total_cmp(&b.cost)),
-        PackingObjective3D::TotalCost => (a.cost / a.capacity.max(1) as f64)
-            .total_cmp(&(b.cost / b.capacity.max(1) as f64))
+            .then_with(|| normalize_cost(a.cost).total_cmp(&normalize_cost(b.cost))),
+        PackingObjective3D::TotalCost => normalize_cost(a.cost / a.capacity.max(1) as f64)
+            .total_cmp(&normalize_cost(b.cost / b.capacity.max(1) as f64))
             .then_with(|| a.new_source.is_some().cmp(&b.new_source.is_some()))
             .then_with(|| a.stack.is_none().cmp(&b.stack.is_none()))
             .then_with(|| a.priority.cmp(&b.priority)),
@@ -225,6 +232,7 @@ fn compare_moves(a: &Move, b: &Move, objective: PackingObjective3D) -> Ordering 
 fn candidate_moves(
     problem: &LoadingProblem3D,
     state: &State,
+    empty_spaces: &[(Vec<FloorRect>, bool)],
     priorities: &[usize],
     objective: PackingObjective3D,
 ) -> (Vec<Move>, bool) {
@@ -267,8 +275,9 @@ fn candidate_moves(
             continue;
         }
         let stacks = layout.map_or(&[][..], |layout| layout.stacks.as_slice());
-        let (free, truncated) = geometry::floor_spaces(problem, source, stacks);
-        geometry_omitted |= truncated;
+        let (free, truncated) =
+            if layout.is_some() { &state.floor_spaces[target] } else { &empty_spaces[source] };
+        geometry_omitted |= *truncated;
         for (demand, &remaining) in
             state.remaining.iter().enumerate().filter(|(_, remaining)| **remaining > 0)
         {
@@ -361,7 +370,7 @@ fn candidate_moves(
                             priority: priorities[demand],
                             capacity: capacity.min(remaining as u64).max(1),
                             residual: space.area() - rect.area(),
-                            cost: if layout.is_none() { stock.cost } else { 0.0 },
+                            cost: if layout.is_none() { normalize_cost(stock.cost) } else { 0.0 },
                         });
                     }
                 }
@@ -390,9 +399,10 @@ fn can_append(
     demand: usize,
 ) -> bool {
     let rule = item_rule(problem, demand);
-    let Some(first) = stack.items.first() else {
+    let Some((prev, rest)) = stack.items.split_last() else {
         return false;
     };
+    let first = rest.first().unwrap_or(prev);
     if item_rule(problem, first.demand_index).stackability_id != rule.stackability_id {
         return false;
     }
@@ -406,10 +416,14 @@ fn can_append(
     {
         return false;
     }
+    let prev_height = problem.packing.problem.demands[prev.demand_index].height;
     let item = &problem.packing.problem.demands[demand];
     let Some(y) = stack.height.checked_sub(rule.nesting_height) else {
         return false;
     };
+    if rule.nesting_height >= prev_height || y <= prev.y {
+        return false;
+    }
     if u64::from(y) + u64::from(item.height)
         > u64::from(problem.packing.problem.bins[source].height)
     {
@@ -435,10 +449,7 @@ fn can_append(
         above = next;
     }
     problem.unloading == UnloadingConstraint3D::None
-        || stack
-            .items
-            .last()
-            .is_none_or(|below| rule.group_id <= item_rule(problem, below.demand_index).group_id)
+        || rule.group_id <= item_rule(problem, prev.demand_index).group_id
 }
 
 fn unloading_fits(
@@ -448,6 +459,9 @@ fn unloading_fits(
     rect: FloorRect,
     demand: usize,
 ) -> bool {
+    if problem.unloading == UnloadingConstraint3D::None {
+        return true;
+    }
     let group = item_rule(problem, demand).group_id;
     stacks.iter().enumerate().filter(|(index, _)| Some(*index) != own_stack).all(|(_, stack)| {
         stack.items.iter().all(|item| {
@@ -462,15 +476,21 @@ fn unloading_fits(
     })
 }
 
-fn apply(problem: &LoadingProblem3D, state: &mut State, movement: Move) -> Result<()> {
+fn apply(
+    problem: &LoadingProblem3D,
+    empty_spaces: &[(Vec<FloorRect>, bool)],
+    state: &mut State,
+    movement: Move,
+) -> Result<()> {
     if let Some(source) = movement.new_source {
-        state.cost += problem.packing.problem.bins[source].cost;
+        state.cost += normalize_cost(problem.packing.problem.bins[source].cost);
         state.layouts.push(LoadingBinLayout3D {
             bin_index: source,
             payload: 0,
             stacks: Vec::new(),
             axle_loads: None,
         });
+        state.floor_spaces.push(empty_spaces[source].clone());
     }
     let layout = state
         .layouts
@@ -489,6 +509,11 @@ fn apply(problem: &LoadingProblem3D, state: &mut State, movement: Move) -> Resul
             .height
             .checked_sub(item_rule(problem, movement.demand).nesting_height)
             .ok_or_else(|| geometry::invalid("nested item extends below floor"))?;
+        if let Some(prev) = stack.items.last()
+            && y <= prev.y
+        {
+            return Err(geometry::invalid("nested item sits at or below supporting item"));
+        }
         stack.height = y.saturating_add(problem.packing.problem.demands[movement.demand].height);
         stack.weight = stack
             .weight
@@ -513,6 +538,11 @@ fn apply(problem: &LoadingProblem3D, state: &mut State, movement: Move) -> Resul
                 rotation: movement.rotation,
             }],
         });
+        let (spaces, truncated) = state
+            .floor_spaces
+            .get_mut(movement.target)
+            .ok_or_else(|| geometry::invalid("unknown construction bin"))?;
+        *truncated |= geometry::subtract(spaces, movement.rect);
     }
     layout.axle_loads = geometry::axle_loads(problem, layout.bin_index, Some(layout), None)
         .ok_or_else(|| geometry::invalid("construction exceeded axle or delivery-stage limits"))?;
@@ -553,10 +583,9 @@ fn compare(
             .len()
             .cmp(&b.layouts.len())
             .then_with(|| waste(problem, a).cmp(&waste(problem, b)))
-            .then_with(|| a.cost.total_cmp(&b.cost)),
-        PackingObjective3D::TotalCost => a
-            .cost
-            .total_cmp(&b.cost)
+            .then_with(|| normalize_cost(a.cost).total_cmp(&normalize_cost(b.cost))),
+        PackingObjective3D::TotalCost => normalize_cost(a.cost)
+            .total_cmp(&normalize_cost(b.cost))
             .then_with(|| a.layouts.len().cmp(&b.layouts.len()))
             .then_with(|| waste(problem, a).cmp(&waste(problem, b))),
     })
@@ -600,7 +629,7 @@ fn state_key(state: &State) -> StateKey {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        StackItemRules3D,
+        AxleLimits3D, FloorAxis3D, LoadingBinRules3D, StackItemRules3D,
         tests::{demand, problem},
     };
     use super::*;
@@ -639,18 +668,176 @@ mod tests {
             StackItemRules3D::default(),
         ];
         p.unloading = UnloadingConstraint3D::OnlyXMovements;
+        let empty_spaces = geometry::empty_floor_spaces(&p);
         let mut state = State::new(&p);
         state.remaining[0] = 0;
+        let stacks = vec![column(0), column(1)];
+        let (mut free, mut free_truncated) = empty_spaces[0].clone();
+        for stack in &stacks {
+            free_truncated |= geometry::subtract(&mut free, geometry::stack_rect(stack));
+        }
         state.layouts.push(LoadingBinLayout3D {
             bin_index: 0,
             payload: 0,
-            stacks: vec![column(0), column(1)],
+            stacks,
             axle_loads: None,
         });
-        let (moves, omitted) =
-            candidate_moves(&p, &state, &demand_priorities(&p), PackingObjective3D::BinCount);
+        state.floor_spaces.push((free, free_truncated));
+        let (moves, omitted) = candidate_moves(
+            &p,
+            &state,
+            &empty_spaces,
+            &demand_priorities(&p),
+            PackingObjective3D::BinCount,
+        );
         assert!(!omitted);
         assert_eq!(moves.len(), 1);
         assert_eq!(moves[0].stack, Some(1));
+    }
+
+    fn base_move(stack: Option<usize>) -> Move {
+        Move {
+            demand: 0,
+            target: 0,
+            new_source: None,
+            stack,
+            rect: FloorRect { x: 0, z: 0, width: 1, depth: 1 },
+            rotation: Rotation3D::Xyz,
+            priority: 0,
+            capacity: 1,
+            residual: 0,
+            cost: 0.0,
+        }
+    }
+
+    #[test]
+    fn can_append_rejects_excess_nesting_and_non_increasing_item_y() {
+        let mut p = problem(1, 10, 1, vec![demand(1, 2, 1, 1), demand(1, 4, 1, 1)]);
+        p.item_rules = vec![
+            StackItemRules3D::default(),
+            StackItemRules3D { nesting_height: 2, ..Default::default() },
+        ];
+        let mut stack = column(0);
+        stack.height = 2;
+        // `nesting_height >= prev_height` (2 >= 2).
+        assert!(!can_append(&p, 0, &stack, 1));
+        // `stack.height < nesting_height` (1 < 2).
+        stack.height = 1;
+        assert!(!can_append(&p, 0, &stack, 1));
+        // `nesting_height < prev_height` (1 < 4) but stale `stack.height` gives `y <= prev.y`.
+        p.packing.problem.demands[0].height = 4;
+        p.item_rules[1].nesting_height = 1;
+        stack.height = 3;
+        stack.items[0].y = 2;
+        assert!(!can_append(&p, 0, &stack, 1));
+    }
+
+    #[test]
+    fn apply_rejects_invalid_construction_moves_and_handles_empty_stack_base() {
+        let p = problem(2, 4, 2, vec![demand(1, 2, 1, 2)]);
+        let spaces = geometry::empty_floor_spaces(&p);
+
+        // Unknown construction bin in `layouts`.
+        let mut state = State::new(&p);
+        let err = apply(&p, &spaces, &mut state, base_move(None)).expect_err("missing bin");
+        assert!(err.to_string().contains("unknown construction bin"));
+
+        // Payload overflow.
+        let mut p_heavy = problem(2, 4, 2, vec![demand(1, 2, 1, 2)]);
+        p_heavy.packing.item_weights = vec![u64::MAX];
+        let mut state = State::new(&p_heavy);
+        state.layouts.push(LoadingBinLayout3D {
+            bin_index: 0,
+            payload: 1,
+            stacks: Vec::new(),
+            axle_loads: None,
+        });
+        let err = apply(&p_heavy, &spaces, &mut state, base_move(None)).expect_err("payload");
+        assert!(err.to_string().contains("construction payload overflow"));
+
+        // Unknown construction stack.
+        let mut state = State::new(&p);
+        state.layouts.push(LoadingBinLayout3D {
+            bin_index: 0,
+            payload: 0,
+            stacks: Vec::new(),
+            axle_loads: None,
+        });
+        let err = apply(&p, &spaces, &mut state, base_move(Some(0))).expect_err("missing stack");
+        assert!(err.to_string().contains("unknown construction stack"));
+
+        // Nesting below floor, at/below supporting item, and empty stack items base.
+        let mut p_nest = problem(2, 4, 2, vec![demand(1, 3, 1, 2)]);
+        p_nest.item_rules = vec![StackItemRules3D { nesting_height: 2, ..Default::default() }];
+        let mut state = State::new(&p_nest);
+        state.layouts.push(LoadingBinLayout3D {
+            bin_index: 0,
+            payload: 0,
+            stacks: vec![column(0)],
+            axle_loads: None,
+        });
+        let err = apply(&p_nest, &spaces, &mut state, base_move(Some(0))).expect_err("floor");
+        assert!(err.to_string().contains("nested item extends below floor"));
+
+        state.layouts[0].stacks[0].height = 3;
+        state.layouts[0].stacks[0].items[0].y = 1;
+        let err = apply(&p_nest, &spaces, &mut state, base_move(Some(0))).expect_err("support");
+        assert!(err.to_string().contains("at or below supporting item"));
+
+        state.layouts[0].stacks[0].items.clear();
+        apply(&p_nest, &spaces, &mut state, base_move(Some(0))).expect("empty stack base");
+        assert_eq!(state.layouts[0].stacks[0].items.len(), 1);
+
+        // Stack weight overflow when bin payload itself does not overflow.
+        let mut state = State::new(&p_heavy);
+        let mut stack = column(0);
+        stack.height = 2;
+        stack.weight = 1;
+        state.layouts.push(LoadingBinLayout3D {
+            bin_index: 0,
+            payload: 0,
+            stacks: vec![stack],
+            axle_loads: None,
+        });
+        let err = apply(&p_heavy, &spaces, &mut state, base_move(Some(0))).expect_err("weight");
+        assert!(err.to_string().contains("construction stack weight overflow"));
+
+        // Missing `floor_spaces` entry for an existing layout.
+        let mut state = State::new(&p);
+        state.layouts.push(LoadingBinLayout3D {
+            bin_index: 0,
+            payload: 0,
+            stacks: Vec::new(),
+            axle_loads: None,
+        });
+        let err = apply(&p, &spaces, &mut state, base_move(None)).expect_err("floor spaces");
+        assert!(err.to_string().contains("unknown construction bin"));
+
+        // Axle limit violation during construction.
+        let mut p_axle = problem(2, 4, 2, vec![demand(1, 2, 1, 1)]);
+        p_axle.packing.item_weights = vec![10];
+        p_axle.bin_rules = vec![LoadingBinRules3D {
+            axle_limits: Some(AxleLimits3D {
+                axis: FloorAxis3D::X,
+                front_position: 0,
+                rear_position: 2,
+                front_maximum: 1,
+                rear_maximum: 1,
+                front_tare: 0,
+                rear_tare: 0,
+            }),
+            ..Default::default()
+        }];
+        let axle_spaces = geometry::empty_floor_spaces(&p_axle);
+        let mut state = State::new(&p_axle);
+        state.layouts.push(LoadingBinLayout3D {
+            bin_index: 0,
+            payload: 0,
+            stacks: Vec::new(),
+            axle_loads: None,
+        });
+        state.floor_spaces.push(axle_spaces[0].clone());
+        let err = apply(&p_axle, &axle_spaces, &mut state, base_move(None)).expect_err("axles");
+        assert!(err.to_string().contains("axle or delivery-stage limits"));
     }
 }

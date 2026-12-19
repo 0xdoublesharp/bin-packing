@@ -722,8 +722,9 @@ fn preview_split(
     score.total_waste_area =
         score.total_waste_area.saturating_sub(u128::from(rect.on_sheet_area(stock)));
     // The internal cut consumes one kerf. A child on the far side of a
-    // cut needs positive dimensions, and under relief each must be at
-    // least the size of the pad. Keep the full strip first in either split.
+    // cut needs positive dimensions and must originate strictly on the
+    // physical sheet even under edge kerf relief. Keep the full strip first
+    // in either split.
     let x = rect.x.saturating_add(rect.width).saturating_add(stock.kerf);
     let y = rect.y.saturating_add(rect.height).saturating_add(stock.kerf);
     let bottom = Rect {
@@ -738,12 +739,11 @@ fn preview_split(
         width: free.x.saturating_add(free.width).saturating_sub(x),
         height: free.height,
     };
-    let min_side = if stock.edge_kerf_relief { stock.kerf.max(1) } else { 1 };
     let children = match candidate.split_axis {
         SplitAxis::Horizontal => [bottom, Rect { height: rect.height, ..right }],
         SplitAxis::Vertical => [right, Rect { width: rect.width, ..bottom }],
     }
-    .map(|r| (r.width >= min_side && r.height >= min_side).then_some(r));
+    .map(|r| (r.x < stock.width && r.y < stock.height && r.width > 0 && r.height > 0).then_some(r));
     // Replace one free rectangle with zero, one, or two live children.
     score.fragmentation = match children {
         [None, None] => score.fragmentation.saturating_sub(1),

@@ -6,6 +6,14 @@ test('finder cases reproduce from seed and exercise each dimension',()=>{
   assert.deepEqual(generate(42,15),generate(42,15));
   assert.notDeepEqual(generate(42,15),generate(43,15));
   assert.deepEqual([...new Set(generate(42,15).map(x=>x.dimension))],[1,2,3]);
+  const sample=generate(42,120);
+  const twoDRotations=new Set(sample.filter(x=>x.dimension===2).flatMap(x=>x.problem.demands.map(d=>d.can_rotate)));
+  assert.deepEqual(twoDRotations,new Set([true,false]));
+  const oneDCaps=new Set(sample.filter(x=>x.dimension===1).map(x=>x.problem.stock[0].available));
+  assert.ok(oneDCaps.has(null)&&oneDCaps.has(0),'1D cases should include both unlimited and zero-cap stock');
+  const threeDCaps=sample.filter(x=>x.dimension===3).map(x=>x.problem.bins[0].quantity);
+  assert.ok(threeDCaps.some(c=>c!==null),'3D cases should exercise finite bin caps');
+  assert.ok(threeDCaps.every(c=>c===null||c>=1),'3D bins reject zero quantity');
 });
 test('finder rejects lost demand and false rotation metadata',()=>{
   const input={dimension:2,problem:{sheets:[{name:'s',width:2,height:1}],demands:[{name:'p',width:1,height:2,quantity:1,can_rotate:true}]},options:{algorithm:'rotation_search'}};

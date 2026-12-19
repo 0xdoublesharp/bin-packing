@@ -240,7 +240,7 @@ mod tests {
 
         let mut stock = sheet(10, 10, 2);
         stock.edge_kerf_relief = true;
-        let demands = [10, 4, 3, 1]
+        let demands = [10, 5, 4]
             .into_iter()
             .map(|width| RectDemand2D {
                 name: width.to_string(),
@@ -260,9 +260,12 @@ mod tests {
         .expect("shelf packing with relief");
         assert_eq!(result.sheet_count, 1);
         assert!(result.unplaced.is_empty());
-        assert!(result.layouts[0].placements.iter().any(|p| p.x == 11));
-        assert_eq!(result.layouts[0].kerf_area, 30);
-        assert_eq!(result.total_kerf_area, 30);
+        // The 4x4 part starts on-sheet at x=7 (< 10) and overhangs by 1 to x=11.
+        // The horizontal kerf at y=4..6 is clipped to x=0..10 (area 20) and the
+        // vertical kerf at x=5..7, y=6..10 has area 8, for total kerf area 28.
+        assert!(result.layouts[0].placements.iter().any(|p| p.x == 7 && p.x + p.width == 11));
+        assert_eq!(result.layouts[0].kerf_area, 28);
+        assert_eq!(result.total_kerf_area, 28);
     }
 
     #[test]

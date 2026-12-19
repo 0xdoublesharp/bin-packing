@@ -6,6 +6,7 @@ use super::super::TwoDSolution;
 /// Limits for the optional finite grid search. Values above the documented hard
 /// maxima return an error; zero values are valid and disable eligible work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TwoDRefineOptions {
     /// Maximum expanded pieces. Default 12, hard maximum 16.
     #[serde(default = "default_max_items")]
@@ -87,4 +88,15 @@ pub struct RefinedSolution2D {
     pub solution: TwoDSolution,
     /// Search limits, work and sheet-count proof status.
     pub refinement: RefinementReport2D,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TwoDRefineOptions;
+
+    #[test]
+    fn refine_options_reject_unknown_fields() {
+        assert!(serde_json::from_str::<TwoDRefineOptions>("{}").is_ok());
+        assert!(serde_json::from_str::<TwoDRefineOptions>(r#"{"maxItems": 8}"#).is_err());
+    }
 }

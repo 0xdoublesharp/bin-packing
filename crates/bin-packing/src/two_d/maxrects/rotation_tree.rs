@@ -7,7 +7,7 @@ use std::collections::BinaryHeap;
 
 use super::{
     FreeBounds, MaxRectsStrategy, Oriented, Rect, SheetState, build_candidate, carved_free_rects,
-    compare_candidates, min_side_for,
+    compare_candidates,
 };
 use crate::two_d::{TwoDProblem, drops::usable_drop_metrics_rects, model::effective_bounds};
 
@@ -176,9 +176,7 @@ impl<'a> Tree<'a> {
         // Between two evictions a path adds at most one node per part.
         debug_assert!(next <= CACHE_NODES + 4096);
         let stock = &self.problem.sheets[0];
-        let (w, h) = effective_bounds(stock);
-        let free_rects =
-            carved_free_rects(&node.sheet.free_rects, *rect, w, h, stock.kerf, min_side_for(stock));
+        let free_rects = carved_free_rects(&node.sheet.free_rects, *rect, stock, 0);
         self.remaining = self.remaining.checked_sub(free_rects.len() + node.placed.len() + 1)?;
         let waste = node.waste.checked_sub(rect.on_sheet_area(stock))?;
         let mut placed = Vec::with_capacity(node.placed.len() + 1);

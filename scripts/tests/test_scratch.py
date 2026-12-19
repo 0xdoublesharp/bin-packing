@@ -104,6 +104,55 @@ class ScratchTests(unittest.TestCase):
                 module.setup(source, Path('/'), source / 'scratch')
             self.assertEqual(config.read_text(), '[build]\njobs = 2\n')
 
+    def test_sync_rejects_broken_source_symlinks_and_cleans_workspace_symlinks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            source = base / 'source'
+            source.mkdir()
+            subprocess.run(['git', 'init', '-q', str(source)], check=True)
+            (source / '.gitignore').write_text('.scratch.json\n.cargo/config.toml\n')
+            (source / 'kept.txt').write_text('hello')
+            (source / 'gone.txt').write_text('remove me')
+            spec = importlib.util.spec_from_file_location('scratch', SCRIPT)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            volume, root = module.select_storage(source, directory=base / 'builds')
+            module.setup(source, volume, root)
+            workspace = module.sync_sources(source, root)
+            # Replace destination and soon-to-be-stale files with broken symlinks.
+            (workspace / 'kept.txt').unlink()
+            (workspace / 'kept.txt').symlink_to(workspace / 'does-not-exist')
+            (workspace / 'gone.txt').unlink()
+            (workspace / 'gone.txt').symlink_to(workspace / 'also-missing')
+            (source / 'gone.txt').unlink()
+            module.sync_sources(source, root)
+            self.assertFalse((workspace / 'kept.txt').is_symlink())
+            self.assertEqual((workspace / 'kept.txt').read_text(), 'hello')
+            self.assertFalse((workspace / 'gone.txt').is_symlink())
+            self.assertFalse((workspace / 'gone.txt').exists())
+            # A broken symlink in source must still be rejected rather than silently skipped.
+            (source / 'broken.txt').symlink_to(source / 'missing-target')
+            with self.assertRaisesRegex(ValueError, 'Source symlinks'):
+                module.sync_sources(source, root)
+
+    def test_package_command_does_not_reenter_scratch_when_active(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / 'source'
+            (source / 'scripts').mkdir(parents=True)
+            package = source / 'bindings/node'
+            package.mkdir(parents=True)
+            (source / 'scripts/package-command.cjs').write_bytes(
+                (SCRIPT.parent / 'package-command.cjs').read_bytes())
+            (source / '.scratch.json').write_text('{}')
+            env = dict(os.environ, BIN_PACKING_SCRATCH_ACTIVE='1',
+                       BIN_PACKING_SOURCE=str(source.resolve()),
+                       BIN_PACKING_PYTHON='/nonexistent/python3')
+            subprocess.run(
+                ['node', str(source / 'scripts/package-command.cjs'), 'node', '-e',
+                 'require("node:fs").writeFileSync("ran", "direct")'],
+                cwd=package, env=env, check=True)
+            self.assertEqual((package / 'ran').read_text(), 'direct')
+
 
 if __name__ == '__main__':
     unittest.main()

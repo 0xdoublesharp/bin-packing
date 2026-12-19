@@ -4,7 +4,7 @@
 
 use super::{
     ItemInstance2D, Placement2D, RectDemand2D, Sheet2D, SolverMetrics2D, TwoDOptions, TwoDProblem,
-    TwoDSolution, model::effective_bounds,
+    TwoDSolution,
 };
 use crate::Result;
 
@@ -123,6 +123,43 @@ impl Bands {
     }
 }
 
+// Padded axis limit for a trailing piece of physical length `side`.
+// Under edge kerf relief, the trailing piece may extend up to `kerf` past the
+// physical edge provided its origin stays strictly on the sheet (`< length`).
+fn axis_limit(length: u32, side: u32, kerf: u32, relief: bool) -> u64 {
+    u64::from(length)
+        + u64::from(kerf)
+        + if relief { u64::from(kerf.min(side.saturating_sub(1))) } else { 0 }
+}
+
+// Maximize band reward across two band depths `d0 <= d1`, ensuring the last
+// placed band respects both the effective bound and the on-sheet origin check.
+fn band_counts(
+    length: u32,
+    [d0, d1]: [u32; 2],
+    [u0, u1]: [u64; 2],
+    kerf: u32,
+    relief: bool,
+) -> [u64; 2] {
+    debug_assert!(d0 <= d1);
+    let p0 = u64::from(d0) + u64::from(kerf);
+    let p1 = u64::from(d1) + u64::from(kerf);
+    let limit0 = axis_limit(length, d0, kerf, relief);
+    let limit1 = axis_limit(length, d1, kerf, relief);
+    if limit0 == limit1 {
+        return pair(limit0, [p0, p1], [u0, u1]);
+    }
+    let mut best = [limit0 / p0, 0];
+    if limit1 >= p1 {
+        let [x, y] = pair(limit1 - p1, [p0, p1], [u0, u1]);
+        let with1 = [x, y + 1];
+        if u0 * with1[0] + u1 * with1[1] > u0 * best[0] + u1 * best[1] {
+            best = with1;
+        }
+    }
+    best
+}
+
 fn plan(sheet: &Sheet2D, demand: &RectDemand2D) -> Option<(Bands, u64)> {
     let item = ItemInstance2D {
         name: String::new(),
@@ -132,45 +169,60 @@ fn plan(sheet: &Sheet2D, demand: &RectDemand2D) -> Option<(Bands, u64)> {
         fixed_rotation: None,
     };
     let mut orientations = item.orientations_on(sheet);
-    let (w, h, first_rotated) = orientations.next()?;
+    let (w0, h0, rot0) = orientations.next()?;
+    let k = sheet.kerf;
+    let relief = sheet.edge_kerf_relief;
     // Inflate both the effective sheet and every item by one trailing
     // kerf. Disjoint inflated rectangles enforce the required axis gap.
-    let pad = |length| u64::from(length) + u64::from(sheet.kerf);
-    let (width, height) = effective_bounds(sheet);
-    let (width, height, w, h) = (pad(width), pad(height), pad(w), pad(h));
-    if orientations.next().is_none() {
+    let pad = |length| u64::from(length) + u64::from(k);
+    let Some((w1, h1, rot1)) = orientations.next() else {
         // With fixed orientation both chain lengths are exact multiples.
         let grid = Bands {
             transpose: false,
-            first_rotated,
-            per_band: [width / w, 0],
-            counts: [height / h, 0],
+            first_rotated: rot0,
+            per_band: [axis_limit(sheet.width, w0, k, relief) / pad(w0), 0],
+            counts: [axis_limit(sheet.height, h0, k, relief) / pad(h0), 0],
         };
         let capacity = grid.capacity();
         return Some((grid, capacity));
-    }
-    let x = projection(width, [w, h]);
-    let y = projection(height, [w, h]);
-    let mut upper = x * y / (w * h);
-    let rows = [width / w, width / h];
+    };
+    let max_side = w0.max(h0);
+    let (pw, ph) = (pad(w0), pad(h0));
+    let x = projection(axis_limit(sheet.width, max_side, k, relief), [pw, ph]);
+    let y = projection(axis_limit(sheet.height, max_side, k, relief), [pw, ph]);
+    let mut upper = x * y / (pw * ph);
+    let (row_a, row_b) =
+        if h0 <= h1 { ((w0, h0, rot0), (w1, h1, rot1)) } else { ((w1, h1, rot1), (w0, h0, rot0)) };
+    let rows = [
+        axis_limit(sheet.width, row_a.0, k, relief) / pad(row_a.0),
+        axis_limit(sheet.width, row_b.0, k, relief) / pad(row_b.0),
+    ];
     let mut best = Bands {
         transpose: false,
-        first_rotated,
+        first_rotated: row_a.2,
         per_band: rows,
-        counts: pair(height, [h, w], rows),
+        counts: band_counts(sheet.height, [row_a.1, row_b.1], rows, k, relief),
     };
     if best.capacity() < upper {
         // The two periods can charge the same empty cells.
-        let waste = residue_waste(x, y, w).max(residue_waste(x, y, h));
-        upper = (x * y - waste) / (w * h);
+        let waste = residue_waste(x, y, pw).max(residue_waste(x, y, ph));
+        upper = (x * y - waste) / (pw * ph);
     }
     if best.capacity() < upper {
-        let columns = [height / h, height / w];
+        let (col_a, col_b) = if w0 <= w1 {
+            ((w0, h0, rot0), (w1, h1, rot1))
+        } else {
+            ((w1, h1, rot1), (w0, h0, rot0))
+        };
+        let columns = [
+            axis_limit(sheet.height, col_a.1, k, relief) / pad(col_a.1),
+            axis_limit(sheet.height, col_b.1, k, relief) / pad(col_b.1),
+        ];
         let vertical = Bands {
             transpose: true,
-            first_rotated,
+            first_rotated: col_a.2,
             per_band: columns,
-            counts: pair(width, [w, h], columns),
+            counts: band_counts(sheet.width, [col_a.0, col_b.0], columns, k, relief),
         };
         if vertical.capacity() > best.capacity() {
             best = vertical;
@@ -421,8 +473,10 @@ mod tests {
             if dx > width || dy > height {
                 continue;
             }
-            for x in 0..=width + relief - dx {
-                for y in 0..=height + relief - dy {
+            let max_x = (width - 1).min(width + relief - dx);
+            let max_y = (height - 1).min(height + relief - dy);
+            for x in 0..=max_x {
+                for y in 0..=max_y {
                     choices.push((x, y, x + dx, y + dy));
                 }
             }

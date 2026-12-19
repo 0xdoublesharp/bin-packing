@@ -62,12 +62,9 @@ pub fn solve_3d(problem: ThreeDProblem, options: ThreeDOptions) -> Result<ThreeD
     let mut solution = solve_3d_core(&problem, &options)?;
 
     if problem.bins.iter().any(|bin| bin.quantity.is_some()) {
-        let required_counts = estimate_required_bin_counts(&problem, &options)?;
+        let (required_counts, note) = estimate_required_bin_counts(&problem, &options, &solution);
         set_bin_requirements(&mut solution, &problem.bins, &required_counts);
-        solution
-            .metrics
-            .notes
-            .push("bin requirements estimated from a relaxed-inventory auto solve".to_string());
+        solution.metrics.notes.push(note);
     }
 
     Ok(solution)
@@ -93,10 +90,16 @@ pub fn solve_3d(problem: ThreeDProblem, options: ThreeDOptions) -> Result<ThreeD
 /// Returns the same validation, feasibility, and algorithm errors as [`solve_3d`].
 pub fn solve_3d_repaired(problem: ThreeDProblem, options: ThreeDOptions) -> Result<ThreeDSolution> {
     let initial = solve_3d(problem.clone(), options.clone())?;
-    let required_counts: Vec<_> =
+    if problem.bins.len() == 1 && initial.unplaced.is_empty() && initial.exact {
+        return Ok(initial);
+    }
+    let mut required_counts: Vec<_> =
         initial.bin_requirements.iter().map(|requirement| requirement.required_quantity).collect();
     let mut repaired = local_search::repair_target_bins(initial, &problem, &options);
     if !required_counts.is_empty() {
+        if problem.bins.len() == 1 && repaired.unplaced.is_empty() {
+            required_counts[0] = required_counts[0].min(repaired.bin_count);
+        }
         set_bin_requirements(&mut repaired, &problem.bins, &required_counts);
     }
     Ok(repaired)
@@ -173,15 +176,33 @@ fn solve_3d_core(problem: &ThreeDProblem, options: &ThreeDOptions) -> Result<Thr
 fn estimate_required_bin_counts(
     problem: &ThreeDProblem,
     options: &ThreeDOptions,
-) -> Result<Vec<usize>> {
+    solution: &ThreeDSolution,
+) -> (Vec<usize>, String) {
+    if problem.bins.len() == 1 && solution.unplaced.is_empty() && solution.exact {
+        return (
+            vec![solution.bin_count],
+            "bin requirements certified from exact single-stock solution".to_string(),
+        );
+    }
+
     let mut relaxed_problem = problem.clone();
     for bin in &mut relaxed_problem.bins {
         bin.quantity = None;
     }
 
     let relaxed_options = ThreeDOptions { algorithm: ThreeDAlgorithm::Auto, ..options.clone() };
-    let relaxed_solution = solve_3d_core(&relaxed_problem, &relaxed_options)?;
-    Ok(count_layouts_by_bin(&relaxed_problem.bins, &relaxed_solution.layouts))
+    match solve_3d_core(&relaxed_problem, &relaxed_options) {
+        Ok(relaxed_solution) => (
+            count_layouts_by_bin(&relaxed_problem.bins, &relaxed_solution.layouts),
+            "bin requirements estimated from a relaxed-inventory auto solve".to_string(),
+        ),
+        Err(err) => (
+            count_layouts_by_bin(&problem.bins, &solution.layouts),
+            format!(
+                "bin requirements fell back to used counts after relaxed-inventory auto solve was unsupported: {err}"
+            ),
+        ),
+    }
 }
 
 fn set_bin_requirements(solution: &mut ThreeDSolution, bins: &[Bin3D], required_counts: &[usize]) {
@@ -226,4 +247,107 @@ fn count_layouts_by_bin(bins: &[Bin3D], layouts: &[BinLayout3D]) -> Vec<usize> {
         }
     }
     counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capped_solve_falls_back_when_relaxed_requirement_estimate_is_unsupported() {
+        let problem = ThreeDProblem {
+            bins: vec![Bin3D {
+                name: "max_cost".into(),
+                width: 2,
+                height: 2,
+                depth: 2,
+                cost: f64::MAX,
+                quantity: Some(1),
+            }],
+            demands: vec![BoxDemand3D {
+                name: "cube".into(),
+                width: 2,
+                height: 2,
+                depth: 2,
+                quantity: 2,
+                allowed_rotations: RotationMask3D::XYZ,
+            }],
+        };
+        let solution = solve_3d(problem, ThreeDOptions::default())
+            .expect("capped solve should succeed even when relaxed auto overflows cost");
+        assert_eq!(solution.bin_count, 1);
+        assert_eq!(solution.unplaced.len(), 1);
+        assert_eq!(solution.bin_requirements.len(), 1);
+        assert_eq!(solution.bin_requirements[0].used_quantity, 1);
+        assert_eq!(solution.bin_requirements[0].required_quantity, 1);
+        assert!(
+            solution.metrics.notes.iter().any(|note| note.contains("fell back to used counts"))
+        );
+    }
+
+    #[test]
+    fn exact_single_stock_solve_short_circuits_requirements_and_repair() {
+        let problem = ThreeDProblem {
+            bins: vec![Bin3D {
+                name: "stock".into(),
+                width: 4,
+                height: 4,
+                depth: 4,
+                cost: 1.0,
+                quantity: Some(4),
+            }],
+            demands: vec![BoxDemand3D {
+                name: "cube".into(),
+                width: 2,
+                height: 2,
+                depth: 2,
+                quantity: 16,
+                allowed_rotations: RotationMask3D::XYZ,
+            }],
+        };
+        let solution = solve_3d_repaired(problem, ThreeDOptions::default()).expect("exact solve");
+        assert!(solution.exact);
+        assert_eq!(solution.bin_count, 2);
+        assert!(solution.unplaced.is_empty());
+        assert_eq!(solution.bin_requirements[0].required_quantity, 2);
+        assert!(solution.metrics.notes.iter().any(|note| note.contains("certified from exact")));
+        assert!(!solution.metrics.notes.iter().any(|note| note.contains("joint_repair:")));
+    }
+
+    #[test]
+    fn repaired_single_stock_reconciles_required_quantity_with_used_quantity() {
+        let problem = ThreeDProblem {
+            bins: vec![Bin3D {
+                name: "strip".into(),
+                width: 10,
+                height: 1,
+                depth: 1,
+                cost: 1.0,
+                quantity: Some(4),
+            }],
+            demands: [6, 5, 3, 2]
+                .into_iter()
+                .map(|width| BoxDemand3D {
+                    name: format!("b{width}"),
+                    width,
+                    height: 1,
+                    depth: 1,
+                    quantity: if width == 2 { 3 } else { 1 },
+                    allowed_rotations: RotationMask3D::XYZ,
+                })
+                .collect(),
+        };
+        let options = ThreeDOptions {
+            algorithm: ThreeDAlgorithm::FirstFitDecreasingVolume,
+            multistart_runs: 4,
+            improvement_rounds: 8,
+            seed: Some(7),
+            ..ThreeDOptions::default()
+        };
+        let repaired = solve_3d_repaired(problem, options).expect("repaired");
+        assert!(repaired.unplaced.is_empty());
+        assert_eq!(repaired.bin_count, 2);
+        assert_eq!(repaired.bin_requirements[0].used_quantity, 2);
+        assert!(repaired.bin_requirements[0].required_quantity <= 2);
+    }
 }

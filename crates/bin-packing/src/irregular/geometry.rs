@@ -445,6 +445,120 @@ mod intersection_tests {
         let quarter =
             arc(point(1.0, 0.0), point(0.0, 1.0), point(0.0, 0.0), false).expect("quarter arc");
         assert_eq!(primitive_intersections(line, quarter), vec![point(1.0, 0.0)]);
+        let infinite = Primitive::Line(point(f64::INFINITY, 0.0), point(0.0, 0.0));
+        assert!(primitive_intersections(infinite, unit).is_empty());
+    }
+
+    #[test]
+    fn tangent_helpers_reject_non_endpoints_and_degenerate_arcs() {
+        let origin = point(0.0, 0.0);
+        let seg = Primitive::Line(origin, point(1.0, 0.0));
+        let quarter = arc(point(1.0, 0.0), point(0.0, 1.0), origin, false).expect("quarter arc");
+        let zero_arc =
+            Primitive::Arc(CircularArc { start: origin, end: origin, center: origin, delta: 1.0 });
+        assert!(seg.tangent_away_from(point(0.5, 0.0)).is_none());
+        assert!(zero_arc.tangent_away_from(origin).is_none());
+        assert!(quarter.tangent_away_from(point(0.0, 2.0)).is_none());
+        assert!(!smooth_tangent(seg, quarter, point(0.5, 0.5)));
+        assert!(!smooth_tangent(seg, quarter, origin));
+        assert!(!smooth_tangent(quarter, seg, point(0.0, 1.0)));
+    }
+
+    #[test]
+    fn curved_topology_checks_separated_rings_concave_components_and_quantization_loss() {
+        let rect = |x0, y0, x1, y1| Contour2D::Polygon {
+            vertices: vec![point(x0, y0), point(x1, y0), point(x1, y1), point(x0, y1)],
+        };
+        let two_holes = Shape2D {
+            components: vec![super::super::Polygon2D {
+                exterior: Contour2D::Circle { center: point(0.0, 0.0), radius: 10.0 },
+                holes: vec![rect(-5.0, -1.0, -4.0, 1.0), rect(4.0, -1.0, 5.0, 1.0)],
+            }],
+        };
+        assert!(prepare_shape(&two_holes, &IrregularOptions::default(), Role::Item).is_ok());
+
+        let elbow = super::super::Polygon2D {
+            exterior: Contour2D::Polygon {
+                vertices: [(0.0, 0.0), (4.0, 0.0), (4.0, 1.0), (1.0, 1.0), (1.0, 4.0), (0.0, 4.0)]
+                    .map(|(x, y)| point(x, y))
+                    .to_vec(),
+            },
+            holes: Vec::new(),
+        };
+        let nested_circle = super::super::Polygon2D {
+            exterior: Contour2D::Circle { center: point(3.0, 3.0), radius: 1.0 },
+            holes: Vec::new(),
+        };
+        let concave_pair = Shape2D { components: vec![elbow, nested_circle] };
+        assert!(prepare_shape(&concave_pair, &IrregularOptions::default(), Role::Item).is_ok());
+
+        let dropped_component = Shape2D {
+            components: vec![
+                super::super::Polygon2D {
+                    exterior: Contour2D::Circle { center: point(-600_000.0, 0.0), radius: 10.0 },
+                    holes: Vec::new(),
+                },
+                super::super::Polygon2D {
+                    exterior: rect(600_000.0, 0.0, 600_000.000_1, 0.000_1),
+                    holes: Vec::new(),
+                },
+            ],
+        };
+        assert_constraint(
+            prepare_shape(
+                &dropped_component,
+                &IrregularOptions { curve_tolerance: 0.2, ..Default::default() },
+                Role::Item,
+            ),
+            "curve_tolerance",
+            "conservative envelope dropped or merged components",
+        );
+
+        let dropped_hole = Shape2D {
+            components: vec![super::super::Polygon2D {
+                exterior: Contour2D::Circle { center: point(0.0, 0.0), radius: 600_000.0 },
+                holes: vec![rect(0.0, 0.0, 0.000_1, 0.000_1)],
+            }],
+        };
+        assert_constraint(
+            prepare_shape(
+                &dropped_hole,
+                &IrregularOptions { curve_tolerance: 5.0, ..Default::default() },
+                Role::Bin,
+            ),
+            "curve_tolerance",
+            "conservative bin envelope expanded past source boundary or hole",
+        );
+    }
+
+    #[test]
+    fn overlaps_falls_back_to_topology_when_second_polygon_is_detailed() {
+        let triangle = Shape2D {
+            components: vec![super::super::Polygon2D {
+                exterior: Contour2D::Polygon {
+                    vertices: vec![point(0.0, 0.0), point(2.0, 0.0), point(0.0, 2.0)],
+                },
+                holes: Vec::new(),
+            }],
+        };
+        let detailed = Shape2D {
+            components: vec![super::super::Polygon2D {
+                exterior: Contour2D::Polygon {
+                    vertices: (0..40)
+                        .map(|i| {
+                            let (sin, cos) = (TAU * f64::from(i) / 40.0).sin_cos();
+                            point(0.5 + 0.5 * cos, 0.5 + 0.5 * sin)
+                        })
+                        .collect(),
+                },
+                holes: Vec::new(),
+            }],
+        };
+        let a = prepare_shape(&triangle, &IrregularOptions::default(), Role::Item).expect("tri");
+        let b = prepare_shape(&detailed, &IrregularOptions::default(), Role::Item).expect("40-gon");
+        assert!(overlaps(&a, &b, 0.0));
+        let shifted = transform(&b, 0.0, false, 1.3, 1.3);
+        assert!(!overlaps(&a, &shifted, 0.0));
     }
 }
 
@@ -495,6 +609,71 @@ impl Primitive {
             Self::Line(start, end) | Self::Arc(CircularArc { start, end, .. }) => (start, end),
         }
     }
+
+    fn tangent_away_from(self, point: Point2D) -> Option<(f64, f64)> {
+        match self {
+            Self::Line(a, b) => {
+                let other = if point == a {
+                    b
+                } else if point == b {
+                    a
+                } else {
+                    return None;
+                };
+                let dx = other.x - point.x;
+                let dy = other.y - point.y;
+                let len = dx.hypot(dy);
+                (len > 0.0).then(|| (dx / len, dy / len))
+            }
+            Self::Arc(CircularArc { start, end, center, delta }) => {
+                let (rx, ry) = (point.x - center.x, point.y - center.y);
+                let len = rx.hypot(ry);
+                if len == 0.0 {
+                    return None;
+                }
+                let (nx, ny) = (rx / len, ry / len);
+                let dir = if point == start {
+                    delta.signum()
+                } else if point == end {
+                    -delta.signum()
+                } else {
+                    return None;
+                };
+                Some((-ny * dir, nx * dir))
+            }
+        }
+    }
+
+    fn padded_bounds(self) -> (f64, f64, f64, f64) {
+        let (start, end) = self.endpoints();
+        let mut min_x = start.x.min(end.x);
+        let mut min_y = start.y.min(end.y);
+        let mut max_x = start.x.max(end.x);
+        let mut max_y = start.y.max(end.y);
+        let pad = match self {
+            Self::Line(_, _) => 1e-9,
+            Self::Arc(curved) => {
+                let radius = distance(curved.start, curved.center);
+                for (angle, dx, dy) in [
+                    (0.0, 1.0, 0.0),
+                    (std::f64::consts::FRAC_PI_2, 0.0, 1.0),
+                    (std::f64::consts::PI, -1.0, 0.0),
+                    (3.0 * std::f64::consts::FRAC_PI_2, 0.0, -1.0),
+                ] {
+                    if curved.contains_angle(angle) {
+                        let ex = curved.center.x + dx * radius;
+                        let ey = curved.center.y + dy * radius;
+                        min_x = min_x.min(ex);
+                        min_y = min_y.min(ey);
+                        max_x = max_x.max(ex);
+                        max_y = max_y.max(ey);
+                    }
+                }
+                1e-6 * radius.max(1.0)
+            }
+        };
+        (min_x - pad, min_y - pad, max_x + pad, max_y + pad)
+    }
 }
 
 impl CircularArc {
@@ -529,8 +708,31 @@ fn distance(a: Point2D, b: Point2D) -> f64 {
     (a.x - b.x).hypot(a.y - b.y)
 }
 
-fn close(a: Point2D, b: Point2D) -> bool {
-    distance(a, b) <= 1e-9
+fn smooth_tangent(first: Primitive, second: Primitive, point: Point2D) -> bool {
+    if matches!((first, second), (Primitive::Line(_, _), Primitive::Line(_, _))) {
+        return false;
+    }
+    let (Some(u1), Some(u2)) = (first.tangent_away_from(point), second.tangent_away_from(point))
+    else {
+        return false;
+    };
+    let dot = u1.0 * u2.0 + u1.1 * u2.1;
+    let cross = (u1.0 * u2.1 - u1.1 * u2.0).abs();
+    dot < -0.999_999 && cross <= 1e-6
+}
+
+fn endpoint_tol(first: Primitive, second: Primitive, point: Point2D) -> f64 {
+    if !smooth_tangent(first, second, point) {
+        return 1e-9;
+    }
+    let radius = |prim| match prim {
+        Primitive::Line(_, _) => 0.0f64,
+        Primitive::Arc(a) => distance(a.start, a.center),
+    };
+    let r = radius(first).max(radius(second)).max(1.0);
+    let scale = point.x.abs().max(point.y.abs()).max(r);
+    // Tangent root splitting scales as sqrt(r * coord_eps).
+    (32.0 * (f64::EPSILON * r * scale).sqrt()).max(1e-9)
 }
 
 fn arc(start: Point2D, end: Point2D, center: Point2D, clockwise: bool) -> Result<Primitive> {
@@ -598,22 +800,40 @@ fn line_arc_intersections(start: Point2D, end: Point2D, curved: CircularArc) -> 
     let CircularArc { start: arc_start, center, .. } = curved;
     let dx = end.x - start.x;
     let dy = end.y - start.y;
+    let len = dx.hypot(dy);
+    if len == 0.0 || !len.is_finite() {
+        return Vec::new();
+    }
+    let ux = dx / len;
+    let uy = dy / len;
     let x = start.x - center.x;
     let y = start.y - center.y;
     let radius = distance(arc_start, center);
-    let a = dx * dx + dy * dy;
-    let b = 2.0 * (x * dx + y * dy);
-    let c = x * x + y * y - radius * radius;
-    let discriminant = b * b - 4.0 * a * c;
-    if discriminant < 0.0 || a == 0.0 {
+    // Project the arc center onto the line before computing the chord half-length
+    // so distant line endpoints do not suffer catastrophic x^2 + y^2 - r^2 cancellation.
+    let s_closest = -(x * ux + y * uy);
+    let cx = x + s_closest * ux;
+    let cy = y + s_closest * uy;
+    let d2 = cx * cx + cy * cy;
+    let half_chord_sq = radius * radius - d2;
+    let tol = 16.0 * f64::EPSILON * radius * radius;
+    if half_chord_sq < -tol {
         return Vec::new();
     }
-    let root = discriminant.sqrt();
-    [(-b - root) / (2.0 * a), (-b + root) / (2.0 * a)]
+    let half_chord = half_chord_sq.max(0.0).sqrt();
+    let offsets = if half_chord == 0.0 { [0.0, 0.0] } else { [-half_chord, half_chord] };
+    let count = if half_chord == 0.0 { 1 } else { 2 };
+    offsets
         .into_iter()
-        .filter(|&t| (0.0..=1.0).contains(&t))
-        .map(|t| Point2D { x: start.x + t * dx, y: start.y + t * dy })
-        .filter(|p| curved.contains_angle((p.y - center.y).atan2(p.x - center.x)))
+        .take(count)
+        .filter(|&delta| (0.0..=len).contains(&(s_closest + delta)))
+        .filter_map(|delta| {
+            let rx = cx + delta * ux;
+            let ry = cy + delta * uy;
+            curved
+                .contains_angle(ry.atan2(rx))
+                .then_some(Point2D { x: center.x + rx, y: center.y + ry })
+        })
         .collect()
 }
 
@@ -664,10 +884,11 @@ fn primitive_intersections(first: Primitive, second: Primitive) -> Vec<Point2D> 
                 return Vec::new();
             }
             let along = (r1 * r1 - r2 * r2 + separation * separation) / (2.0 * separation);
-            let h2 = r1 * r1 - along * along;
-            if h2 < -1e-9 * r1.max(1.0) {
-                return Vec::new();
-            }
+            let h2 = ((r1 + r2 + separation)
+                * (r1 + r2 - separation)
+                * (r1 + separation - r2)
+                * (r2 + separation - r1))
+                / (4.0 * separation * separation);
             let height = h2.max(0.0).sqrt();
             let ux = (c2.x - c1.x) / separation;
             let uy = (c2.y - c1.y) / separation;
@@ -686,11 +907,18 @@ fn primitive_intersections(first: Primitive, second: Primitive) -> Vec<Point2D> 
     }
 }
 
-// O(S²) analytic contour validation for S original line/arc segments. Adjacent
-// segments may meet at their shared endpoints but may not cross elsewhere.
+// O(S²) analytic contour validation for S original line/arc segments with an
+// AABB precheck. Adjacent segments may meet at their shared endpoints but may
+// not cross elsewhere.
 fn validate_primitives(primitives: &[Primitive]) -> Result<()> {
+    let boxes: Vec<_> = primitives.iter().map(|p| p.padded_bounds()).collect();
     for (index, &first) in primitives.iter().enumerate() {
+        let a_box = boxes[index];
         for (other_index, &second) in primitives.iter().enumerate().skip(index + 1) {
+            let b_box = boxes[other_index];
+            if a_box.2 < b_box.0 || b_box.2 < a_box.0 || a_box.3 < b_box.1 || b_box.3 < a_box.1 {
+                continue;
+            }
             let mut intersections = primitive_intersections(first, second);
             if intersections.is_empty() {
                 continue;
@@ -704,15 +932,18 @@ fn validate_primitives(primitives: &[Primitive]) -> Result<()> {
             shared.dedup();
             intersections.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
             intersections.dedup();
-            if intersections.len() > shared.len() {
+            let has_smooth =
+                neighboring && shared.iter().any(|&p| smooth_tangent(first, second, p));
+            if !has_smooth && intersections.len() > shared.len() {
                 return Err(constraint(
                     "shape",
                     "contour segments cross beyond their shared endpoints",
                 ));
             }
             for point in intersections {
-                let common_endpoint = [a, b].iter().any(|&first| {
-                    close(point, first) && [c, d].iter().any(|&second| close(first, second))
+                let common_endpoint = shared.iter().any(|&p| {
+                    let tol = if neighboring { endpoint_tol(first, second, p) } else { 1e-9 };
+                    distance(point, p) <= tol
                 });
                 if !neighboring || !common_endpoint {
                     return Err(constraint("shape", "contour segments self-intersect or overlap"));
@@ -762,6 +993,12 @@ fn flatten(
             }
             let start = Point2D { x: center.x + radius, y: center.y };
             checked_point(start)?;
+            if start == *center {
+                return Err(constraint(
+                    "circle.radius",
+                    "radius is below coordinate precision at this center",
+                ));
+            }
             (vec![arc(start, start, *center, false)?], true)
         }
         Contour2D::Curve { start, segments } => {
@@ -848,7 +1085,7 @@ fn flatten(
             return Err(constraint("shape", "contour approximation exceeds 2048 vertices"));
         }
     }
-    if points.len() < 3 || !area.is_finite() || area.abs() <= 1e-14 {
+    if points.len() < 3 || area.abs() <= 1e-14 {
         return Err(constraint("shape", "contour area is degenerate"));
     }
     for &point in &points {
@@ -878,6 +1115,42 @@ pub(super) fn boundary(geometry: &MultiPolygon<f64>) -> MultiLineString<f64> {
             })
             .collect(),
     )
+}
+
+pub(super) fn ring_bounds(ring: &LineString<f64>) -> Rect<f64> {
+    let (mut min_x, mut min_y, mut max_x, mut max_y) =
+        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for p in &ring.0 {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    Rect::new((min_x, min_y), (max_x, max_y))
+}
+
+fn check_curve_scale(bounds: Rect<f64>, tolerance: f64) -> Result<()> {
+    let span = bounds.width().max(bounds.height());
+    let magnitude = bounds
+        .min()
+        .x
+        .abs()
+        .max(bounds.min().y.abs())
+        .max(bounds.max().x.abs())
+        .max(bounds.max().y.abs());
+    if tolerance < (span * 1e-7).max(magnitude * 1e-9).max(1e-8) {
+        return Err(constraint(
+            "curve_tolerance",
+            "too small for the coordinate scale; rescale or increase tolerance",
+        ));
+    }
+    Ok(())
+}
+
+fn rects_clear_by(a: Rect<f64>, b: Rect<f64>, threshold: f64) -> bool {
+    let dx = (a.min().x - b.max().x).max(b.min().x - a.max().x).max(0.0);
+    let dy = (a.min().y - b.max().y).max(b.min().y - a.max().y).max(0.0);
+    dx.hypot(dy) > threshold * (1.0 + 1e-12)
 }
 
 /// Validate the geometry returned by the offset operation before using
@@ -938,41 +1211,8 @@ pub(super) fn prepare_shape(
         {
             return Err(constraint("shape", "holes must be strictly inside their exterior"));
         }
-        if area <= 0.0 || !area.is_finite() {
+        if area <= 0.0 {
             return Err(constraint("shape", "holes must leave positive material area"));
-        }
-        if component_curved {
-            let bounds = polygon
-                .bounding_rect()
-                .ok_or_else(|| constraint("shape", "missing shape bounds"))?;
-            let span = bounds.width().max(bounds.height());
-            let magnitude = bounds
-                .min()
-                .x
-                .abs()
-                .max(bounds.min().y.abs())
-                .max(bounds.max().x.abs())
-                .max(bounds.max().y.abs());
-            if options.curve_tolerance < (span * 1e-7).max(magnitude * 1e-9).max(1e-8) {
-                return Err(constraint(
-                    "curve_tolerance",
-                    "too small for the coordinate scale; rescale or increase tolerance",
-                ));
-            }
-            // When curves are near another ring, chord topology alone cannot
-            // certify the source hole. Reject the uncertain input before offsetting.
-            let rings: Vec<_> =
-                std::iter::once(polygon.exterior()).chain(polygon.interiors()).collect();
-            for (index, first) in rings.iter().enumerate() {
-                for second in rings.iter().skip(index + 1) {
-                    if Euclidean.distance(*first, *second) <= 4.0 * options.curve_tolerance {
-                        return Err(constraint(
-                            "curve_tolerance",
-                            "curved ring separation is uncertain at this tolerance",
-                        ));
-                    }
-                }
-            }
         }
         curved |= component_curved;
         material_area += area;
@@ -983,11 +1223,45 @@ pub(super) fn prepare_shape(
         .check_validation()
         .map_err(|error| constraint("shape.components", error.to_string()))?;
     if curved {
+        let comp_bounds: Vec<_> = original.0.iter().map(|p| ring_bounds(p.exterior())).collect();
+        let (mut min_x, mut min_y, mut max_x, mut max_y) =
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for b in &comp_bounds {
+            min_x = min_x.min(b.min().x);
+            min_y = min_y.min(b.min().y);
+            max_x = max_x.max(b.max().x);
+            max_y = max_y.max(b.max().y);
+        }
+        check_curve_scale(Rect::new((min_x, min_y), (max_x, max_y)), options.curve_tolerance)?;
+        let threshold = 4.0 * options.curve_tolerance;
+        // When any component is curved, the whole MultiPolygon is offset through
+        // the integer buffer engine; verify ring separation on every component.
+        for polygon in &original.0 {
+            let rings: Vec<_> =
+                std::iter::once(polygon.exterior()).chain(polygon.interiors()).collect();
+            let bounds: Vec<_> = rings.iter().map(|ring| ring_bounds(ring)).collect();
+            for (index, first) in rings.iter().enumerate() {
+                for (other_index, second) in rings.iter().enumerate().skip(index + 1) {
+                    if rects_clear_by(bounds[index], bounds[other_index], threshold) {
+                        continue;
+                    }
+                    if Euclidean.distance(*first, *second) <= threshold {
+                        return Err(constraint(
+                            "curve_tolerance",
+                            "curved ring separation is uncertain at this tolerance",
+                        ));
+                    }
+                }
+            }
+        }
         for (index, first) in original.0.iter().enumerate() {
-            for second in original.0.iter().skip(index + 1) {
+            for (other_index, second) in original.0.iter().enumerate().skip(index + 1) {
+                if rects_clear_by(comp_bounds[index], comp_bounds[other_index], threshold) {
+                    continue;
+                }
                 let first = boundary(&MultiPolygon(vec![first.clone()]));
                 let second = boundary(&MultiPolygon(vec![second.clone()]));
-                if Euclidean.distance(&first, &second) <= 4.0 * options.curve_tolerance {
+                if Euclidean.distance(&first, &second) <= threshold {
                     return Err(constraint(
                         "curve_tolerance",
                         "component separation is uncertain at this tolerance",
@@ -996,12 +1270,30 @@ pub(super) fn prepare_shape(
             }
         }
     }
+    let original_components = original.0.len();
     let geometry = if curved {
         let distance = match role {
             Role::Bin => -2.0 * options.curve_tolerance,
             Role::Item => 2.0 * options.curve_tolerance,
         };
-        original.buffer_with_style(BufferStyle::new(distance).line_join(LineJoin::Round(0.05)))
+        let buffered =
+            original.buffer_with_style(BufferStyle::new(distance).line_join(LineJoin::Round(0.05)));
+        if matches!(role, Role::Item) && buffered.0.len() != original_components {
+            return Err(constraint(
+                "curve_tolerance",
+                "conservative envelope dropped or merged components",
+            ));
+        }
+        if matches!(role, Role::Bin)
+            && !buffered.0.is_empty()
+            && !original.relate(&buffered).is_covers()
+        {
+            return Err(constraint(
+                "curve_tolerance",
+                "conservative bin envelope expanded past source boundary or hole",
+            ));
+        }
+        buffered
     } else {
         original
     };
@@ -1103,7 +1395,7 @@ fn decimal_grid<const N: usize>(values: [f64; N]) -> Option<[i128; N]> {
     Some(scaled)
 }
 
-fn clears(limit: f64, occupied: f64, spacing: f64) -> bool {
+pub(super) fn clears(limit: f64, occupied: f64, spacing: f64) -> bool {
     if spacing == 0.0 {
         return limit >= occupied;
     }
@@ -1156,13 +1448,11 @@ fn circles_clear(a: Circle, b: Circle, spacing: f64, inside: bool) -> bool {
         return if inside { dx.max(dy) <= reach } else { dx.max(dy) >= reach };
     }
     // A scaled coordinate can fit in 128 bits even when its square cannot.
-    // carrying_mul returns (low, high). A carry out of the high sum puts
-    // the distance beyond every possible squared reach.
+    // carrying_mul returns (low, high). Any saturation in the high sum puts
+    // the squared distance strictly above every possible squared reach (< 2^254).
     let (xx, high_x) = dx.carrying_mul(dx, 0);
     let (low, high_y) = dy.carrying_mul(dy, xx);
-    let Some(high) = high_x.checked_add(high_y) else {
-        return !inside;
-    };
+    let high = high_x.saturating_add(high_y);
     let (low_r, high_r) = reach.carrying_mul(reach, 0);
     if inside { (high, low) <= (high_r, low_r) } else { (high, low) >= (high_r, low_r) }
 }

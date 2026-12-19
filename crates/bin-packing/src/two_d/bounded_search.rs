@@ -71,6 +71,8 @@ pub(super) fn validate_solution(problem: &TwoDProblem, solution: &TwoDSolution) 
             };
             if (p.width, p.height) != dimensions
                 || (p.rotated && !demand.can_rotate)
+                || p.x >= stock.width
+                || p.y >= stock.height
                 || p.width > stock.width
                 || p.height > stock.height
                 || u64::from(p.x) + u64::from(p.width) > u64::from(bound_width)
@@ -151,18 +153,25 @@ pub(super) fn demand_aware(problem: TwoDProblem, mut options: TwoDOptions) -> Re
     if !options.guillotine_required {
         let mut items = indexed.expanded_items();
         maxrects::sort_items_descending(&mut items);
-        let candidate = maxrects::pack_with_order(
+        let effort = match maxrects::pack_with_order(
             &indexed,
             &options,
             &items,
             "demand_aware",
             1,
             MaxRectsStrategy::DemandAware,
-        )?;
-        let effort = candidate.metrics.explored_states;
-        if validate_solution(&indexed, &candidate).is_ok() && candidate.is_better_than(&best) {
-            best = candidate;
-        }
+        ) {
+            Ok(candidate) => {
+                let effort = candidate.metrics.explored_states;
+                if validate_solution(&indexed, &candidate).is_ok()
+                    && candidate.is_better_than(&best)
+                {
+                    best = candidate;
+                }
+                effort
+            }
+            Err(_) => 0,
+        };
         best.metrics.explored_states = baseline_states.saturating_add(effort);
         best.metrics.iterations = baseline_iterations.saturating_add(1);
         best.metrics.notes.push(format!("opt-in demand-aware search scored {effort} shortlisted candidates; baseline retained unless improved; no optimality claim"));
@@ -370,5 +379,24 @@ mod tests {
         let result = restore(&original, &indexed, result).expect("partial");
         assert_eq!(result.unplaced[0].name, "panel");
         assert_eq!(result.layouts[0].placements[0].name, "panel");
+    }
+
+    #[test]
+    fn validator_rejects_zero_material_off_sheet_relief_origins() {
+        for (x, y) in [(12, 0), (0, 10)] {
+            let (mut p, mut result) = fixture();
+            p.sheets[0].kerf = 3;
+            p.sheets[0].edge_kerf_relief = true;
+            p.demands[0].width = 2;
+            p.demands[0].height = 2;
+            p.demands[0].quantity = 1;
+            result.layouts[0].placements.truncate(1);
+            let panel = &mut result.layouts[0].placements[0];
+            panel.x = x;
+            panel.y = y;
+            panel.width = 2;
+            panel.height = 2;
+            rejected(&p, &result);
+        }
     }
 }
