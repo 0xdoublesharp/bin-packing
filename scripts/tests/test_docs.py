@@ -63,6 +63,21 @@ class DocumentationTests(unittest.TestCase):
             (root / 'README.md').write_text(f'[valid]({prefix}v0.6.0/guide.md#existing)\n')
             self.assertEqual(DOCS.local_link_errors(root), [])
 
+    def test_version_numbers_stay_out_of_guidance(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'README.md').write_text(
+                'Tag vMAJOR.MINOR.PATCH. Fits 1,000,000 parts in 2.21 s at 99.1%.\n'
+                'npm install @owner/pkg\ncargo add pkg\n[a](https://img.shields.io/node/v/%400x%2Fpkg)\n')
+            self.assertEqual(DOCS.pinned_version_errors(root), [])
+            for pin in ['cargo add pkg@0.8', 'npm i @owner/pkg@^2', 'Needs Rust 1.99+',
+                        'Node.js 18+', '![b](https://img.shields.io/badge/Rust_0.9.0-ok)']:
+                with self.subTest(pin=pin):
+                    (root / 'README.md').write_text('# Title\n' + pin + '\n')
+                    errors = DOCS.pinned_version_errors(root)
+                    self.assertEqual(len(errors), 1)
+                    self.assertIn('README.md:2', errors[0])
+
     def test_relative_links_escaping_the_repository_are_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)

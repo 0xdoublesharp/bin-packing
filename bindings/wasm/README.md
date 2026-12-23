@@ -4,7 +4,7 @@
 
 **Recalculate a layout as you edit a design.** Run the Rust solvers in a
 browser or worker without uploading the parts list. Includes TypeScript
-types and Node.js 18+ support.
+types and Node.js support.
 
 | Solver | What you can do |
 | --- | --- |

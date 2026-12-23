@@ -35,7 +35,7 @@ class CoverageTests(unittest.TestCase):
 
     def test_test_scope_handles_literals_comments_lifetimes_and_external_modules(self):
         with tempfile.TemporaryDirectory() as temporary:
-            core = Path(temporary)
+            core = Path(temporary).resolve()
             source = '''fn production() {}
 #[cfg(test)]
 mod tests {

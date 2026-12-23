@@ -11,9 +11,9 @@
 
 **Turn a parts list into a material quote and a layout you can draw.**
 
-Quote a cut list, preview a CAD nest, or plan a truckload. Set stock prices,
-inventory, and rotation rules. Get placements, costs, and missing quantities
-back. Run offline in a browser, use native Node.js, or embed selected Rust
+Quote a cut list, preview a CAD nest, or plan a truckload. Set prices,
+inventory, and rotation. Get placements, costs, and missing quantities.
+Run offline in a browser, use native Node.js, or embed selected Rust
 modules. [Compare material use and speed](#material-use-and-solve-time).
 
 ## Choose a solver
@@ -29,8 +29,8 @@ modules. [Compare material use and speed](#material-use-and-solve-time).
 
 | Quick start | Install |
 | --- | --- |
-| [Rust 1.99+](crates/bin-packing) | `cargo add bin-packing@0.8` |
-| [Node.js 18+](bindings/node) | `npm install @0xdoublesharp/bin-packing` |
+| [Rust](crates/bin-packing) | `cargo add bin-packing` |
+| [Node.js](bindings/node) | `npm install @0xdoublesharp/bin-packing` |
 | [WebAssembly](bindings/wasm) | `npm install @0xdoublesharp/bin-packing-wasm` |
 
 ## Fit four panels on one sheet
@@ -65,7 +65,7 @@ For through cuts set `guillotine_required: true`.
 cover staged saw cuts, loading order, and axle limits.
 
 Check `count_optimal` on `solve2dRefined` for a proven minimum sheet count.
-Heuristics can use extra stock.
+Other results can use extra stock.
 
 ## Nest irregular parts
 
@@ -107,11 +107,11 @@ uses shelves. Budget memory for every placement and its serialized form.
 ## Formal verification and coverage
 
 [![Coverage](https://github.com/0xdoublesharp/bin-packing/actions/workflows/coverage.yml/badge.svg)](.github/workflows/coverage.yml)
-[![Rust coverage](https://img.shields.io/badge/Rust_0.9.0-99.63%25_lines_%C2%B7_99.51%25_branches-brightgreen)](scripts/check-coverage.py)
 [![Lean](https://img.shields.io/badge/proofs-Lean-6554a4)](proofs)
 
 Lean checks layout certificates and selected Rust calculations for bounds,
-trim, and area. CI requires 99.1% line and branch coverage in production Rust.
+trim, and area. CI [requires](scripts/check-coverage.py) 99.1% line and
+branch coverage in production Rust.
 
 ## Material use and solve time
 
@@ -125,15 +125,15 @@ was within 0.01% of Sparrow’s. Bin Packing won 17 orders and Sparrow won 19.
 | Mixed subset (12 orders, 87–109 parts each) | Median solve | Total strip area |
 | --- | ---: | ---: |
 | Bin Packing | 244 ms | 606,370 |
-| Sparrow (spyrrow 0.10.0) | 2,204 ms | 594,621 |
-| PackingSolver 0.1.1438 | 2,010 ms | 771,797 |
+| Sparrow | 2,204 ms | 594,621 |
+| PackingSolver | 2,010 ms | 771,797 |
 
-The [strip benchmark](scripts/compare-production-nesting.py) used quarter
-turns, zero gap, and independent GEOS checks. Area sums fixed
-height times used width. On an Apple M2, we took the median of three
-200,000-state runs per order. Competitors ran once with soft two-second
-limits. Use `--challenge --max-states 200000` for the table or `--timed`
-for restarts. Results depend on geometry and clearance.
+The [strip benchmark](scripts/compare-production-nesting.py) lists competitor
+versions. It used quarter turns, zero gap, and independent GEOS checks.
+Area sums fixed height times used width. On an Apple M2, we took the
+median of three 200,000-state runs per order. Competitors ran once with
+soft two-second limits. Use `--challenge --max-states 200000` for the
+table or `--timed` for restarts. Results depend on geometry and clearance.
 
 ### Four solver families
 
@@ -163,4 +163,4 @@ to the saw planner. Polygon routing requires nonnegative integer coordinates.
 with input, options, and expected result. Include regression tests for fixes.
 Run `./scripts/check-quality.sh` before submitting.
 
-[Checks](AGENTS.md) · [Releasing](docs/releasing.md) · [Security](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md)
+[Changelog](https://github.com/0xdoublesharp/bin-packing/releases) · [Checks](AGENTS.md) · [Releasing](docs/releasing.md) · [Security](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md)

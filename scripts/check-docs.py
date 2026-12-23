@@ -86,6 +86,17 @@ def local_link_errors(root):
     return errors
 
 
+def pinned_version_errors(root):
+    """Keep release facts in the notes and manifests, where each release updates them."""
+    pinned = re.compile(r'\d+\.\d+\.\d+|(?<=\w)@[\^~]?\d|\b(?:Rust|Node(?:\.js)?) v?\d+')
+    # Subfolders of docs can hold drafts that name a release.
+    drafts = set(root.glob('docs/*/**/*.md'))
+    return [f'{page.relative_to(root)}:{number}: move version {match[0]!r} to the release notes'
+            for page in markdown_files(root) if page not in drafts
+            for number, line in enumerate(page.read_text().splitlines(), 1)
+            for match in [pinned.search(line)] if match]
+
+
 def functions(path):
     return set(re.findall(r'^export (?:declare )?function (\w+)\(', path.read_text(), re.M))
 
@@ -173,7 +184,7 @@ def main():
     if args.reference:
         print(render_reference(ROOT, rust_defaults(ROOT)))
         return 0
-    failures = local_link_errors(ROOT)
+    failures = local_link_errors(ROOT) + pinned_version_errors(ROOT)
     for error in failures:
         print(error, file=sys.stderr)
     return int(bool(failures))

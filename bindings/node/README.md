@@ -3,7 +3,7 @@
 ![Rust coverage](https://github.com/0xdoublesharp/bin-packing/actions/workflows/coverage.yml/badge.svg)
 
 **Quote a job from a parts list.** Get material costs, waste, and a layout
-for each piece of stock. Run native Rust solvers in Node.js 18+ with TypeScript types.
+for each piece of stock. Run native Rust solvers in Node.js with TypeScript types.
 
 | Solver | What you can do |
 | --- | --- |
