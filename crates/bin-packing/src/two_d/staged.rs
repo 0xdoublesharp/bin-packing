@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
@@ -238,7 +239,7 @@ pub fn solve_2d_staged(
     let mut baseline = best.clone();
     let mut truncated = options.max_states == 0;
     for _ in 0..quantity {
-        let (choices, omitted) = movements(&problem, &baseline, options.objective);
+        let (choices, omitted) = movements(&problem, &baseline, options.objective, SHORTLIST);
         truncated |= omitted;
         let mut accepted = None;
         for movement in choices {
@@ -274,9 +275,9 @@ pub fn solve_2d_staged(
             / beam.len().saturating_mul(quantity - depth).max(1))
         .clamp(1, 64);
         for state in &beam {
-            let (choices, omitted) = movements(&problem, state, options.objective);
-            truncated |= omitted || choices.len() > per_state;
-            for movement in choices.into_iter().take(per_state) {
+            let (choices, omitted) = movements(&problem, state, options.objective, per_state);
+            truncated |= omitted;
+            for movement in choices {
                 if explored == options.max_states {
                     truncated = true;
                     break 'search;
@@ -305,14 +306,18 @@ pub fn solve_2d_staged(
         }
         next.sort_by(|a, b| compare_states(a, b, options.objective));
         let mut seen = BTreeSet::new();
-        next.retain(|state| seen.insert(state_key(state)));
-        if next.len() > options.beam_width {
-            truncated = true;
-            next.truncate(options.beam_width);
-        }
+        beam = Vec::with_capacity(options.beam_width);
         // Each depth consumes exactly one copy, so the skip successor
         // keeps a nonempty beam unless the budget already ended the search.
-        beam = next;
+        for state in &next {
+            if seen.insert(state_key(state)) {
+                if beam.len() == options.beam_width {
+                    truncated = true;
+                    break;
+                }
+                beam.push(state.clone());
+            }
+        }
     }
     let result = finish(&problem, &best, explored, truncated)?;
     validate_2d_staged(&problem, &result)?;
@@ -955,7 +960,8 @@ struct Bin {
 
 #[derive(Debug, Clone)]
 struct State {
-    bins: Vec<Bin>,
+    /// Shared between states; only the bin a move changes is copied.
+    bins: Vec<Rc<Bin>>,
     remaining: Vec<usize>,
     placed: Vec<usize>,
     cost: f64,
@@ -1042,12 +1048,16 @@ fn eligible(problem: &StagedProblem2D, state: &State, demand: usize) -> bool {
         })
 }
 
-/// O(PDN) geometric probes with a bounded 128-entry deterministic shortlist.
-/// The shortlist bound is reported as truncation; it is not an exact search.
+/// Moves the constructive baseline considers for each copy.
+const SHORTLIST: usize = 128;
+
+/// O(PDN) geometric probes keeping the `limit` best distinct moves in rank order.
+/// Reports whether any were dropped; it is not an exact search.
 fn movements(
     problem: &StagedProblem2D,
     state: &State,
     objective: PackingObjective2D,
+    limit: usize,
 ) -> (Vec<Movement>, bool) {
     let mut choices = Vec::<Movement>::new();
     let mut omitted = false;
@@ -1071,7 +1081,7 @@ fn movements(
                 state.bins.iter().enumerate().filter(|(_, b)| b.stock == stock_index)
             {
                 for (leaf, node) in bin.tree.nodes.iter().enumerate() {
-                    if node.action == StagedAction2D::Waste {
+                    if matches!(node.action, StagedAction2D::Waste) {
                         targets.push((bin_index, leaf, bin.tree.first_axis, node.region, false));
                     }
                 }
@@ -1146,9 +1156,9 @@ fn movements(
                                 .binary_search_by(|other| move_compare(other, &movement, objective))
                             {
                                 Ok(_) => {}
-                                Err(index) if index < 128 => {
+                                Err(index) if index < limit => {
                                     choices.insert(index, movement);
-                                    if choices.len() > 128 {
+                                    if choices.len() > limit {
                                         choices.pop();
                                         omitted = true;
                                     }
@@ -1205,7 +1215,7 @@ fn isolation(
 fn apply(problem: &StagedProblem2D, state: &mut State, movement: Movement) -> Result<()> {
     if movement.new_bin {
         let stock = &problem.packing.problem.sheets[movement.stock];
-        state.bins.push(Bin {
+        state.bins.push(Rc::new(Bin {
             stock: movement.stock,
             tree: StagedTree2D {
                 first_axis: movement.first,
@@ -1216,11 +1226,11 @@ fn apply(problem: &StagedProblem2D, state: &mut State, movement: Movement) -> Re
             },
             demands: Vec::new(),
             final_waste_ok: false,
-        });
+        }));
         state.cost += stock.cost;
         state.stock_area += u64::from(stock.width) * u64::from(stock.height);
     }
-    let tree = &mut state.bins[movement.bin].tree;
+    let tree = &mut Rc::make_mut(&mut state.bins[movement.bin]).tree;
     let mut leaf = movement.leaf;
     for step in movement.steps.into_iter().flatten() {
         // Geometric probes already established this partition. Keep failure
@@ -1252,7 +1262,7 @@ fn apply(problem: &StagedProblem2D, state: &mut State, movement: Movement) -> Re
 }
 
 fn validate_move(problem: &StagedProblem2D, state: &mut State, modified_bin: usize) -> bool {
-    let bin = &mut state.bins[modified_bin];
+    let bin = Rc::make_mut(&mut state.bins[modified_bin]);
     let Ok(facts) = inspect_tree(problem, bin.stock, &bin.tree, false) else {
         return false;
     };
@@ -1282,8 +1292,8 @@ fn compare_states(a: &State, b: &State, objective: PackingObjective2D) -> Orderi
     })
 }
 
-fn state_key(state: &State) -> (Vec<(usize, StagedTree2D)>, Vec<usize>) {
-    (state.bins.iter().map(|bin| (bin.stock, bin.tree.clone())).collect(), state.remaining.clone())
+fn state_key(state: &State) -> (Vec<(usize, &StagedTree2D)>, &[usize]) {
+    (state.bins.iter().map(|bin| (bin.stock, &bin.tree)).collect(), &state.remaining)
 }
 
 fn finish(
@@ -2275,7 +2285,7 @@ mod tests {
         let mut input = problem(&parts);
         input.rules.first_axis = FirstStageAxis2D::Any;
         let objective = PackingObjective2D::BinCount;
-        let (choices, omitted) = movements(&input, &State::new(&input), objective);
+        let (choices, omitted) = movements(&input, &State::new(&input), objective, SHORTLIST);
         assert!(omitted);
         let result =
             solve_2d_staged(input.clone(), StagedOptions2D { max_states: 1, ..Default::default() })
@@ -2556,7 +2566,7 @@ mod tests {
             ],
         };
         let state = State {
-            bins: vec![Bin { stock: 0, tree, demands: vec![0], final_waste_ok: true }],
+            bins: vec![Rc::new(Bin { stock: 0, tree, demands: vec![0], final_waste_ok: true })],
             remaining: vec![0],
             placed: vec![1],
             cost: 1.0,
@@ -2667,12 +2677,12 @@ mod tests {
             ],
         };
         let state = State {
-            bins: vec![Bin {
+            bins: vec![Rc::new(Bin {
                 stock: 0,
                 tree: tree.clone(),
                 demands: vec![0, 1],
                 final_waste_ok: true,
-            }],
+            })],
             remaining: vec![0, 0],
             placed: vec![1, 1],
             cost: 1.0,

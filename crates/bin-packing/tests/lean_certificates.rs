@@ -1751,6 +1751,27 @@ fn accounting_and_specialized_cases(cases: &mut Vec<Value>) {
     });
     cases.push(valid);
 
+    // Adding these prices in layout order gives a different last digit.
+    let mut priced = bar_problem(21, 12, 2);
+    priced.stock[0].available = Some(2);
+    priced.stock[0].cost = 0.1;
+    priced.stock.push(Stock1D {
+        name: "short".into(),
+        length: 20,
+        kerf: 1,
+        trim: 0,
+        cost: 1.0,
+        available: None,
+    });
+    priced.demands.push(CutDemand1D { name: "brace".into(), length: 7, quantity: 3 });
+    let result = solve_1d_min_cost(priced.clone(), OneDOptions::default()).expect("mixed prices");
+    assert_eq!((result.exact, result.total_waste, result.total_cost), (true, 16, 1.2));
+    let valid = certificate("accounting_1d", "1D mixed fractional prices", &priced, &result);
+    reject(cases, &valid, "1D accounting moves the last digit of the cost", |case| {
+        case["solution"]["total_cost"] = json!(1.2_f64.next_up());
+    });
+    cases.push(valid);
+
     let mut sheets = sheet_problem((48, 10), (24, 10), 2);
     sheets.sheets[0].kerf = 1;
     sheets.sheets[0].edge_kerf_relief = true;
@@ -1762,6 +1783,43 @@ fn accounting_and_specialized_cases(cases: &mut Vec<Value>) {
         case["solution"]["layouts"][0]["used_area"] = json!(0);
     });
     cases.push(valid);
+
+    // One sheet type charges price times count: 1.0 here, not ten rounded sums.
+    let mut repeated = sheet_problem((4, 4), (4, 4), 10);
+    repeated.sheets[0].quantity = None;
+    repeated.sheets[0].cost = 0.1;
+    // Several types add sorted prices. Layout order would give 1.2000000000000002.
+    let mut mixed = sheet_problem((10, 10), (10, 10), 1);
+    mixed.sheets[0].cost = 1.0;
+    mixed.sheets.push(Sheet2D {
+        name: "offcut".into(),
+        width: 4,
+        height: 4,
+        cost: 0.1,
+        quantity: None,
+        kerf: 0,
+        edge_kerf_relief: false,
+    });
+    mixed.demands.push(RectDemand2D {
+        name: "tile".into(),
+        width: 4,
+        height: 4,
+        quantity: 2,
+        can_rotate: false,
+    });
+    for (label, problem, total) in [("repeated", repeated, 1.0), ("mixed", mixed, 1.2)] {
+        let packed = solve_2d(problem.clone(), TwoDOptions::default()).expect(label);
+        assert!(packed.unplaced.is_empty());
+        assert_eq!(packed.total_cost, total);
+        let ordered: f64 = packed.layouts.iter().map(|layout| layout.cost).sum();
+        assert_ne!(ordered, total, "{label} must distinguish the two sums");
+        let valid =
+            certificate("accounting_2d", format!("2D {label} sheet prices"), &problem, &packed);
+        reject(cases, &valid, &format!("2D {label} prices added in layout order"), |case| {
+            case["solution"]["total_cost"] = json!(ordered);
+        });
+        cases.push(valid);
+    }
 
     sheets = sheet_problem((6, 6), (4, 2), 3);
     sheets.demands[0].can_rotate = true;

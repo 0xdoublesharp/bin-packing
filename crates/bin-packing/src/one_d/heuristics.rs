@@ -551,19 +551,27 @@ fn choose_new_stock(
     }
 
     let prefix = Projection::new(problem, bins, remaining_pieces.len(), strategy, shortest);
-    candidate_indices
-        .into_iter()
-        .filter_map(|stock_index| {
-            prefix
-                .clone()
-                .finish(problem, usage_counts, piece, stock_index, remaining_pieces)
-                .map(|projection| (stock_index, projection))
-        })
-        .min_by(|left, right| {
-            compare_stock_projections(&left.1, &right.1)
-                .then_with(|| compare_immediate_new_stock(problem, piece, left.0, right.0))
-        })
-        .map(|(stock_index, _)| stock_index)
+    let mut best: Option<(usize, StockProjection)> = None;
+    for stock_index in candidate_indices {
+        let Some(projection) = prefix.clone().finish(
+            problem,
+            usage_counts,
+            piece,
+            stock_index,
+            remaining_pieces,
+            best.as_ref().map(|(_, score)| score),
+        ) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(index, score)| {
+            compare_stock_projections(&projection, score)
+                .then_with(|| compare_immediate_new_stock(problem, piece, stock_index, *index))
+                .is_lt()
+        }) {
+            best = Some((stock_index, projection));
+        }
+    }
+    best.map(|(stock_index, _)| stock_index)
 }
 
 fn choose_new_stock_greedy(
@@ -708,6 +716,8 @@ impl Projection {
         Some(node - base)
     }
 
+    /// Replay the remaining cuts. Returns `None` once the projection needs
+    /// more bars than `best` with no fewer missing cuts, since both only grow.
     fn finish(
         mut self,
         problem: &OneDProblem,
@@ -715,6 +725,7 @@ impl Projection {
         piece: &PieceInstance,
         stock_index: usize,
         remaining_pieces: &[PieceInstance],
+        best: Option<&StockProjection>,
     ) -> Option<StockProjection> {
         let mut usage = usage_counts.to_vec();
         let stock = &problem.stock[stock_index];
@@ -733,6 +744,12 @@ impl Projection {
                 let stock = &problem.stock[j];
                 self.open(stock, j, stock.usable_length().checked_sub(next.length)?);
                 usage[j] += 1;
+                if best.is_some_and(|best| {
+                    self.score.unplaced_count >= best.unplaced_count
+                        && self.score.stock_count > best.stock_count
+                }) {
+                    return None;
+                }
             } else {
                 self.score.unplaced_count += 1;
             }
@@ -1132,7 +1149,8 @@ mod tests {
                                 &p, &bins, &usage, piece, j, tail, strategy,
                             )
                             .expect("eligible stock fits the first cut");
-                            let indexed = projection.clone().finish(&p, &usage, piece, j, tail);
+                            let indexed =
+                                projection.clone().finish(&p, &usage, piece, j, tail, None);
                             assert_eq!(indexed, Some(replay));
                             (j, replay)
                         })

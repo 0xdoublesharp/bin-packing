@@ -19,7 +19,7 @@
 //! the geometry and source quantities. Bounded search is explicitly heuristic.
 //!
 //! The `three-d` feature (enabled by default) provides the 3D rectangular box
-//! packing module with a 29-algorithm catalog. The legacy `three-d-preview`
+//! packing module. `three_d::ThreeDAlgorithm` lists its strategies. The legacy `three-d-preview`
 //! alias remains available as a compatibility shim.
 //!
 //! The 1D and 2D entry points ship an `Auto` mode that runs multiple strategies and
@@ -33,12 +33,12 @@
 //!   reports a relaxed-inventory procurement estimate per stock type.
 //! - Per-item rotation control for 2D demands, plus a `guillotine_required` flag
 //!   that restricts the solver to guillotine-compatible layouts.
-//! - Kerf and trim modeling for 1D cuts so layouts match physical cut lists.
+//! - Kerf for 1D and 2D cuts, and trim for bars, so layouts match physical cut lists.
 //! - Reproducible randomized search via an optional `seed`.
 //! - Automatic multi-core parallelism via `rayon` when the `parallel` feature
 //!   is enabled (on by default). Auto-mode solvers dispatch algorithms in
-//!   parallel and multi-start / GRASP / local-search meta-strategies run their
-//!   iterations concurrently. Falls back to sequential execution on single-core
+//!   parallel and multi-start and GRASP meta-strategies run their iterations
+//!   concurrently. Falls back to sequential execution on single-core
 //!   hosts or when the feature is disabled.
 //! - Structured [`BinPackingError`] variants for input validation, infeasible
 //!   demands (1D, 2D, and 3D), and unsupported solver configurations.
@@ -126,6 +126,8 @@ pub mod one_d;
 pub mod optimization;
 #[cfg(any(feature = "one-d", feature = "two-d", feature = "three-d"))]
 mod parallel;
+#[cfg(any(feature = "one-d", feature = "two-d"))]
+mod price;
 #[cfg(feature = "two-d")]
 mod slicing;
 #[cfg(feature = "two-d")]

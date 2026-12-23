@@ -520,8 +520,8 @@ impl OneDSolution {
         });
 
         let total_waste = layouts.iter().map(|layout| u64::from(layout.waste)).sum();
-        // Canonicalize signed zero so total_cmp applies the next objective key to free stock.
-        let total_cost = layouts.iter().fold(0.0, |total, layout| total + layout.cost);
+        let total_cost =
+            crate::price::total_price(layouts.iter().map(|layout| layout.cost).collect());
 
         (total_waste, total_cost)
     }

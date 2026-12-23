@@ -175,13 +175,7 @@ fn mixed_pairs(problem: &OneDProblem) -> Option<OneDSolution> {
         }
     }
 
-    // Layouts sum floating-point costs in descending order of occupied
-    // length. Keep all pairs ahead of all singles when prices differ so
-    // the comparison also holds after rounding.
     let n = problem.total_quantity();
-    if upper > 0 && upper * 2 < n && two <= length(*order.last()?) {
-        return None;
-    }
     let mut bins = Vec::with_capacity(n - upper);
     let mut used = vec![0; problem.stock.len()];
     let mut pending = cuts().peekable();

@@ -143,8 +143,19 @@ fn arc_flow_preserves_duplicate_names_kerf_trim_and_cost() {
 }
 
 // Independent oracle assigns individual pieces to bars, without pattern enumeration or a DAG.
+/// Whole price units, which add exactly in any order. Prices in the oracle
+/// tests have at most two decimals.
+fn price_units(cost: f64) -> f64 {
+    (cost * 100.0).round()
+}
+
 fn oracle(problem: &OneDProblem) -> (usize, usize, u64, f64) {
     oracle_with_objective(problem, false)
+}
+
+fn score(solution: &OneDSolution) -> (usize, usize, u64, f64) {
+    let cost = price_units(solution.total_cost);
+    (solution.unplaced.len(), solution.stock_count, solution.total_waste, cost)
 }
 
 fn oracle_with_objective(problem: &OneDProblem, cost_first: bool) -> (usize, usize, u64, f64) {
@@ -162,11 +173,7 @@ fn oracle_with_objective(problem: &OneDProblem, cost_first: bool) -> (usize, usi
                 .iter()
                 .map(|&(s, used)| u64::from(problem.stock[s].length - problem.stock[s].trim - used))
                 .sum();
-            let mut ordered = bars.clone();
-            ordered.sort_by(|&(a, used_a), &(b, used_b)| {
-                used_b.cmp(&used_a).then_with(|| problem.stock[a].name.cmp(&problem.stock[b].name))
-            });
-            let cost: f64 = ordered.iter().map(|&(s, _)| problem.stock[s].cost).sum();
+            let cost: f64 = bars.iter().map(|&(s, _)| price_units(problem.stock[s].cost)).sum();
             let prefix = (missing, bars.len(), waste);
             let best_prefix = (best.0, best.1, best.2);
             let improves = if cost_first {
@@ -248,11 +255,7 @@ fn min_cost_matches_tiny_per_piece_oracle() {
         .expect("cost-first solve");
         check(&problem, &result);
         assert!(result.exact, "seed {seed}: {:?}", result.metrics);
-        assert_eq!(
-            (result.unplaced.len(), result.stock_count, result.total_waste, result.total_cost),
-            oracle_with_objective(&problem, true),
-            "seed {seed}"
-        );
+        assert_eq!(score(&result), oracle_with_objective(&problem, true), "seed {seed}");
     }
 }
 
@@ -312,11 +315,7 @@ fn arc_flow_matches_tiny_per_piece_oracle() {
         .expect("solve");
         check(&problem, &result);
         assert!(result.exact, "seed {seed}: {:?}", result.metrics);
-        assert_eq!(
-            (result.unplaced.len(), result.stock_count, result.total_waste, result.total_cost),
-            oracle(&problem),
-            "seed {seed}"
-        );
+        assert_eq!(score(&result), oracle(&problem), "seed {seed}");
     }
 }
 
@@ -412,6 +411,33 @@ fn arc_flow_improves_auto_incumbent() {
     println!("Auto counterexample {:?}", result.metrics);
 }
 
+#[test]
+fn arc_flow_proves_a_seventeen_cut_order_within_the_default_budget() {
+    // Without bounding and a fixed first cut this search ran out of work
+    // with seven bars.
+    let bar =
+        |name: &str, length, cost| Stock1D { kerf: 3, trim: 5, cost, ..stock(name, length, None) };
+    let mut demands: Vec<_> =
+        [(564, 4), (673, 2), (971, 1), (709, 1), (938, 3), (872, 3), (711, 2), (937, 1)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (length, quantity))| demand(&format!("cut-{i}"), length, quantity))
+            .collect();
+    for _ in 0..2 {
+        let problem = OneDProblem {
+            stock: vec![bar("long", 2400, 10.0), bar("short", 2230, 9.0)],
+            demands: demands.clone(),
+        };
+        let options = OneDOptions { seed: Some(1), ..OneDOptions::default() };
+        let result = solve_1d_arc_flow(problem.clone(), options).expect("arc-flow");
+        check(&problem, &result);
+        assert!(result.exact);
+        assert_eq!((result.stock_count, result.total_waste, result.total_cost), (6, 416, 55.0));
+        // Row order is a search detail. The proven optimum must not depend on it.
+        demands.reverse();
+    }
+}
+
 fn metric(solution: &OneDSolution, key: &str) -> u128 {
     solution
         .metrics
@@ -488,7 +514,7 @@ fn arc_flow_rejects_cardinality_before_incumbent_expansion() {
 }
 
 #[test]
-fn arc_flow_nonintegral_costs_do_not_merge_numerically_distinct_prefixes() {
+fn arc_flow_memo_covers_fractional_costs() {
     let mut a = stock("a", 6, Some(2));
     a.cost = 0.1;
     let mut b = stock("b", 6, Some(2));
@@ -498,11 +524,7 @@ fn arc_flow_nonintegral_costs_do_not_merge_numerically_distinct_prefixes() {
     check(&problem, &result);
     assert_eq!(result.total_cost, 0.2);
     assert!(result.exact);
-    assert_eq!(
-        metric(&result, "memo_states"),
-        0,
-        "fractional cost summation may depend on layout order"
-    );
+    assert!(metric(&result, "memo_states") > 0, "equal stock use means equal cost");
 }
 
 #[test]
@@ -619,9 +641,64 @@ fn fractional_bars_are_not_permuted() {
         let result = solve(problem.clone(), Default::default()).expect("feasible");
         check(&problem, &result);
         assert!(result.exact, "{:?}", result.metrics);
-        assert_eq!(
-            (result.unplaced.len(), result.stock_count, result.total_waste, result.total_cost),
-            oracle_with_objective(&problem, cost_first)
-        );
+        assert_eq!(score(&result), oracle_with_objective(&problem, cost_first));
     }
+}
+
+#[test]
+fn min_cost_breaks_price_ties_by_waste_whatever_the_layout_order() {
+    // 0.1 + 0.1 + 1.0 and 1.0 + 0.1 + 0.1 differ in binary, so a total that
+    // follows layout order would hide the packing with one less waste.
+    let mut long = stock("s9", 21, Some(2));
+    long.cost = 0.1;
+    let mut short = stock("s8", 20, None);
+    short.kerf = 1;
+    short.cost = 1.0;
+    for demands in [
+        vec![demand("d0", 12, 2), demand("d1", 7, 3)],
+        vec![demand("d1", 7, 3), demand("d0", 12, 2)],
+    ] {
+        for stock in [vec![long.clone(), short.clone()], vec![short.clone(), long.clone()]] {
+            let problem = OneDProblem { stock, demands: demands.clone() };
+            let result = solve_1d_min_cost(problem.clone(), OneDOptions::default()).expect("solve");
+            check(&problem, &result);
+            assert!(result.exact, "{:?}", result.metrics);
+            assert_eq!(
+                (result.unplaced.len(), result.stock_count, result.total_waste, result.total_cost),
+                (0, 3, 16, 1.2)
+            );
+        }
+    }
+}
+
+#[test]
+fn min_cost_ties_decimal_prices_across_different_stock() {
+    // Both plans cost 1.2, but 0.1 + 1.1 is slightly larger in binary than
+    // 0.1 + 0.1 + 1.0. The plan with fewer bars must win.
+    let mut dime = stock("dime", 13, Some(2));
+    (dime.kerf, dime.cost) = (2, 0.1);
+    let mut dollar = stock("dollar", 16, None);
+    (dollar.kerf, dollar.trim, dollar.cost) = (2, 1, 1.0);
+    let mut long = stock("long", 23, None);
+    (long.kerf, long.trim, long.cost) = (2, 2, 1.1);
+    let mut problem = OneDProblem {
+        stock: vec![dime, dollar, long],
+        demands: vec![demand("a", 9, 2), demand("b", 11, 1)],
+    };
+    for _ in 0..3 {
+        problem.stock.rotate_left(1);
+        let result = solve_1d_min_cost(problem.clone(), OneDOptions::default()).expect("solve");
+        check(&problem, &result);
+        assert!(result.exact, "{:?}", result.metrics);
+        assert_eq!(score(&result), (0, 2, 3, 120.0));
+        assert_eq!(score(&result), oracle_with_objective(&problem, true));
+    }
+
+    // A real difference in the last cent of a large order is not a tie.
+    problem.stock.iter_mut().find(|s| s.name == "long").expect("long").cost = 1e9 + 1.11;
+    problem.stock.iter_mut().find(|s| s.name == "dollar").expect("dollar").cost = 1e9 + 1.0;
+    let result = solve_1d_min_cost(problem.clone(), OneDOptions::default()).expect("solve");
+    check(&problem, &result);
+    assert!(result.exact);
+    assert_eq!((result.stock_count, result.total_cost), (3, 1e9 + 1.2));
 }

@@ -3,8 +3,8 @@
 ![Rust coverage](https://github.com/0xdoublesharp/bin-packing/actions/workflows/coverage.yml/badge.svg)
 
 **Find out how much stock you need and where each part fits.** Estimate
-cost and waste in safe Rust. For some jobs the solver can also prove
-that you can't use fewer bars or sheets.
+cost and waste in safe Rust. Some results prove that you can't use
+fewer bars or sheets.
 
 | Solver | What you can do |
 | --- | --- |
@@ -13,10 +13,10 @@ that you can't use fewer bars or sheets.
 | ![Condor](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/condor.png) | **Condor** mixes box orientations across layers. |
 | ![Osprey](https://raw.githubusercontent.com/0xdoublesharp/bin-packing/main/docs/solvers/osprey.png) | **Osprey** nests curves and polygons on sheets or rolls. |
 
-## Four panels on one sheet with Rust 1.99+
+## Four panels on one sheet
 
 ```sh
-cargo add bin-packing@0.8
+cargo add bin-packing
 ```
 
 ```rust
@@ -59,12 +59,11 @@ Defaults include `one-d`, `two-d`, `three-d`, `irregular`, and `parallel` (Rayon
 For sheets only, run
 `cargo add bin-packing --no-default-features --features two-d`.
 
-For saw and CNC plans, use [Cut Planning](https://github.com/0xdoublesharp/cut-planning).
-To keep the 0.7 import paths, use this alias.
+For saw or CNC, use [Cut Planning](https://github.com/0xdoublesharp/cut-planning).
+An alias keeps import paths from before the split.
 
-```toml
-[dependencies]
-bin-packing = { package = "cut-planning", version = "0.1", features = ["three-d", "irregular", "parallel"] }
+```sh
+cargo add cut-planning --rename bin-packing --features three-d,irregular,parallel
 ```
 
-[API](https://docs.rs/bin-packing) · [Benchmarks and proofs](https://github.com/0xdoublesharp/bin-packing)
+[API](https://docs.rs/bin-packing) · [Changelog](https://github.com/0xdoublesharp/bin-packing/releases) · [Benchmarks and proofs](https://github.com/0xdoublesharp/bin-packing)

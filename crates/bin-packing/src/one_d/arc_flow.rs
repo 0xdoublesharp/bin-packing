@@ -25,6 +25,35 @@ impl Objective {
         }
     }
 
+    /// Least part of the objective each cut must consume on any usable stock.
+    ///
+    /// The `length + kerf` weights in one bar never exceed its adjusted
+    /// capacity. Charging a cut `weight / capacity` of the bar (or of its
+    /// price) therefore undercounts every complete packing.
+    fn piece_shares(self, problem: &OneDProblem) -> Vec<f64> {
+        let share = |length: u32, stock: &Stock1D| {
+            let bars =
+                f64::from(length.saturating_add(stock.kerf)) / f64::from(stock.adjusted_capacity());
+            match self {
+                Self::Count => bars,
+                Self::Cost => bars * stock.cost,
+            }
+        };
+        problem
+            .demands
+            .iter()
+            .map(|demand| {
+                problem
+                    .stock
+                    .iter()
+                    .filter(|s| s.available != Some(0) && s.usable_length() >= demand.length)
+                    .map(|s| share(demand.length, s))
+                    .reduce(f64::min)
+                    .unwrap_or(0.0)
+            })
+            .collect()
+    }
+
     fn is_better(self, candidate: &OneDSolution, incumbent: &OneDSolution) -> bool {
         match self {
             Self::Count => candidate.is_better_than(incumbent),
@@ -32,12 +61,23 @@ impl Objective {
                 .unplaced
                 .len()
                 .cmp(&incumbent.unplaced.len())
-                .then_with(|| candidate.total_cost.total_cmp(&incumbent.total_cost))
+                .then_with(|| {
+                    decimal_cost(candidate.total_cost)
+                        .total_cmp(&decimal_cost(incumbent.total_cost))
+                })
                 .then_with(|| candidate.stock_count.cmp(&incumbent.stock_count))
                 .then_with(|| candidate.total_waste.cmp(&incumbent.total_waste))
                 .is_lt(),
         }
     }
+}
+
+/// Rounds a cost to 15 significant digits, the most that `f64` always keeps.
+///
+/// Different prices can have equal decimal sums whose binary sums differ in the
+/// last bits. Rounding, unlike a tolerance, keeps the ranking transitive.
+fn decimal_cost(cost: f64) -> f64 {
+    format!("{cost:.14e}").parse().unwrap_or(cost)
 }
 
 /// Solve a cutting-stock problem with compressed per-stock pattern DAGs.
@@ -57,15 +97,18 @@ impl Objective {
 /// selected-bar limit retains the best incumbent with `exact = false`.
 /// `exact = true` means the entire supported integer search completed.
 ///
+/// Once every cut is placed, patterns that must need more bars (or more money,
+/// for [`solve_1d_min_cost`]) than the incumbent are skipped, and each bar takes
+/// the longest cut left.
+///
 /// DAG paths are streamed; a pool of all patterns is never materialized. Metrics
 /// notes report graph size, saturating represented-path counts, storage estimates,
 /// search work and any truncation. `enumerated_patterns` counts streamed patterns
 /// across all demand states, so it may count the same pattern more than once.
-/// The memo table stores at most `exact_pattern_limit` records. It is disabled
-/// for costs whose sums are not exactly representable integers, preserving the
-/// public floating-point cost comparison. Incumbent and procurement construction
-/// use the existing Auto solver and are outside the graph/search work budgets.
-/// Procurement quantities remain estimates from the existing relaxed Auto solve.
+/// The memo table stores at most `exact_pattern_limit` records. Incumbent and
+/// procurement construction use the existing Auto solver and are outside the
+/// graph/search work budgets. Procurement quantities remain estimates from the
+/// existing relaxed Auto solve.
 ///
 /// # Errors
 /// Returns the same input validation and feasibility errors as [`super::solve_1d`],
@@ -135,6 +178,18 @@ pub(super) fn solve_with_objective_internal(
     incumbent.exact = false;
     incumbent.lower_bound = None;
 
+    // Branch on long cuts first, unless stock limits left cuts unplaced: then
+    // short cuts matter as much, and the caller's order stands. The incumbent
+    // and all output keep that order, which `Search::solution` restores.
+    let mut rows: Vec<_> = (0..problem.demands.len()).collect();
+    if incumbent.unplaced.is_empty() {
+        rows.sort_by_key(|&row| std::cmp::Reverse(problem.demands[row].length));
+    }
+    let problem = OneDProblem {
+        demands: rows.iter().map(|&row| problem.demands[row].clone()).collect(),
+        stock: problem.stock,
+    };
+
     let mut graph_budget = Budget::new(options.exact_pattern_limit);
     let mut graphs = Vec::new();
     let mut stats = GraphStats::default();
@@ -151,25 +206,20 @@ pub(super) fn solve_with_objective_internal(
             break;
         }
     }
-    // Integer additions up to 2^53 are exact. Otherwise visit each multiset
-    // once in the same summation order as OneDSolution::layout_totals.
-    let memoize = problem.stock.iter().all(|stock| {
-        stock.cost.fract() == 0.0
-            && stock.cost <= (1_u64 << 53) as f64
-            && u128::from(stock.cost as u64) * problem.total_quantity() as u128 <= (1_u128 << 53)
-    });
 
     let mut search = Search {
         objective,
         problem: &problem,
+        rows: &rows,
         graphs: &graphs,
         incumbent,
         remaining: problem.demands.iter().map(|d| d.quantity).collect(),
         usage: vec![0; problem.stock.len()],
         path: Vec::new(),
         waste: 0,
+        shares: objective.piece_shares(&problem),
         memo: HashMap::new(),
-        memo_limit: if memoize { options.exact_pattern_limit } else { 0 },
+        memo_limit: options.exact_pattern_limit,
         budget: Budget::new(
             options.exact_pattern_limit.saturating_mul(options.column_generation_rounds.max(1)),
         ),
@@ -178,7 +228,7 @@ pub(super) fn solve_with_objective_internal(
         truncated: reason,
     };
     if search.truncated.is_none() {
-        search.visit(0., u64::MAX)?;
+        search.visit(0.)?;
     }
     let exact = search.truncated.is_none();
     let mut notes = vec![
@@ -241,6 +291,10 @@ pub(super) fn solve_with_objective_internal(
 /// count-first incumbent's bar count, so a cheaper solution may use more bars.
 /// Aggregate material costs must remain finite; conservative ceilings are
 /// validated before constructing the incumbent.
+///
+/// Costs are compared to 15 significant digits. Decimal prices are not exact in
+/// binary, so 0.1 + 1.1 totals slightly more than 0.1 + 0.1 + 1.0, but the two
+/// tie here and the plan with fewer bars wins. `exact` has the same precision.
 ///
 /// # Errors
 /// Returns validation, feasibility or bounded-search input errors.
@@ -378,12 +432,15 @@ struct Paths<'a> {
     stack: Vec<(usize, usize)>,
     counts: Vec<usize>,
     remaining: Vec<usize>,
+    /// Only yield patterns that cut at least one copy of this row.
+    anchor: Option<usize>,
 }
 
 impl<'a> Paths<'a> {
-    fn new(graph: &'a PatternDag, remaining: &[usize]) -> Self {
+    fn new(graph: &'a PatternDag, remaining: &[usize], anchor: Option<usize>) -> Self {
         Self {
             graph,
+            anchor,
             stack: vec![(0, 0)],
             counts: vec![0; remaining.len()],
             remaining: remaining.to_vec(),
@@ -392,13 +449,14 @@ impl<'a> Paths<'a> {
 
     // Iterative DFS uses O(demand types) memory regardless of represented paths.
     // Every examined arc spends budget, including paths rejected by remaining demand.
-    fn next(&mut self, budget: &mut Budget) -> std::result::Result<Option<Vec<usize>>, ()> {
+    // The slice stays valid until the next call.
+    fn next(&mut self, budget: &mut Budget) -> std::result::Result<Option<&[usize]>, ()> {
         while let Some((node_index, next_arc)) = self.stack.last_mut() {
             let node = &self.graph.nodes[*node_index];
             if node.demand == self.counts.len() {
                 self.stack.pop();
                 if self.counts.iter().any(|&count| count != 0) {
-                    return Ok(Some(self.counts.clone()));
+                    return Ok(Some(&self.counts));
                 }
                 continue;
             }
@@ -410,7 +468,8 @@ impl<'a> Paths<'a> {
                 return Err(());
             }
             *next_arc += 1;
-            if arc.count <= self.remaining[node.demand] {
+            let required = usize::from(self.anchor == Some(node.demand));
+            if (required..=self.remaining[node.demand]).contains(&arc.count) {
                 self.counts[node.demand] = arc.count;
                 self.stack.push((arc.target, 0));
             }
@@ -428,12 +487,15 @@ struct State {
 struct Search<'a> {
     objective: Objective,
     problem: &'a OneDProblem,
+    /// Caller's index of each row in `problem`, which is sorted by length.
+    rows: &'a [usize],
     graphs: &'a [PatternDag],
     incumbent: OneDSolution,
     remaining: Vec<usize>,
     usage: Vec<usize>,
     path: Vec<(usize, Vec<usize>)>,
     waste: u64,
+    shares: Vec<f64>,
     memo: HashMap<State, u64>,
     memo_limit: usize,
     budget: Budget,
@@ -442,13 +504,57 @@ struct Search<'a> {
     truncated: Option<&'static str>,
 }
 
+/// Relative slack for pruning on floating-point estimates. It exceeds the
+/// rounding of at most `MAX_DEPTH` prices plus 128 products and sums, and
+/// the 15 digits kept by [`decimal_cost`].
+const SLACK: f64 = 1e-9;
+
 impl Search<'_> {
+    /// The longest remaining cut, when some bar must take it next.
+    ///
+    /// Only complete packings can beat a complete incumbent, and their bars
+    /// may be opened in any order.
+    fn anchor(&self) -> Option<usize> {
+        if !self.incumbent.unplaced.is_empty() {
+            return None;
+        }
+        self.remaining.iter().position(|&left| left > 0)
+    }
+
+    /// Whether a running estimate must exceed the incumbent's price. Prices
+    /// are added here in search order, which may round differently from the
+    /// public total. Near ties stay open for `Objective::is_better` to settle.
+    fn too_expensive(&self, cost: f64) -> bool {
+        cost * (1.0 - SLACK) > self.incumbent.total_cost
+    }
+
+    /// Whether finishing `counts` in one more bar must lose to the complete
+    /// incumbent. Ties stay open because later ranking keys can still improve.
+    fn cannot_improve(&self, counts: &[usize], cost: f64) -> bool {
+        if !self.incumbent.unplaced.is_empty() {
+            return false;
+        }
+        let rest: f64 = self
+            .remaining
+            .iter()
+            .zip(counts)
+            .zip(&self.shares)
+            .map(|((&left, &used), share)| (left - used) as f64 * share)
+            .sum();
+        match self.objective {
+            Objective::Count => {
+                let bars = (self.path.len() + 1) as f64 + rest;
+                bars * (1.0 - SLACK) > self.incumbent.stock_count as f64
+            }
+            Objective::Cost => self.too_expensive(cost + rest),
+        }
+    }
+
     // Exponential integer demand-state search. The memo table only merges equal
     // remaining demand AND equal stock usage; lower waste then dominates because
-    // bar count, stock cost and all available continuations are identical. The
-    // cache is disabled unless all cost sums are exactly representable integers;
-    // it stores at most exact_pattern_limit records.
-    fn visit(&mut self, cost: f64, last_length: u64) -> Result<()> {
+    // bar count, stock cost and all available continuations are identical. It
+    // stores at most exact_pattern_limit records.
+    fn visit(&mut self, cost: f64) -> Result<()> {
         if !self.budget.spend() {
             self.truncated = Some("search budget");
             return Ok(());
@@ -466,8 +572,7 @@ impl Search<'_> {
             }
             Objective::Cost => {
                 missing < self.incumbent.unplaced.len()
-                    || (missing == self.incumbent.unplaced.len()
-                        && cost <= self.incumbent.total_cost)
+                    || (missing == self.incumbent.unplaced.len() && !self.too_expensive(cost))
             }
         };
         if consider {
@@ -487,18 +592,17 @@ impl Search<'_> {
             self.truncated = Some("selected-bar depth limit");
             return Ok(());
         }
-        if self.memo_limit != 0 {
-            let state = State { remaining: self.remaining.clone(), usage: self.usage.clone() };
-            if let Some(best_waste) = self.memo.get_mut(&state) {
-                if *best_waste <= self.waste {
-                    return Ok(());
-                }
-                *best_waste = self.waste;
-            } else if self.memo.len() < self.memo_limit {
-                self.memo.insert(state, self.waste);
+        let state = State { remaining: self.remaining.clone(), usage: self.usage.clone() };
+        if let Some(best_waste) = self.memo.get_mut(&state) {
+            if *best_waste <= self.waste {
+                return Ok(());
             }
+            *best_waste = self.waste;
+        } else if self.memo.len() < self.memo_limit {
+            self.memo.insert(state, self.waste);
         }
         let graphs = self.graphs;
+        let anchor = self.anchor();
         for (stock_index, graph) in graphs.iter().enumerate() {
             let stock = &self.problem.stock[stock_index];
             if stock.available.is_some_and(|cap| self.usage[stock_index] >= cap) {
@@ -507,11 +611,11 @@ impl Search<'_> {
             let next_cost = cost + stock.cost;
             if self.objective == Objective::Cost
                 && self.incumbent.unplaced.is_empty()
-                && next_cost > self.incumbent.total_cost
+                && self.too_expensive(next_cost)
             {
                 continue;
             }
-            let mut paths = Paths::new(graph, &self.remaining);
+            let mut paths = Paths::new(graph, &self.remaining, anchor);
             loop {
                 let counts = match paths.next(&mut self.budget) {
                     Ok(Some(counts)) => counts,
@@ -522,6 +626,9 @@ impl Search<'_> {
                     }
                 };
                 self.patterns += 1;
+                if self.cannot_improve(counts, next_cost) {
+                    continue;
+                }
                 let adjusted_used: u64 = counts
                     .iter()
                     .zip(&self.problem.demands)
@@ -529,29 +636,14 @@ impl Search<'_> {
                         count as u64 * u64::from(d.length.saturating_add(stock.kerf))
                     })
                     .sum();
-                let length = adjusted_used - u64::from(stock.kerf);
-                // This restriction changes which suffixes are available, so never
-                // combine it with demand-state memoization. Equal-length bars of
-                // the same stock can be ordered by counts without changing cost.
-                if self.memo_limit == 0
-                    && let Some((prev, previous_counts)) = self.path.last()
-                    && (std::cmp::Reverse(length), &stock.name, &counts)
-                        < (
-                            std::cmp::Reverse(last_length),
-                            &self.problem.stock[*prev].name,
-                            previous_counts,
-                        )
-                {
-                    continue;
-                }
                 let waste = u64::from(stock.adjusted_capacity()) - adjusted_used;
-                for (left, &count) in self.remaining.iter_mut().zip(&counts) {
+                for (left, &count) in self.remaining.iter_mut().zip(counts) {
                     *left -= count;
                 }
                 self.usage[stock_index] += 1;
                 self.waste += waste;
-                self.path.push((stock_index, counts));
-                self.visit(next_cost, length)?;
+                self.path.push((stock_index, counts.to_vec()));
+                self.visit(next_cost)?;
                 self.backtrack(waste)?;
                 if self.truncated.is_some() {
                     return Ok(());
@@ -576,14 +668,16 @@ impl Search<'_> {
     }
 
     fn solution(&self) -> Result<OneDSolution> {
+        let mut source_order: Vec<_> = (0..self.rows.len()).collect();
+        source_order.sort_unstable_by_key(|&row| self.rows[row]);
         let mut bins = Vec::with_capacity(self.path.len());
         for (stock_index, counts) in &self.path {
             let mut bin = PackedBin::new(*stock_index);
-            for (demand_index, &count) in counts.iter().enumerate() {
-                let demand = &self.problem.demands[demand_index];
-                for _ in 0..count {
+            for &row in &source_order {
+                let demand = &self.problem.demands[row];
+                for _ in 0..counts[row] {
                     let piece = PieceInstance {
-                        demand_index,
+                        demand_index: self.rows[row],
                         name: demand.name.clone(),
                         length: demand.length,
                     };
@@ -596,14 +690,12 @@ impl Search<'_> {
             }
             bins.push(bin);
         }
-        let unplaced: Vec<_> = self
-            .remaining
+        let unplaced: Vec<_> = source_order
             .iter()
-            .enumerate()
-            .flat_map(|(demand_index, &count)| {
-                let demand = &self.problem.demands[demand_index];
-                (0..count).map(move |_| PieceInstance {
-                    demand_index,
+            .flat_map(|&row| {
+                let demand = &self.problem.demands[row];
+                (0..self.remaining[row]).map(move |_| PieceInstance {
+                    demand_index: self.rows[row],
                     name: demand.name.clone(),
                     length: demand.length,
                 })
@@ -674,13 +766,25 @@ mod tests {
     }
 
     #[test]
-    fn inexact_integer_cost_sums_disable_memoization() {
+    fn costs_tie_only_within_fifteen_digits() {
+        assert_ne!(0.1 + 1.1, 1.2);
+        assert_eq!(decimal_cost(0.1 + 1.1), decimal_cost(1.2));
+        assert_eq!(decimal_cost(0.1 + 1.1), 1.2);
+        // The last cent of a thirteen-digit amount still counts.
+        assert!(decimal_cost(1_234_567_890_123.45) < decimal_cost(1_234_567_890_123.46));
+        for cost in [0.0, f64::MIN_POSITIVE, f64::MAX / 2.0, f64::INFINITY] {
+            assert!((decimal_cost(cost) / cost - 1.0).abs() < 1e-14 || decimal_cost(cost) == cost);
+        }
+    }
+
+    #[test]
+    fn very_large_prices_keep_the_certificate() {
         for cost in [1_u64 << 52, 1_u64 << 54] {
             let mut p = singletons(3);
             p.stock[0].cost = cost as f64;
             let s = solve_1d_min_cost(p, OneDOptions::default()).expect("finite costs");
             assert_eq!(s.total_cost, 3. * cost as f64);
-            assert!(s.exact && s.metrics.notes.iter().any(|note| note.contains("memo_states=0 ")));
+            assert!(s.exact);
         }
     }
 
@@ -697,12 +801,14 @@ mod tests {
         let mut search = Search {
             objective: Objective::Cost,
             problem: &problem,
+            rows: &[0],
             graphs: &[],
             incumbent,
             remaining: vec![0],
             usage: vec![2],
             path: vec![(0, vec![1]), (0, vec![1])],
             waste: 0,
+            shares: vec![0.0],
             memo: HashMap::new(),
             memo_limit: 0,
             budget: Budget::new(1),
@@ -710,7 +816,7 @@ mod tests {
             patterns: 0,
             truncated: None,
         };
-        search.visit(2., 9).expect("full witness");
+        search.visit(2.).expect("full witness");
         assert!(search.incumbent.unplaced.is_empty());
         assert_eq!(search.incumbent.total_cost, 2.);
         search.backtrack(0).expect("restore first copy");
@@ -800,12 +906,14 @@ mod tests {
         let mut search = Search {
             objective: Objective::Count,
             problem: &problem,
+            rows: &[0],
             graphs: &[],
             incumbent,
             remaining: vec![1],
             usage: vec![1],
             path: vec![(0, vec![1])],
             waste: 2,
+            shares: vec![0.0],
             memo: HashMap::from([(state, 5)]),
             memo_limit: 1,
             budget: Budget::new(4),
@@ -813,7 +921,7 @@ mod tests {
             patterns: 0,
             truncated: None,
         };
-        search.visit(1., 9).expect("in-place memo update");
+        search.visit(1.).expect("in-place memo update");
         assert_eq!(search.memo.len(), 1);
         assert_eq!(search.memo.get(&State { remaining: vec![1], usage: vec![1] }), Some(&2));
     }

@@ -568,19 +568,34 @@ private def checkAccountingRow (dim : Dimension) (row : AccountingRow) (source :
       row.waste = materialCapacity dim source.stock - row.used) &&
     decide (row.cost = source.cost ∧ ValidCost source.cost)
 
-/-- Native totals use binary64 addition in emitted layout order. -/
-def sumPrices (dim : Dimension) (prices : List Float) : Float :=
-  let zero : Float := match dim with | .linear => 0.0 | _ => -0.0
-  prices.foldl (· + ·) zero
+/-- Compensated binary64 addition: the running sum and the error it carries. -/
+private def addPrice : Float × Float → Float → Float × Float
+  | (sum, error), price =>
+    let adjusted := price - error
+    let next := sum + adjusted
+    (next, (next - sum) - adjusted)
 
-def sumCost (dim : Dimension) (rows : List AccountingRow) : Float :=
-  sumPrices dim (rows.map AccountingRow.cost)
+private def sumSorted (prices : List Float) : Float :=
+  ((prices.mergeSort (· ≤ ·)).foldl addPrice (0.0, 0.0)).1
+
+/-- Native bar and sheet totals depend only on the prices paid: sorted prices are
+added with compensation, except that a single sheet type charges price times count.
+Native box totals add prices in emitted layout order. -/
+def sumPrices (dim : Dimension) (stocks : List PricedMaterial) (prices : List Float) : Float :=
+  match dim, stocks with
+  | .linear, _ => sumSorted prices
+  | .sheet, [sheet] => sheet.cost * prices.length.toFloat
+  | .sheet, _ => sumSorted prices
+  | .box, _ => prices.foldl (· + ·) (-0.0)
+
+def sumCost (dim : Dimension) (stocks : List PricedMaterial) (rows : List AccountingRow) : Float :=
+  sumPrices dim stocks (rows.map AccountingRow.cost)
 
 def checkAccounting (dim : Dimension) (report : Accounting) : Bool :=
   report.certificate.check &&
   report.rows.all (fun row => report.stocks.any (checkAccountingRow dim row)) &&
   (report.totalWaste == (report.rows.map AccountingRow.waste).sum) &&
-  (report.totalCost == sumCost dim report.rows)
+  (report.totalCost == sumCost dim report.stocks report.rows)
 
 def AccountedRow (dim : Dimension) (stocks : List PricedMaterial) (row : AccountingRow) : Prop :=
   ∃ source ∈ stocks,
@@ -642,7 +657,7 @@ def AccountingSound (dim : Dimension) (report : Accounting) : Prop :=
   ∃ sources, report.sources dim = some sources ∧
     (report.rows.map AccountingRow.used).sum + report.totalWaste =
       (sources.map (materialCapacity dim ∘ PricedMaterial.stock)).sum ∧
-    (report.totalCost == sumPrices dim (sources.map PricedMaterial.cost)) = true
+    (report.totalCost == sumPrices dim report.stocks (sources.map PricedMaterial.cost)) = true
 
 private theorem source_sums (dim : Dimension) (stocks : List PricedMaterial) (rows : List AccountingRow)
     (checked : ∀ row ∈ rows, stocks.any (checkAccountingRow dim row) = true) :

@@ -5,7 +5,7 @@
 //! With mixed prices, also test other moves and swaps when sorting the
 //! layouts can change the floating-point cost sum.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use rand::{SeedableRng, rngs::SmallRng, seq::SliceRandom};
 
@@ -557,8 +557,8 @@ fn box_demand_to_instance(demand: &BoxDemand3D) -> super::model::ItemInstance3D 
 /// anchor points or is at least as good under another anchor the FFD
 /// seed already explored.
 fn candidate_extreme_points(placements: &[Placement3D], bin: &Bin3D) -> Vec<(u32, u32, u32)> {
-    let mut eps: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
-    eps.insert((0, 0, 0));
+    let mut eps = Vec::with_capacity(1 + 3 * placements.len());
+    eps.push((0, 0, 0));
     for placement in placements {
         let x_end = placement.x.saturating_add(placement.width);
         let y_end = placement.y.saturating_add(placement.height);
@@ -566,16 +566,18 @@ fn candidate_extreme_points(placements: &[Placement3D], bin: &Bin3D) -> Vec<(u32
         // A box has positive extents, so a point on a far face
         // cannot anchor a feasible move.
         if x_end < bin.width {
-            eps.insert((x_end, placement.y, placement.z));
+            eps.push((x_end, placement.y, placement.z));
         }
         if y_end < bin.height {
-            eps.insert((placement.x, y_end, placement.z));
+            eps.push((placement.x, y_end, placement.z));
         }
         if z_end < bin.depth {
-            eps.insert((placement.x, placement.y, z_end));
+            eps.push((placement.x, placement.y, z_end));
         }
     }
-    eps.into_iter().collect()
+    eps.sort_unstable();
+    eps.dedup();
+    eps
 }
 
 fn working_bin_used_volumes(working: &WorkingState) -> Vec<u64> {
@@ -947,9 +949,16 @@ fn try_bin_elimination(
     // can be relocated elsewhere, commit the clone.
     let mut trial = working.clone();
     let items_to_move: Vec<WorkingItem> = std::mem::take(&mut trial.bins[target_bin].items);
+    let mut destinations: Vec<Option<Destination>> = trial.bins.iter().map(|_| None).collect();
 
     for item in items_to_move {
-        let placed = relocate_item_into_any_other_bin(&mut trial, problem, target_bin, &item);
+        let placed = relocate_item_into_any_other_bin(
+            &mut trial,
+            problem,
+            target_bin,
+            &item,
+            &mut destinations,
+        );
         if !placed {
             // Relocation failed: abandon the trial.
             return None;
@@ -963,6 +972,25 @@ fn try_bin_elimination(
     Some(snapshot)
 }
 
+/// A bin's placements and anchors, kept until something is placed in it.
+struct Destination {
+    placements: Vec<Placement3D>,
+    eps: Vec<(u32, u32, u32)>,
+    free_volume: u64,
+}
+
+impl Destination {
+    fn new(bin: &WorkingBin, stock: &Bin3D) -> Self {
+        let placements: Vec<_> = bin.items.iter().map(|it| it.placement.clone()).collect();
+        let used: u64 = placements.iter().map(|p| volume_u64(p.width, p.height, p.depth)).sum();
+        Self {
+            eps: candidate_extreme_points(&placements, stock),
+            free_volume: volume_u64(stock.width, stock.height, stock.depth).saturating_sub(used),
+            placements,
+        }
+    }
+}
+
 /// Find any feasible `(destination bin, extreme point, rotation)` for
 /// `item` excluding `skip_bin`, and install it there. Returns `true`
 /// on success.
@@ -971,18 +999,22 @@ fn relocate_item_into_any_other_bin(
     problem: &ThreeDProblem,
     skip_bin: usize,
     item: &WorkingItem,
+    destinations: &mut [Option<Destination>],
 ) -> bool {
+    let volume = volume_u64(item.original_w, item.original_h, item.original_d);
     let bin_count = working.bins.len();
     for dst_bin in 0..bin_count {
         if dst_bin == skip_bin {
             continue;
         }
-        let dst_placements: Vec<Placement3D> =
-            working.bins[dst_bin].items.iter().map(|it| it.placement.clone()).collect();
         let dst_bin_type = &problem.bins[working.bins[dst_bin].bin_index];
-        let eps = candidate_extreme_points(&dst_placements, dst_bin_type);
+        let destination = destinations[dst_bin]
+            .get_or_insert_with(|| Destination::new(&working.bins[dst_bin], dst_bin_type));
+        if volume > destination.free_volume {
+            continue;
+        }
         for (rotation, w, h, d) in item.orientations() {
-            for &(ex, ey, ez) in &eps {
+            for &(ex, ey, ez) in &destination.eps {
                 if placement_feasible(
                     ex,
                     ey,
@@ -993,7 +1025,7 @@ fn relocate_item_into_any_other_bin(
                     dst_bin_type.width,
                     dst_bin_type.height,
                     dst_bin_type.depth,
-                    &dst_placements,
+                    &destination.placements,
                 ) {
                     let new_placement = Placement3D {
                         name: item.name.clone(),
@@ -1014,6 +1046,7 @@ fn relocate_item_into_any_other_bin(
                         allowed_rotations: item.allowed_rotations,
                         placement: new_placement,
                     });
+                    destinations[dst_bin] = None;
                     return true;
                 }
             }
@@ -1024,6 +1057,8 @@ fn relocate_item_into_any_other_bin(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::three_d::model::{Bin3D, BoxDemand3D, RotationMask3D, ThreeDAlgorithm};
 

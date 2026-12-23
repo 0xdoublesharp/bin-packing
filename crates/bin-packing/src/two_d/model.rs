@@ -783,7 +783,6 @@ fn update_coverage(
 }
 
 // Display order depends on used area and labels. A price cap must not.
-// Sum prices in a canonical order and retain low bits lost to rounding.
 fn sheet_cost(
     sheets: &[Sheet2D],
     mut indices: impl ExactSizeIterator<Item = usize>,
@@ -797,19 +796,10 @@ fn sheet_cost(
         }
         sheet.cost * count as f64
     } else {
-        let mut prices = indices
+        let prices = indices
             .map(|i| sheets.get(i).map(|s| s.cost).ok_or_else(unknown))
             .collect::<Result<Vec<_>>>()?;
-        prices.sort_unstable_by(f64::total_cmp);
-        let mut sum = 0.;
-        let mut error = 0.;
-        for price in prices {
-            let adjusted = price - error;
-            let next = sum + adjusted;
-            error = (next - sum) - adjusted;
-            sum = next;
-        }
-        sum
+        crate::price::total_price(prices)
     };
     if !cost.is_finite() {
         return Err(BinPackingError::Unsupported("total sheet cost exceeds f64::MAX".into()));

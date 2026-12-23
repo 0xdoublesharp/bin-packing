@@ -17,6 +17,8 @@ struct State {
     remaining: Vec<usize>,
     unplaced: Vec<usize>,
     cost: f64,
+    /// Bin volume outside its stacks, for ranking.
+    waste: u64,
 }
 
 impl State {
@@ -27,6 +29,7 @@ impl State {
             remaining: problem.packing.problem.demands.iter().map(|d| d.quantity).collect(),
             unplaced: vec![0; problem.packing.problem.demands.len()],
             cost: 0.0,
+            waste: 0,
         }
     }
 
@@ -106,7 +109,7 @@ pub(super) fn solve(
                     let mut child = state.clone();
                     child.skip(demand);
                     if complete {
-                        if compare(&problem, &child, &best, options.objective).is_lt() {
+                        if compare(&child, &best, options.objective).is_lt() {
                             best = child;
                         }
                     } else {
@@ -122,7 +125,7 @@ pub(super) fn solve(
                         let mut child = state.clone();
                         apply(&problem, &empty_spaces, &mut child, movement)?;
                         if complete {
-                            if compare(&problem, &child, &best, options.objective).is_lt() {
+                            if compare(&child, &best, options.objective).is_lt() {
                                 best = child;
                             }
                         } else {
@@ -134,14 +137,18 @@ pub(super) fn solve(
             if complete {
                 break;
             }
-            next.sort_by(|a, b| compare(&problem, a, b, options.objective));
+            next.sort_by(|a, b| compare(a, b, options.objective));
             let mut seen = BTreeSet::new();
-            next.retain(|state| seen.insert(state_key(state)));
-            if next.len() > options.beam_width {
-                truncated = true;
-                next.truncate(options.beam_width);
+            beam = Vec::with_capacity(options.beam_width);
+            for state in next {
+                if seen.insert(state_key(&state)) {
+                    if beam.len() == options.beam_width {
+                        truncated = true;
+                        break;
+                    }
+                    beam.push(state);
+                }
             }
-            beam = next;
         }
     }
     let unplaced = best
@@ -249,11 +256,11 @@ fn candidate_moves(
         if best.as_ref().is_none_or(|old| compare_moves(&movement, old, objective).is_lt()) {
             *best = Some(movement);
         }
-        if moves.contains(&movement) {
+        // Moves that rank equal are the same move, found from two free spaces.
+        let Err(insertion) = moves.binary_search_by(|old| compare_moves(old, &movement, objective))
+        else {
             return;
-        }
-        let insertion =
-            moves.partition_point(|old| !compare_moves(old, &movement, objective).is_gt());
+        };
         if moves.len() < MAX_MOVES {
             moves.insert(insertion, movement);
         } else {
@@ -378,10 +385,10 @@ fn candidate_moves(
         }
     }
     let mut omitted = shortlist_omitted || geometry_omitted;
-    let mut diverse: Vec<_> = best_by_demand.into_iter().flatten().collect();
+    let mut diverse: Vec<_> = best_by_demand.iter().copied().flatten().collect();
     diverse.sort_by(|a, b| compare_moves(a, b, objective));
     for movement in moves {
-        if !diverse.contains(&movement) {
+        if best_by_demand[movement.demand] != Some(movement) {
             if diverse.len() == MAX_MOVES {
                 omitted = true;
                 break;
@@ -547,6 +554,7 @@ fn apply(
     layout.axle_loads = geometry::axle_loads(problem, layout.bin_index, Some(layout), None)
         .ok_or_else(|| geometry::invalid("construction exceeded axle or delivery-stage limits"))?;
     state.remaining[movement.demand] -= 1;
+    state.waste = waste(problem, state);
     Ok(())
 }
 
@@ -571,23 +579,18 @@ fn waste(problem: &LoadingProblem3D, state: &State) -> u64 {
         .sum()
 }
 
-fn compare(
-    problem: &LoadingProblem3D,
-    a: &State,
-    b: &State,
-    objective: PackingObjective3D,
-) -> Ordering {
+fn compare(a: &State, b: &State, objective: PackingObjective3D) -> Ordering {
     a.unplaced.iter().sum::<usize>().cmp(&b.unplaced.iter().sum()).then_with(|| match objective {
         PackingObjective3D::BinCount => a
             .layouts
             .len()
             .cmp(&b.layouts.len())
-            .then_with(|| waste(problem, a).cmp(&waste(problem, b)))
+            .then_with(|| a.waste.cmp(&b.waste))
             .then_with(|| normalize_cost(a.cost).total_cmp(&normalize_cost(b.cost))),
         PackingObjective3D::TotalCost => normalize_cost(a.cost)
             .total_cmp(&normalize_cost(b.cost))
             .then_with(|| a.layouts.len().cmp(&b.layouts.len()))
-            .then_with(|| waste(problem, a).cmp(&waste(problem, b))),
+            .then_with(|| a.waste.cmp(&b.waste)),
     })
 }
 

@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    hash::{BuildHasherDefault, Hasher},
 };
 
 use crate::{BinPackingError, Result};
@@ -244,6 +245,7 @@ fn run_column_generation(
 ) -> usize {
     let mut generated_patterns = 0;
     let mut seen = patterns.iter().cloned().collect::<HashSet<_>>();
+    let mut memo = PriceMemo::default();
     for _ in 0..config.rounds {
         let Ok(dual) = solve_dual_lp(patterns, config.quantities) else {
             break;
@@ -255,6 +257,7 @@ fn run_column_generation(
             config.quantities,
             &dual,
             config.capacity,
+            &mut memo,
             pricing_work,
         ) else {
             notes.push("pricing work limit reached".into());
@@ -370,25 +373,54 @@ const PRICE_SCALE: u64 = 1 << 32;
 const MAX_MEMO_STATES: usize = 1 << 17;
 const MAX_WORK: usize = 1 << 23;
 
+/// Best price and first count for each `(row, remaining capacity)`.
+/// Pricing does millions of lookups on these two small integers, where the
+/// default keyed hash costs more than the recurrence itself.
+type PriceMemo = HashMap<u64, (u64, usize), BuildHasherDefault<MixHasher>>;
+
+fn price_key(row: usize, capacity: u32) -> u64 {
+    (row as u64) << 32 | u64::from(capacity)
+}
+
+/// One multiply, folding the well-mixed high half into the bucket bits.
+#[derive(Default)]
+struct MixHasher(u64);
+
+impl Hasher for MixHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(self.0 ^ u64::from(byte));
+        }
+    }
+    fn write_u64(&mut self, value: u64) {
+        let mixed = (value ^ (value >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = mixed ^ (mixed >> 32);
+    }
+}
+
 fn best_pricing_pattern(
     weights: &[u32],
     quantities: &[usize],
     dual_values: &[f64],
     capacity: u32,
+    cache: &mut PriceMemo,
     work: &mut usize,
 ) -> Option<PricingResult> {
     let prices: Vec<_> = dual_values
         .iter()
         .map(|price| (price.clamp(0.0, 1.0) * PRICE_SCALE as f64) as u64)
         .collect();
-    let mut cache = HashMap::new();
-    let value = price_recursively(0, capacity, weights, quantities, &prices, &mut cache, work)?;
+    cache.clear();
+    let value = price_recursively(0, capacity, weights, quantities, &prices, cache, work)?;
     let total: u64 = prices.iter().zip(quantities).map(|(&p, &q)| p * q as u64).sum();
     let bound = total.div_ceil(value.max(1)) as usize;
     let mut remaining = capacity;
     let mut counts = Vec::with_capacity(weights.len());
     for (index, &weight) in weights.iter().enumerate() {
-        let count = cache[&(index, remaining)].1;
+        let count = cache[&price_key(index, remaining)].1;
         counts.push(count);
         remaining -= weight.saturating_mul(count as u32);
     }
@@ -403,13 +435,13 @@ fn price_recursively(
     weights: &[u32],
     quantities: &[usize],
     prices: &[u64],
-    cache: &mut HashMap<(usize, u32), (u64, usize)>,
+    cache: &mut PriceMemo,
     work: &mut usize,
 ) -> Option<u64> {
     if index == weights.len() {
         return Some(0);
     }
-    let key = (index, remaining_capacity);
+    let key = price_key(index, remaining_capacity);
     if let Some(&(value, _)) = cache.get(&key) {
         return Some(value);
     }
@@ -791,7 +823,7 @@ mod tests {
     };
 
     use super::{
-        Pattern, SearchEntry, best_pricing_pattern, enumerate_patterns, exact_search,
+        Pattern, PriceMemo, SearchEntry, best_pricing_pattern, enumerate_patterns, exact_search,
         initial_patterns, pattern_fits, solve_dual_lp, solve_exact, subtract_pattern,
     };
 
@@ -873,6 +905,7 @@ mod tests {
                                 &quantities,
                                 &prices,
                                 capacity,
+                                &mut PriceMemo::default(),
                                 &mut 1000,
                             )
                             .expect("tiny pricing");
@@ -1075,8 +1108,15 @@ mod tests {
 
     #[test]
     fn pricing_cache_is_independent_of_prefix_counts() {
-        let priced = best_pricing_pattern(&[1, 1, 1], &[1, 1, 1], &[0.1, 0.0, 0.0], 1, &mut 1000)
-            .expect("tiny pricing");
+        let priced = best_pricing_pattern(
+            &[1, 1, 1],
+            &[1, 1, 1],
+            &[0.1, 0.0, 0.0],
+            1,
+            &mut PriceMemo::default(),
+            &mut 1000,
+        )
+        .expect("tiny pricing");
 
         assert_eq!(priced.pattern.counts, vec![1, 0, 0]);
         assert_eq!(priced.value, (0.1 * super::PRICE_SCALE as f64) as u64);
@@ -1313,7 +1353,17 @@ mod tests {
 
     #[test]
     fn interrupted_pricing_and_integer_search_cannot_certify_optimality() {
-        assert!(best_pricing_pattern(&[1, 2], &[4, 3], &[0.1, 0.9], 5, &mut 6).is_none());
+        assert!(
+            best_pricing_pattern(
+                &[1, 2],
+                &[4, 3],
+                &[0.1, 0.9],
+                5,
+                &mut PriceMemo::default(),
+                &mut 6
+            )
+            .is_none()
+        );
         let mut work = super::SearchWork { states: 0, pattern_checks: super::MAX_WORK - 1 };
         let mut cache = HashMap::new();
         let patterns = [Pattern { counts: vec![1, 0] }, Pattern { counts: vec![0, 1] }];
@@ -1392,8 +1442,15 @@ mod tests {
         let weights: [u32; 18] = std::array::from_fn(|i| 1 << i);
         let mut work = super::MAX_WORK;
         assert!(
-            best_pricing_pattern(&weights, &[1; 18], &[0.5; 18], (1 << 18) - 1, &mut work)
-                .is_none()
+            best_pricing_pattern(
+                &weights,
+                &[1; 18],
+                &[0.5; 18],
+                (1 << 18) - 1,
+                &mut PriceMemo::default(),
+                &mut work
+            )
+            .is_none()
         );
         assert!(work > 0);
     }
