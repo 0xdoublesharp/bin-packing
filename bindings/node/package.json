@@ -1,6 +1,6 @@
 {
   "name": "@0xdoublesharp/bin-packing",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Optimize cutting stock, pack sheets and 3D boxes, and nest irregular shapes in Node.js with native Rust bindings.",
   "homepage": "https://github.com/0xdoublesharp/bin-packing#readme",
   "bugs": {
