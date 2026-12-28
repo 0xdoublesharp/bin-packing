@@ -2,7 +2,8 @@
 //! stock first, assign whole blocks to the two children and recurse.
 //! Exact complementary spans and absolute leaf origins implement
 //! BoxRecovery.partition. Only failures are memoized, never coordinates.
-use super::{Block, volume};
+use super::{Block, face, volume};
+use crate::axis::{bits, deficit};
 use std::collections::HashSet;
 
 const LIMIT: usize = 1 << 15;
@@ -43,17 +44,6 @@ struct Splitter<'a, const D: usize> {
     missed: HashSet<(u32, [u32; D])>,
 }
 
-fn bits(mut n: u32) -> impl Iterator<Item = usize> {
-    std::iter::from_fn(move || {
-        if n == 0 {
-            return None;
-        }
-        let i = n.trailing_zeros() as usize;
-        n &= n - 1;
-        Some(i)
-    })
-}
-
 #[derive(Clone, Copy)]
 struct Division {
     sides: [u32; 2],
@@ -88,7 +78,7 @@ impl<const D: usize> Splitter<'_, D> {
                 }
             }
             for (k, ray) in rays.iter().enumerate() {
-                let gap = ray.rotate_left(127 - cap[k] % 128).leading_zeros();
+                let gap = deficit(*ray, cap[k]);
                 if load > u64::from(cap[k] - gap) * u64::from(cap[1 - k]) {
                     self.missed.insert((mask, cap));
                     return false;
@@ -104,18 +94,18 @@ impl<const D: usize> Splitter<'_, D> {
             if allowed == 0 {
                 continue;
             }
-            let area = volume(cap) / u64::from(span);
+            let area = face(cap, k);
             for i in bits(mask) {
                 let a = self.items[i];
                 let cut = a.size[k].min(span - a.size[k]);
                 if cut > 0 && cut <= allowed {
-                    let face = a.volume / u64::from(a.size[k]);
-                    let score = (u128::from(face) << 32) / u128::from(area);
+                    let score = (face(a.size, k) << 32) / area;
                     cuts.push((std::cmp::Reverse(score), k, cut));
                 }
             }
         }
         cuts.sort_unstable();
+        let mut stack = Vec::new();
         for (at, &(_, k, cut)) in cuts.iter().enumerate() {
             if self.left == 0 {
                 return false;
@@ -131,7 +121,7 @@ impl<const D: usize> Splitter<'_, D> {
             // short branches, allow a full descent (Contour.sweep_share).
             let reserve = if self.share && self.left > LIMIT / 16 { self.left * 2 / 3 } else { 0 };
             self.left -= reserve;
-            let found = self.divide(parts, k, mask, origin);
+            let found = self.divide(parts, k, mask, origin, &mut stack);
             self.left += reserve;
             if found {
                 return true;
@@ -166,7 +156,14 @@ impl<const D: usize> Splitter<'_, D> {
         Some(plan)
     }
 
-    fn divide(&mut self, cap: [[u32; D]; 2], axis: usize, mask: u32, origin: [u32; D]) -> bool {
+    fn divide(
+        &mut self,
+        cap: [[u32; D]; 2],
+        axis: usize,
+        mask: u32,
+        origin: [u32; D],
+        stack: &mut Vec<Division>,
+    ) -> bool {
         // The longer child fits every remaining item individually.
         // Force oversize pieces into it before branching on smaller ones.
         let mut root = Division {
@@ -192,7 +189,9 @@ impl<const D: usize> Splitter<'_, D> {
             };
             root = first;
         }
-        let mut stack = vec![root];
+        // Sibling cuts reuse capacity. A budget stop can leave pending plans.
+        stack.clear();
+        stack.push(root);
         while let Some(plan) = stack.pop() {
             if self.left == 0 {
                 return false;

@@ -1,11 +1,12 @@
 //! Native rectangular packing with physical sheet exclusions and explicit objectives.
 
+use crate::axis::gcd;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{ItemInstance2D, Rect, gcd, union_area};
+use super::model::{ItemInstance2D, Rect, union_area};
 use super::{Placement2D, SheetLayout2D, SolverMetrics2D, TwoDProblem, TwoDSolution};
 use crate::axis::{end_with_gap_at_most, fits_trimmed_axis};
 use crate::{BinPackingError, Result};

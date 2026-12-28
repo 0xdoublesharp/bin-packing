@@ -90,4 +90,58 @@ theorem same_moves (pick : Selector) (available : Option Nat) (capacity kerf : N
     simp only [cached, scanned, List.map_map, scores, refresh]
     rw [ih _ (fun l h => positive l (List.mem_cons_of_mem _ h))]
 
+/-- Leaves store room after the next gap, in bar opening order. -/
+inductive RoomTree where
+  | leaf (room : Nat)
+  | branch (left right : RoomTree)
+
+def RoomTree.leaves : RoomTree → List Nat
+  | .leaf room => [room]
+  | .branch l r => l.leaves ++ r.leaves
+
+def RoomTree.maximum : RoomTree → Nat
+  | .leaf room => room
+  | .branch l r => max l.maximum r.maximum
+
+def RoomTree.descend (length : Nat) : RoomTree → Nat
+  | .leaf _ => 0
+  | .branch l r =>
+    if length ≤ l.maximum then l.descend length else r.descend length + l.leaves.length
+
+def RoomTree.firstFit (tree : RoomTree) (length : Nat) : Option Nat :=
+  if length ≤ tree.maximum then some (tree.descend length) else none
+
+/-- A single root check followed by left-first descent finds the same index
+    as a scan, including ties and the case where no bar fits. -/
+theorem first_fit_eq_scan (tree : RoomTree) (length : Nat) :
+    tree.firstFit length = tree.leaves.findIdx? (fun room => decide (length ≤ room)) := by
+  unfold RoomTree.firstFit
+  induction tree with
+  | leaf room =>
+    by_cases fits : length ≤ room <;> simp [RoomTree.maximum, RoomTree.descend, RoomTree.leaves, fits]
+  | branch l r ihl ihr =>
+    rw [RoomTree.leaves, List.findIdx?_append, ← ihl, ← ihr, RoomTree.maximum, RoomTree.descend]
+    by_cases fits : length ≤ l.maximum
+    · have root := Nat.le_trans fits (Nat.le_max_left _ r.maximum)
+      simp only [ite_eq_left root, ite_eq_left fits, Option.some_or]
+    · have right : length ≤ max l.maximum r.maximum ↔ length ≤ r.maximum := by omega
+      simp only [ite_eq_right fits, right, Option.none_or]
+      split <;> rfl
+
+/-- An opening always has a slot, even if the index is limited to stock
+    or to the incumbent's bar count. Each existing bar consumed at least one cut. -/
+theorem indexed_opening {bars done cuts stock cap : Nat}
+    (used : bars ≤ done) (pending : done < cuts)
+    (available : bars < stock) (improves : bars < cap) :
+    bars < min (min cuts stock) cap := by omega
+
+/-- Unopened bars and padding to the next power of two cannot fit a positive cut. -/
+theorem first_fit_padded (tree : RoomTree) (rooms : List Nat) (padding length : Nat)
+    (layout : tree.leaves = rooms ++ List.replicate padding 0) (positive : 0 < length) :
+    tree.firstFit length = rooms.findIdx? (fun room => decide (length ≤ room)) := by
+  have miss : ¬ (0 < padding ∧ decide (length ≤ 0) = true) :=
+    fun h => Nat.not_le_of_gt positive (of_decide_eq_true h.2)
+  rw [first_fit_eq_scan, layout, List.findIdx?_append, List.findIdx?_replicate,
+    ite_eq_right miss, Option.map_none, Option.or_none]
+
 end Packing.BarScan

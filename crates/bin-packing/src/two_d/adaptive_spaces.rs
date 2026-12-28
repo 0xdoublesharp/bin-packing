@@ -14,6 +14,7 @@
 //! opt-in refinement also permits temporary setbacks. Only a complete
 //! packing with strictly fewer sheets can replace the original layout.
 
+use crate::axis::gcd;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
@@ -27,7 +28,7 @@ mod refinement;
 use super::bounds::best_dff_guide;
 use super::contour;
 use super::maxrects::{pack_rect_overlap_dual, pack_rect_swar, swar_contains};
-use super::model::{Rect, gcd};
+use super::model::Rect;
 use super::{Placement2D, SolverMetrics2D, TwoDOptions, TwoDProblem, TwoDSolution};
 
 const MAX_PARTS: usize = 4096;

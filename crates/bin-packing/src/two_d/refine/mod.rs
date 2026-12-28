@@ -2,8 +2,8 @@
 mod check;
 mod model;
 mod search;
-use super::model::gcd;
 use super::{Placement2D, SolverMetrics2D, TwoDOptions, TwoDProblem, TwoDSolution, solve_2d};
+use crate::axis::gcd;
 use crate::{BinPackingError, Result};
 pub use model::{RefinedSolution2D, RefinementReport2D, RefinementSkipReason2D, TwoDRefineOptions};
 

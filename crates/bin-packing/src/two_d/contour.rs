@@ -4,9 +4,8 @@
 
 use std::cmp::Reverse;
 
-use super::model::gcd;
 use super::{Placement2D, SolverMetrics2D, TwoDOptions, TwoDProblem, TwoDSolution, geometry};
-use crate::axis::area_u64;
+use crate::axis::{area_u64, bits, deficit, gcd};
 
 #[cfg(test)]
 #[path = "../../tests/support/contour_ablation.rs"]
@@ -93,11 +92,6 @@ impl Rays {
     }
 }
 
-fn deficit(mask: u128, target: u32) -> u32 {
-    // The zero-length subset is always reachable, so this cannot exceed t.
-    mask.rotate_left(127 - target % 128).leading_zeros()
-}
-
 // Compute two independent lower bounds on unavoidable empty area in O(r)
 // for r runs. Vertical lines have constant headroom within each run. For
 // horizontal lines a monotone stack groups equally wide connected intervals
@@ -140,10 +134,7 @@ fn spans_available(runs: &[Run], pieces: &[Piece], mut missing: u32) -> bool {
     scan(
         runs,
         |w, _, h| {
-            let mut pending = missing;
-            while pending != 0 {
-                let i = pending.trailing_zeros() as usize;
-                pending &= pending - 1;
+            for i in bits(missing) {
                 if pieces[i].tiles.iter().any(|t| t.w != 0 && t.w <= w && t.h <= h) {
                     missing ^= 1 << i;
                 }
@@ -189,14 +180,17 @@ impl Projection {
     }
 }
 
-fn project<const EXACT: bool>(pieces: &[Piece], mut remaining: u32, runs: &[Run]) -> Projection {
+fn subset_rays<const EXACT: bool>(pieces: &[Piece], remaining: u32) -> Rays {
     let mut rays = Rays { x: 1, y: 1 };
-    while remaining != 0 {
-        let i = remaining.trailing_zeros() as usize;
-        remaining &= remaining - 1;
+    for i in bits(remaining) {
         rays = rays.add::<EXACT>(pieces[i].tiles);
     }
-    Projection::new(runs, rays)
+    rays
+}
+
+#[inline]
+fn project<const EXACT: bool>(pieces: &[Piece], remaining: u32, runs: &[Run]) -> Projection {
+    Projection::new(runs, subset_rays::<EXACT>(pieces, remaining))
 }
 
 #[derive(Clone, Copy)]
@@ -310,19 +304,14 @@ impl Builder {
             || orders.into_iter().any(|p| self.sweep(width, slack, Order::Aligned(width, p)))
     }
 
-    fn mixed(&mut self, width: u32, slack: u64) -> bool {
-        let order = Order::Mixed(SpanOrder::Wide);
+    fn mixed(&mut self, width: u32, slack: u64, preference: SpanOrder) -> bool {
+        let order = Order::Mixed(preference);
         self.sweep(width, slack, order) || self.perpendicular(width, slack, order)
     }
 
     // A wide first tile can block an interlocking layout on both sweeps.
-    // After the cutting-tree attempts, diversify the corners with two
-    // short passes per axis. Neither pass restricts the allowed rotations.
     fn alternate(&mut self, width: u32, slack: u64) -> bool {
-        [SpanOrder::ShortSide, SpanOrder::Large].into_iter().any(|preference| {
-            let order = Order::Mixed(preference);
-            self.sweep(width, slack, order) || self.perpendicular(width, slack, order)
-        })
+        self.mixed(width, slack, SpanOrder::ShortSide) || self.mixed(width, slack, SpanOrder::Large)
     }
 
     // If a line through a tile is filled completely, the other parts
@@ -330,20 +319,19 @@ impl Builder {
     // Restrict only the final aligned attempt. Failure tells us nothing
     // about other layouts, including those with gaps on every axis.
     fn supported(&mut self, width: u32, slack: u64) -> bool {
+        let all = (1 << self.pieces.len()) - 1;
         let original = self.pieces.clone();
-        for transpose in [false, true] {
-            self.pieces.clone_from(&original);
-            for i in 0..self.pieces.len() {
-                let mut rays = Rays { x: 1, y: 1 };
-                for (j, piece) in self.pieces.iter().enumerate() {
-                    if i != j {
-                        rays = if width < 128 && self.height < 128 {
-                            rays.add::<true>(piece.tiles)
-                        } else {
-                            rays.add::<false>(piece.tiles)
-                        };
-                    }
-                }
+        'direction: for transpose in [false, true] {
+            if transpose {
+                self.pieces.clone_from(&original);
+            }
+            for i in bits(all) {
+                let others = all ^ (1 << i);
+                let rays = if width < 128 && self.height < 128 {
+                    subset_rays::<true>(&self.pieces, others)
+                } else {
+                    subset_rays::<false>(&self.pieces, others)
+                };
                 for t in &mut self.pieces[i].tiles {
                     let missing = if transpose {
                         deficit(rays.y, self.height - t.h)
@@ -354,9 +342,9 @@ impl Builder {
                         *t = Tile::default();
                     }
                 }
-            }
-            if self.pieces.iter().any(|p| p.tiles.iter().all(|t| t.w == 0)) {
-                continue;
+                if self.pieces[i].tiles.iter().all(|t| t.w == 0) {
+                    continue 'direction;
+                }
             }
             let found = if transpose {
                 self.perpendicular(width, slack, Order::Aligned(self.height, Preference::Supported))
@@ -406,10 +394,7 @@ impl Builder {
             while left != 0 {
                 let i = left.trailing_zeros() as usize;
                 left &= left - 1;
-                let mut right = left;
-                while right != 0 {
-                    let j = right.trailing_zeros() as usize;
-                    right &= right - 1;
+                for j in bits(left) {
                     for a in blocks[i].into_iter().filter(|t| t.w != 0) {
                         for b in blocks[j].into_iter().filter(|t| t.w != 0) {
                             for beside in [true, false] {
@@ -504,13 +489,20 @@ impl Builder {
         // Every allowed tile fits within these axes. For targets below
         // 128, larger sums can never contribute to any predecessor.
         if width < u128::BITS && self.height < u128::BITS {
-            self.fill::<true>(&[root], all, slack, Sweep { project: project::<true>, limit, order })
+            self.fill::<true>(
+                &[root],
+                all,
+                slack,
+                Sweep { project: project::<true>, limit, order },
+                None,
+            )
         } else {
             self.fill::<true>(
                 &[root],
                 all,
                 slack,
                 Sweep { project: project::<false>, limit, order },
+                None,
             )
         }
     }
@@ -526,6 +518,7 @@ impl Builder {
         remaining: u32,
         slack: u64,
         sweep: Sweep<impl Fn(&[Piece], u32, &[Run]) -> Projection + Copy>,
+        known: Option<&Rays>,
     ) -> bool {
         if remaining == 0 {
             return !self.require_slicing || self.slicing(runs.last().map_or(0, |r| r.x + r.w));
@@ -536,7 +529,12 @@ impl Builder {
             return false;
         }
         self.probes += 1;
-        let projection = (sweep.project)(&self.pieces, remaining, runs);
+        // The rays depend only on the unused pieces. A paid corner and
+        // its ordinary alternative have different runs but the same rays.
+        let projection = match known {
+            Some(&rays) => Projection::new(runs, rays),
+            None => (sweep.project)(&self.pieces, remaining, runs),
+        };
         if projection.minimum > slack {
             return false;
         }
@@ -560,8 +558,9 @@ impl Builder {
         let right = runs.get(at + 1).map_or(0, |r| r.h);
         let mut choices = Vec::with_capacity(2 * remaining.count_ones() as usize);
         let mut previous = None;
-        for (i, piece) in self.pieces.iter().enumerate() {
-            if remaining & (1 << i) == 0 || previous == Some(piece.tiles) {
+        for i in bits(remaining) {
+            let piece = &self.pieces[i];
+            if previous == Some(piece.tiles) {
                 continue;
             }
             previous = Some(piece.tiles);
@@ -618,11 +617,12 @@ impl Builder {
                 sweep
             };
             self.path.push((i, run.x, self.height - run.h, tile));
-            if matches!(sweep.order, Order::Mixed(_)) && rest != 0 && slack != 0 {
+            let child = (matches!(sweep.order, Order::Mixed(_)) && rest != 0 && slack != 0)
+                .then(|| (sweep.project)(&self.pieces, rest, &[]).rays);
+            if let Some(rays) = &child {
                 // Leave room to align the next row and column independently.
                 // Use only unplaced tiles. Neither deficit exceeds the free
                 // span, even on cyclic masks (Contour.reservation_span).
-                let rays = (sweep.project)(&self.pieces, rest, &[]).rays;
                 let w = tile.w + deficit(rays.x, run.w - tile.w);
                 let h = tile.h + deficit(rays.y, run.h - tile.h);
                 let cost = area_u64(w, h) - area_u64(tile.w, tile.h);
@@ -635,6 +635,7 @@ impl Builder {
                         rest,
                         slack - cost,
                         sweep,
+                        Some(rays),
                     )
                 {
                     return true;
@@ -642,7 +643,13 @@ impl Builder {
             }
             let next = Profile::cover(runs, at, tile.w, tile.h);
             let order = sweep.order.next(run.w - tile.w);
-            if self.fill::<SPLIT>(next.as_slice(), rest, slack, Sweep { order, ..sweep }) {
+            if self.fill::<SPLIT>(
+                next.as_slice(),
+                rest,
+                slack,
+                Sweep { order, ..sweep },
+                child.as_ref(),
+            ) {
                 return true;
             }
             self.path.pop();
@@ -658,6 +665,7 @@ impl Builder {
                 remaining,
                 slack - void,
                 Sweep { order: sweep.order.next(0), ..sweep },
+                SPLIT.then_some(&projection.rays),
             )
     }
 }
@@ -698,11 +706,11 @@ pub(super) fn retry_candidate(
         (copies > 1 && builder.search(width, slack))
             || (slack > 0 && builder.fixed_joins(width, slack, false))
             || builder.aligned(width, slack)
-            || builder.mixed(width, slack)
+            || builder.mixed(width, slack, SpanOrder::Wide)
             || builder.joined(width, slack)
             || (slack == 0 && builder.fixed_joins(width, slack, false))
-            || (!options.guillotine_required && builder.alternate(width, slack))
-            || (!options.guillotine_required && builder.supported(width, slack))
+            || (!options.guillotine_required
+                && (builder.alternate(width, slack) || builder.supported(width, slack)))
             || (slack > 0 && builder.fixed_joins(width, slack, true))
     })
     .map(|(layout, _)| layout)
@@ -720,34 +728,29 @@ fn candidate_with(
     if !(1..=1 << 15).contains(&copies) || sheet.quantity.is_some_and(|n| n < copies) {
         return None;
     }
-    // Equal geometry may be supplied in different rows. Assign each
-    // position its own source per sheet, preserving the emitted path order.
-    let mut sources = Vec::new();
+    let sources = crate::block_join::assignments(
+        &problem.demands,
+        copies,
+        MAX_PARTS,
+        |d| d.quantity,
+        |d| (d.width, d.height, d.can_rotate),
+    )?;
+    let groups = sources.groups(problem.demands.iter().map(|d| d.quantity));
     let mut slots = Vec::new();
-    let fit = if copies > 1 && problem.demands.iter().any(|d| !d.quantity.is_multiple_of(copies)) {
-        sources = crate::block_join::assignments(
-            &problem.demands,
-            copies,
-            MAX_PARTS,
-            |d| d.quantity,
-            |d| (d.width, d.height, d.can_rotate),
-        )?;
-        let groups = sources.chunks_exact(copies).map(|g| (g[0], 1));
-        fit_padded(sheet, &problem.demands, groups.len(), groups, true, |builder, width, slack| {
-            if !search(builder, width, slack) {
-                return false;
+    let fit = fit_padded(
+        sheet,
+        &problem.demands,
+        sources.slots,
+        groups,
+        true,
+        |builder, width, slack| {
+            let found = search(builder, width, slack);
+            if found && sources.mixed() {
+                slots.extend(builder.path.iter().map(|entry| entry.0));
             }
-            slots.extend(builder.path.iter().map(|entry| entry.0));
-            true
-        })?
-    } else {
-        if problem.demands.len() > MAX_PARTS {
-            return None;
-        }
-        let n = problem.demands.iter().map(|d| d.quantity).sum::<usize>() / copies;
-        let groups = problem.demands.iter().enumerate().map(|(i, d)| (i, d.quantity / copies));
-        fit_padded(sheet, &problem.demands, n, groups, true, search)?
-    };
+            found
+        },
+    )?;
     let guillotine = fit.slicing();
     if options.guillotine_required && !guillotine {
         return None;
@@ -763,17 +766,9 @@ fn candidate_with(
     } else {
         "repeated layout reaches the sheet count lower bound"
     };
-    // Contour.replicate_layout and BoxRecovery.assign_slots. Only
-    // the labels differ between these copies of the checked layout.
-    let mut layouts: Vec<_> = std::iter::repeat_n((0, placements), copies).collect();
-    if !slots.is_empty() {
-        for (copy, (_, layout)) in layouts.iter_mut().enumerate() {
-            for (p, &slot) in layout.iter_mut().zip(&slots) {
-                let row = sources[slot * copies + copy];
-                p.name.clone_from(&problem.demands[row].name);
-            }
-        }
-    }
+    let layouts = sources.layouts(placements, slots.iter().copied(), |p, row| {
+        p.name.clone_from(&problem.demands[row].name);
+    });
     let solution = TwoDSolution::from_layouts(
         "contour",
         guillotine,
@@ -1122,7 +1117,7 @@ mod tests {
         };
         for runs in [&[][..], &[Run { x: 0, w: 1, h: 0 }][..]] {
             let sweep = Sweep { project: project::<true>, limit: 5, order: Order::Contact };
-            assert!(!builder.fill::<true>(runs, 1, 0, sweep));
+            assert!(!builder.fill::<true>(runs, 1, 0, sweep, None));
             assert!(builder.path.is_empty());
         }
         assert_eq!(builder.probes, 2);

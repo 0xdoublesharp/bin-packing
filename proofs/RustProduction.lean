@@ -100,6 +100,17 @@ theorem scale_load_limit_refines (w h copies : BitVec 32) :
     Nat.not_le_of_lt total, Nat.mod_eq_of_lt (axis w), Nat.mod_eq_of_lt (axis h),
     Nat.mod_eq_of_lt area, Nat.mod_eq_of_lt total]
 
+/-- Bounds.sheet_count_product_fits supplies the range precondition.
+Both builds take exactly the branch in Bounds.sheet_count_scan. -/
+theorem exceeds_sheet_count_refines (load best capacity : BitVec 128)
+    (fits : best.toNat * capacity.toNat < 2^128) :
+    exceeds_sheet_count_checked load best capacity =
+      some (decide (best.toNat * capacity.toNat < load.toNat)) ∧
+    exceeds_sheet_count_optimized load best capacity =
+      some (decide (best.toNat * capacity.toNat < load.toNat)) := by
+  simp [exceeds_sheet_count_checked, exceeds_sheet_count_optimized,
+    Nat.not_le_of_lt fits, Nat.mod_eq_of_lt fits]
+
 theorem add_charge_u32_refines (n x y u v : BitVec 32)
     (first : x.toNat * y.toNat < 2^32) (second : u.toNat * v.toNat < 2^32)
     (total : n.toNat + ScaleLoad.charge x.toNat y.toNat u.toNat v.toNat < 2^32) :

@@ -1,4 +1,33 @@
-//! Material totals that depend only on which prices are paid.
+//! Consistent price comparisons and material totals across solvers.
+
+pub(crate) fn default_cost() -> f64 {
+    1.0
+}
+
+/// A total ordering for cost tie-breaks. Bitwise equality agrees with
+/// `total_cmp` even for signed zero and identical NaN payloads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OrderedFloat(pub f64);
+
+impl PartialEq for OrderedFloat {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for OrderedFloat {}
+
+impl PartialOrd for OrderedFloat {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrderedFloat {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
 
 /// Sums non-negative prices, whatever order they arrive in.
 ///
@@ -25,7 +54,19 @@ pub(crate) fn total_price(mut prices: Vec<f64>) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::total_price;
+    use super::{OrderedFloat, total_price};
+
+    #[test]
+    fn price_keys_agree_with_total_order() {
+        let values = [-0.0, 0.0, 1.0, f64::MAX, f64::INFINITY, f64::NAN];
+        for a in values {
+            for b in values {
+                let (x, y) = (OrderedFloat(a), OrderedFloat(b));
+                assert_eq!(x.cmp(&y), a.total_cmp(&b));
+                assert_eq!(x == y, x.cmp(&y).is_eq());
+            }
+        }
+    }
 
     #[test]
     fn totals_ignore_order_and_keep_low_bits() {

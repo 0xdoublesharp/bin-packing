@@ -536,6 +536,7 @@ def check(bindings):
                     ('scale_threshold', ('u32',) * 3, 'u32'),
                     ('scale_floor', ('u32', 'u32'), 'u32'),
                     ('scale_load_limit', ('u32',) * 3, 'u128'),
+                    ('exceeds_sheet_count', ('u128',) * 3, 'bool'),
                     ('add_charge_u32', ('u32',) * 5, 'u32'),
                     ('add_charge_u64', ('u64',) * 5, 'u64'),
                     ('enclosure_loss', ('u64',) * 3, 'u64'),
@@ -562,6 +563,7 @@ def check(bindings):
             build_generated(work, lean, env, module, definitions)
         for proof in proofs:
             subprocess.run([*lean, proof], cwd=PROOFS, env=env, check=True)
+        return len({spec[2] for _, specs in processes for spec in specs})
 
 
 def main():
@@ -577,11 +579,11 @@ def main():
     if args.audit_tcb:
         audit_tcb()
         return 0
-    check(args.bindings)
+    predicates = check(args.bindings)
     if args.bindings:
         print('Lean checked Node and wasm32 safe integers and both payload-addition MIR profiles.')
     else:
-        print('Lean checked eleven production Rust arithmetic predicates in dev and release MIR.')
+        print(f'Lean checked {predicates} production Rust arithmetic predicates in dev and release MIR.')
     return 0
 
 

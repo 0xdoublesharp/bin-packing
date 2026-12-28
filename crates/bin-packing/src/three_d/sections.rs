@@ -8,6 +8,7 @@
 //! all end at or before x (Optimality.section_step).
 use super::common::{build_solution, placement_feasible, volume_u64};
 use super::{Placement3D, Rotation3D, SolverMetrics3D, ThreeDProblem, ThreeDSolution};
+use crate::axis::{bits, deficit};
 use std::cmp::Reverse;
 
 // Area fits u32; even 32 maximum box volumes fit u64.
@@ -40,17 +41,6 @@ struct Search {
     limit: usize,
 }
 
-fn bits(mut mask: u32) -> impl Iterator<Item = usize> {
-    std::iter::from_fn(move || {
-        if mask == 0 {
-            return None;
-        }
-        let i = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        Some(i)
-    })
-}
-
 fn reachable(mask: u128, length: u32) -> bool {
     mask & (1 << (length % 128)) != 0
 }
@@ -67,19 +57,10 @@ impl Search {
     // axes. Each other copy can contribute at most once. Eliminate only
     // unsupported orientations in this sweep (BoxRecovery.transverse_support).
     fn restrict(&mut self, all: u32) -> bool {
+        let [_, h, d] = self.cap;
         for row in bits(all) {
-            let [_, h, d] = self.cap;
-            let mut ys = 1u128;
-            let mut zs = 1u128;
-            let mut areas = 1u128;
-            for other in bits(all ^ (1 << row)) {
-                let (y, z, area) = (ys, zs, areas);
-                for t in &self.pieces[other] {
-                    ys |= extend(y, t.size[1], h);
-                    zs |= extend(z, t.size[2], d);
-                    areas |= area.rotate_left(t.size[1] * t.size[2]);
-                }
-            }
+            // All orientations fit at the origin. Keep short axes exact even on deep retries.
+            let [ys, zs, areas, _] = self.projections(all ^ (1 << row), u32::MAX, self.cap);
             self.pieces[row].retain(|t| {
                 reachable(ys, h - t.size[1])
                     && reachable(zs, d - t.size[2])
@@ -122,9 +103,9 @@ impl Search {
     // uncovered area. Each shift reads the *old* mask, so a box can
     // contribute at most one orientation. Modulo 128, collisions only
     // admit extra choices (Contour.section_projection).
-    fn projections(&self, left: u32, width: u32) -> [u128; 4] {
+    #[inline]
+    fn projections(&self, left: u32, width: u32, cap: [u32; 3]) -> [u128; 4] {
         let mut mask = [1u128; 4];
-        let cap = if self.cyclic { [128; 3] } else { self.cap };
         for i in bits(left) {
             let old = mask;
             for t in &self.pieces[i] {
@@ -164,6 +145,7 @@ impl Search {
             }
         }
         let width = self.cap[0] - x;
+        let cap = if self.cyclic { [128; 3] } else { self.cap };
         let mut choices = Vec::new();
         for row in bits(left) {
             // Equal copies have identical continuations. Always take the
@@ -185,7 +167,7 @@ impl Search {
                     continue;
                 }
                 let [ys, zs, areas, widths] =
-                    *reach.get_or_insert_with(|| self.projections(rest, width));
+                    *reach.get_or_insert_with(|| self.projections(rest, width, cap));
                 if !reachable(ys, y_end - y - h)
                     || !reachable(zs, z_end - z - d)
                     || !reachable(areas, area - h * d)
@@ -195,7 +177,7 @@ impl Search {
                 // Each footprint covers a disjoint set of x-rays. Count
                 // the gaps behind the proposed box, in the open area,
                 // and behind each active box (Contour.section_waste).
-                let gap = |len: u32| widths.rotate_left(127 - len % 128).leading_zeros();
+                let gap = |len| deficit(widths, len);
                 let mut loss = volume_u64(gap(width - w), h, d)
                     + u64::from(area - h * d) * u64::from(gap(width));
                 for i in bits(active) {
@@ -274,7 +256,7 @@ impl Search {
             if forced > slack {
                 break;
             }
-            let [_, _, areas, _] = self.projections(left, self.cap[0] - cut);
+            let [_, _, areas, _] = self.projections(left, self.cap[0] - cut, self.cap);
             // Enumerate nonempty subsets of eligible in increasing mask
             // order. Require at least one end at this cut so a subset
             // is tried only once. Failed subsets also consume visits.
@@ -345,15 +327,15 @@ fn attempt(
         |d| d.quantity,
         |d| (d.width, d.height, d.depth, d.allowed_rotations),
     )?;
-    let n = source.len() / copies;
+    let n = source.slots;
     let cap = [bin.width, bin.height, bin.depth];
     let capacity = volume_u64(bin.width, bin.height, bin.depth);
     let mut slack = capacity;
     let mut pieces = Vec::with_capacity(n);
-    let mut previous = Vec::with_capacity(n);
-    for &row in source.iter().step_by(copies) {
+    let mut rows = Vec::with_capacity(n);
+    for (row, count) in source.groups(problem.demands.iter().map(|d| d.quantity)) {
         let d = &problem.demands[row];
-        slack = slack.checked_sub(volume_u64(d.width, d.height, d.depth))?;
+        slack = slack.checked_sub(volume_u64(d.width, d.height, d.depth) * count as u64)?;
         let mut tiles = Vec::<Tile>::new();
         for rotation in d.allowed_rotations.iter() {
             let (w, h, z) = rotation.apply(d.width, d.height, d.depth);
@@ -365,20 +347,19 @@ fn attempt(
         if tiles.is_empty() {
             return None;
         }
-        previous.push(pieces.iter().rposition(|p| *p == tiles).map_or(0, |i| 1 << i));
-        pieces.push(tiles);
+        rows.extend(std::iter::repeat_n(row, count));
+        pieces.extend(std::iter::repeat_n(tiles, count));
     }
     let mut search = Search {
         cap,
         pieces,
-        previous,
+        previous: Vec::new(),
         path: Vec::with_capacity(n),
         prefer_volume: false,
         cyclic: false,
         visits: 0,
         limit: 0,
     };
-    let all = u32::MAX >> (MAX_BOXES - n);
     if slack > 0
         && (!deep || slack <= capacity / 8)
         && let Some((origins, visits)) =
@@ -390,20 +371,26 @@ fn attempt(
             let hi = std::array::from_fn(|k| lo[k] + tile.size[k]);
             search.path.push(Entry { row, tile, lo, hi });
         }
-        return replay(problem, &source, search, 0, true, copies);
+        return replay(problem, &source, &rows, search, 0, true);
     }
     // When the unused space could hold an average part, full transverse
     // sections are a poor model. Leave open space to the space constructors.
     if slicing || slack * n as u64 > capacity {
         return None;
     }
+    let all = u32::MAX >> (MAX_BOXES - n);
     let original = search.pieces.clone();
+    search.previous = (0..n)
+        .map(|i| original[..i].iter().rposition(|p| *p == original[i]).map_or(0, |j| 1 << j))
+        .collect();
     for axis in 0..3 {
-        search.cap = cap;
-        search.cap.rotate_left(axis);
-        search.pieces.clone_from(&original);
-        for t in search.pieces.iter_mut().flatten() {
-            t.size.rotate_left(axis);
+        if axis != 0 {
+            search.cap = cap;
+            search.cap.rotate_left(axis);
+            search.pieces.clone_from(&original);
+            for t in search.pieces.iter_mut().flatten() {
+                t.size.rotate_left(axis);
+            }
         }
         if !search.restrict(all) {
             continue;
@@ -421,7 +408,7 @@ fn attempt(
             search.cyclic = deep;
             search.limit = search.visits + budget;
             if search.fill(0, all, 0, slack) {
-                return replay(problem, &source, search, axis, false, copies);
+                return replay(problem, &source, &rows, search, axis, false);
             }
             // Reordering cannot help if the first traversal exhausted the tree.
             if search.visits < search.limit {
@@ -436,20 +423,20 @@ fn attempt(
 // placement independently of the search. See BoxRecovery.replay_valid.
 fn replay(
     problem: &ThreeDProblem,
-    source: &[usize],
+    source: &crate::block_join::Assignments,
+    rows: &[usize],
     search: Search,
     axis: usize,
     slicing: bool,
-    copies: usize,
 ) -> Option<ThreeDSolution> {
     let bin = &problem.bins[0];
     let mut seen = 0u32;
-    if search.path.len() * copies != source.len() {
+    if search.path.len() != source.slots {
         return None;
     }
     let mut placements = Vec::with_capacity(search.path.len());
     for entry in &search.path {
-        let d = &problem.demands[*source.get(entry.row * copies)?];
+        let d = &problem.demands[*rows.get(entry.row)?];
         let rotation = entry.tile.rotation;
         if seen & (1 << entry.row) != 0 || !d.allowed_rotations.contains(rotation) {
             return None;
@@ -489,18 +476,9 @@ fn replay(
         explored_states: search.visits,
         ..Default::default()
     };
-    // Only source labels vary between identical slots. Every other
-    // attribute was checked on the representative copy above.
-    let mut bins = Vec::with_capacity(copies);
-    bins.push((0, placements));
-    for copy in 1..copies {
-        let mut repeated = bins[0].1.clone();
-        for (placement, entry) in repeated.iter_mut().zip(&search.path) {
-            let row = source[entry.row * copies + copy];
-            placement.name.clone_from(&problem.demands[row].name);
-        }
-        bins.push((0, repeated));
-    }
+    let bins = source.layouts(placements, search.path.iter().map(|entry| entry.row), |p, row| {
+        p.name.clone_from(&problem.demands[row].name);
+    });
     build_solution(
         if slicing { "slicing_joins" } else { "section_sweep" },
         &problem.bins,

@@ -23,7 +23,7 @@ mod pricing;
 ///
 /// Quantities stay compressed. For D demand rows and at most 47 scales per
 /// axis, the geometric calculation takes O(D log D + D × Sx × Sy) time and
-/// O(D) space, including the sorted breakpoints and per-demand weights.
+/// O(D) space, including the sorted breakpoints and fitting orientations.
 ///
 /// # Errors
 /// Returns public problem validation or individual-fit errors.
@@ -48,7 +48,12 @@ pub fn lower_bound_2d(problem: &TwoDProblem) -> Result<usize> {
     if problem.sheets.len() != 1 || problem.sheets[0].edge_kerf_relief {
         return Ok(area_bound);
     }
-    Ok(area_bound.max(geometric_bound(problem)))
+    Ok(area_bound.max(geometric_bound(problem, false).lower))
+}
+
+// Checked against dev and release MIR (RustProduction.exceeds_sheet_count_refines).
+fn exceeds_sheet_count(load: u128, best: u128, capacity: u128) -> bool {
+    best * capacity < load
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,14 +179,16 @@ struct DemandOrientations {
 // (including kerf-padded coordinates `(w + k, h + k)` inside `(W + k, H + k)` when
 // edge kerf relief is off): compact each axis along the separating-interval
 // precedence graph, whose paths still fit in the transformed capacity.
-fn geometric_bound_with_guide(problem: &TwoDProblem) -> (usize, Vec<u64>, (AxisScale, AxisScale)) {
+fn geometric_bound(problem: &TwoDProblem, with_guide: bool) -> RefinementGuide {
+    let count_only = |lower| RefinementGuide {
+        lower,
+        weights: Vec::new(),
+        pair: (AxisScale::Identity, AxisScale::Identity),
+    };
     let sheet = &problem.sheets[0];
     let k = sheet.kerf;
-    let Some(cap_w) = sheet.width.checked_add(k) else {
-        return (0, Vec::new(), (AxisScale::Identity, AxisScale::Identity));
-    };
-    let Some(cap_h) = sheet.height.checked_add(k) else {
-        return (0, Vec::new(), (AxisScale::Identity, AxisScale::Identity));
+    let Some((cap_w, cap_h)) = sheet.width.checked_add(k).zip(sheet.height.checked_add(k)) else {
+        return count_only(0);
     };
     let mut x_dims = Vec::with_capacity(problem.demands.len() * 2);
     let mut y_dims = Vec::with_capacity(problem.demands.len() * 2);
@@ -198,15 +205,13 @@ fn geometric_bound_with_guide(problem: &TwoDProblem) -> (usize, Vec<u64>, (AxisS
             };
             let mut orientations =
                 DemandOrientations { dimensions: [(0, 0); 2], count: 0, quantity: demand.quantity };
-            for (width, height, _) in item.orientations() {
-                if width <= sheet.width && height <= sheet.height {
-                    let pw = width.saturating_add(k);
-                    let ph = height.saturating_add(k);
-                    orientations.dimensions[orientations.count] = (pw, ph);
-                    orientations.count += 1;
-                    x_dims.push(pw);
-                    y_dims.push(ph);
-                }
+            for (width, height, _) in item.orientations_on(sheet) {
+                let pw = width + k;
+                let ph = height + k;
+                orientations.dimensions[orientations.count] = (pw, ph);
+                orientations.count += 1;
+                x_dims.push(pw);
+                y_dims.push(ph);
             }
             debug_assert!(orientations.count > 0);
             orientations
@@ -214,42 +219,53 @@ fn geometric_bound_with_guide(problem: &TwoDProblem) -> (usize, Vec<u64>, (AxisS
         .collect();
     let x_scales = enhanced_axis_scales(cap_w, &x_dims);
     let y_scales = enhanced_axis_scales(cap_h, &y_dims);
-    let ny = y_scales.len();
     // All generated scales have positive capacity. Identity and threshold
     // preserve C, floor divisors are at most C, and FS gives k*C for k >= 1.
     let x_caps: Vec<u64> = x_scales.iter().map(|s| s.apply(cap_w, cap_w)).collect();
     let y_caps: Vec<u64> = y_scales.iter().map(|s| s.apply(cap_h, cap_h)).collect();
 
     let loads = loads::table(&demands, (cap_w, &x_scales), (cap_h, &y_scales));
+    let pairs = x_caps.iter().enumerate().flat_map(|(xi, &cx)| {
+        y_caps.iter().enumerate().map(move |(yi, &cy)| ((xi, yi), u128::from(cx) * u128::from(cy)))
+    });
+    let cells = pairs.zip(loads);
+    if !with_guide {
+        // Bounds.sheet_count_scan: only a load above best * capacity can raise
+        // the count. Each copy fits, so best <= u32::MAX. Capacity is at
+        // most 36 * u32::MAX², keeping the product within u128.
+        let mut best = 0;
+        for ((_, capacity), load) in cells {
+            if exceeds_sheet_count(load, best, capacity) {
+                best = load.div_ceil(capacity);
+            }
+        }
+        return count_only(best as usize);
+    }
 
     let mut best_lb = 0usize;
     let mut best_ratio_num = 0u128;
     let mut best_ratio_den = 1u128;
     let mut best_pair = (0usize, 0usize);
-    for (xi, &cx) in x_caps.iter().enumerate() {
-        for (yi, &cy) in y_caps.iter().enumerate() {
-            let capacity = u128::from(cx) * u128::from(cy);
-            let load = loads[xi * ny + yi];
-            let lb = load.div_ceil(capacity) as usize;
-            // Break ties by higher fractional dual density `load / capacity` (compared via
-            // scaled cross-multiplication or f64 fallback to avoid u128 overflow).
-            let better = if lb != best_lb {
-                lb > best_lb
-            } else {
-                match (load.checked_mul(best_ratio_den), best_ratio_num.checked_mul(capacity)) {
-                    (Some(lhs), Some(rhs)) => lhs > rhs,
-                    _ => {
-                        (load as f64 / capacity as f64)
-                            > (best_ratio_num as f64 / best_ratio_den as f64)
-                    }
+    for ((pair, capacity), load) in cells {
+        let lb = load.div_ceil(capacity) as usize;
+        // Break ties by higher fractional dual density `load / capacity` (compared via
+        // scaled cross-multiplication or f64 fallback to avoid u128 overflow).
+        let better = if lb != best_lb {
+            lb > best_lb
+        } else {
+            match (load.checked_mul(best_ratio_den), best_ratio_num.checked_mul(capacity)) {
+                (Some(lhs), Some(rhs)) => lhs > rhs,
+                _ => {
+                    (load as f64 / capacity as f64)
+                        > (best_ratio_num as f64 / best_ratio_den as f64)
                 }
-            };
-            if better {
-                best_lb = lb;
-                best_ratio_num = load;
-                best_ratio_den = capacity;
-                best_pair = (xi, yi);
             }
+        };
+        if better {
+            best_lb = lb;
+            best_ratio_num = load;
+            best_ratio_den = capacity;
+            best_pair = pair;
         }
     }
     let (bxi, byi) = best_pair;
@@ -267,7 +283,7 @@ fn geometric_bound_with_guide(problem: &TwoDProblem) -> (usize, Vec<u64>, (AxisS
                 .min(u128::from(u64::MAX)) as u64
         })
         .collect();
-    (best_lb, weights, (sx, sy))
+    RefinementGuide { lower: best_lb, weights, pair: (sx, sy) }
 }
 
 /// Cached scales for a validated, single-stock problem without edge relief.
@@ -281,8 +297,7 @@ pub(super) struct RefinementGuide {
 impl RefinementGuide {
     pub(super) fn new(problem: &TwoDProblem) -> Self {
         debug_assert!(matches!(problem.sheets.as_slice(), [s] if !s.edge_kerf_relief));
-        let (lower, weights, pair) = geometric_bound_with_guide(problem);
-        Self { lower, weights, pair }
+        geometric_bound(problem, true)
     }
 
     /// Share the unlifted lower bound and dual weights with the first start.
@@ -295,10 +310,6 @@ impl RefinementGuide {
     pub(super) fn strengthen(self, problem: &TwoDProblem, incumbent: usize) -> (usize, Vec<u64>) {
         (lift::strengthen(problem, incumbent, self.lower, self.pair), self.weights)
     }
-}
-
-fn geometric_bound(problem: &TwoDProblem) -> usize {
-    geometric_bound_with_guide(problem).0
 }
 
 /// Compute the strongest single-stock DFF lower bound together with per-demand
@@ -333,8 +344,8 @@ pub(super) fn best_dff_guide(
     {
         return Some((area_lb, Vec::new()));
     }
-    let (geo_lb, weights, _) = geometric_bound_with_guide(problem);
-    Some((area_lb.max(geo_lb), weights))
+    let guide = RefinementGuide::new(problem);
+    Some((area_lb.max(guide.lower), guide.weights))
 }
 
 #[cfg(test)]
@@ -430,6 +441,33 @@ mod tests {
     }
 
     #[test]
+    fn count_matches_priced_bound_with_kerf_and_mixed_rotations() {
+        let mut input = problem(17, 11, &[(8, 5, true), (4, 14, true), (7, 6, false)]);
+        for kerf in 0..=5 {
+            input.sheets[0].kerf = kerf;
+            for copies in [1, 9, u32::MAX as usize - 2] {
+                input.demands[0].quantity = copies;
+                let guide = RefinementGuide::new(&input);
+                assert_eq!(lower_bound_2d(&input).expect("fitting orientations"), guide.lower);
+                assert_eq!(guide.weights.len(), input.demands.len());
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_guide_breaks_count_ties_by_density() {
+        let input = problem(4, 4, &[(3, 3, false)]);
+        let count = geometric_bound(&input, false);
+        let guide = RefinementGuide::new(&input);
+        assert_eq!(count.lower, guide.lower);
+        assert!(count.weights.is_empty());
+        // The identity pair already gives one sheet. The first pair to
+        // reach full density wins over all subsequent equally dense pairs.
+        assert_eq!(guide.pair, (AxisScale::Floor(3), AxisScale::Floor(3)));
+        assert_eq!(guide.weights, [1]);
+    }
+
+    #[test]
     fn scale_sampling_uses_distinct_breakpoints_in_dimension_order() {
         let mut dims: Vec<_> = (1..=48).rev().collect();
         // Endpoints add no breakpoint. A long dimension of 190 produces
@@ -454,6 +492,7 @@ mod tests {
             // The public limits reject this stock. The internal guide
             // must also avoid wrapping a padded dimension into a price.
             assert!(p.validate().is_err());
+            assert_eq!(geometric_bound(&p, false).lower, 0);
             assert_eq!(best_dff_guide(&p, None), Some((1, Vec::new())));
         }
     }
@@ -554,7 +593,9 @@ mod tests {
                         let parts = [a, b, c];
                         let input = problem(width, height, &parts);
                         let base = lower_bound_2d(&input).expect("individually fitting parts");
-                        let (bound, _) = RefinementGuide::new(&input).strengthen(&input, 3);
+                        let guide = RefinementGuide::new(&input);
+                        assert_eq!(base, guide.lower);
+                        let (bound, _) = guide.strengthen(&input, 3);
                         assert!(bound >= base);
                         assert!(
                             bound <= brute_force_count(width, height, &parts),
@@ -589,7 +630,12 @@ mod tests {
     fn aggregate_area_stays_wide_at_maximum_dimensions_and_quantity() {
         let mut input = problem(1 << 30, 1 << 30, &[(1 << 30, 1 << 30, false)]);
         input.demands[0].quantity = u32::MAX as usize;
-        assert_eq!(lower_bound_2d(&input).expect("wide aggregate"), u32::MAX as usize);
+        for kerf in [0, (1 << 29) - 1] {
+            input.sheets[0].kerf = kerf;
+            let bound = lower_bound_2d(&input).expect("wide aggregate");
+            assert_eq!(bound, u32::MAX as usize);
+            assert_eq!(bound, RefinementGuide::new(&input).lower);
+        }
     }
 
     #[test]

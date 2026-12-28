@@ -2,7 +2,54 @@
 //! on both transverse axes. Gaps are charged once, when the smaller
 //! bounding blocks are replaced by their enclosure (BoxRecovery.budget).
 
+use crate::axis::bits;
+
 mod split;
+
+/// Source rows for a layout repeated across identical bins. Store individual
+/// labels only when a slot draws its copies from different demand rows.
+pub(crate) struct Assignments {
+    pub(crate) slots: usize,
+    copies: usize,
+    labels: Vec<usize>,
+}
+
+impl Assignments {
+    pub(crate) fn mixed(&self) -> bool {
+        !self.labels.is_empty()
+    }
+
+    /// (Representative row, number of pieces in one layout).
+    pub(crate) fn groups(
+        &self,
+        quantities: impl Iterator<Item = usize>,
+    ) -> impl Iterator<Item = (usize, usize)> {
+        quantities
+            .enumerate()
+            .take_while(|_| !self.mixed())
+            .map(|(i, n)| (i, n / self.copies))
+            .chain(self.labels.chunks_exact(self.copies).map(|g| (g[0], 1)))
+    }
+
+    // The first layout already uses the representative of each slot.
+    // Only labels vary across copies (Contour.replicate_layout, BoxRecovery.assign_slots).
+    pub(crate) fn layouts<P: Clone>(
+        &self,
+        placements: Vec<P>,
+        slots: impl Iterator<Item = usize> + Clone,
+        relabel: impl Fn(&mut P, usize),
+    ) -> Vec<(usize, Vec<P>)> {
+        let mut layouts: Vec<_> = std::iter::repeat_n((0, placements), self.copies).collect();
+        if self.mixed() {
+            for (copy, (_, layout)) in layouts.iter_mut().enumerate().skip(1) {
+                for (p, slot) in layout.iter_mut().zip(slots.clone()) {
+                    relabel(p, self.labels[slot * self.copies + copy]);
+                }
+            }
+        }
+        layouts
+    }
+}
 
 // Each slot in a layout must have one identical physical piece for
 // every bin. Keep the actual source indices, even when labels differ.
@@ -13,48 +60,44 @@ pub(crate) fn assignments<T, K: Eq>(
     max_slots: usize,
     quantity: impl Fn(&T) -> usize,
     shape: impl Fn(&T) -> K,
-) -> Option<Vec<usize>> {
+) -> Option<Assignments> {
     if copies == 0 || rows.len() > max_slots.saturating_mul(copies) {
         return None;
     }
     let total: usize = rows.iter().map(&quantity).sum();
-    if !total.is_multiple_of(copies) || !(2..=max_slots).contains(&(total / copies)) {
+    let slots = total / copies;
+    if !total.is_multiple_of(copies) || !(2..=max_slots).contains(&slots) {
         return None;
     }
-    if rows.iter().all(|d| quantity(d).is_multiple_of(copies)) {
-        return Some(
-            rows.iter()
-                .enumerate()
-                .flat_map(|(i, d)| std::iter::repeat_n(i, quantity(d)))
-                .collect(),
-        );
+    // BoxRecovery.uniform_slots: the same row supplies every copy.
+    if copies == 1 || rows.iter().all(|d| quantity(d).is_multiple_of(copies)) {
+        return Some(Assignments { slots, copies, labels: Vec::new() });
     }
-    let key = |i: usize| shape(&rows[i]);
-    let first = key(0);
-    if !rows
-        .iter()
-        .filter(|d| shape(d) == first)
-        .map(&quantity)
-        .sum::<usize>()
-        .is_multiple_of(copies)
-    {
-        return None;
-    }
-    let mut groups: Vec<Vec<usize>> = Vec::new();
+    // Group in first-occurrence order. Keep quantities compressed until
+    // every shape divides evenly, including rows with different labels.
+    let mut groups: Vec<(K, Vec<usize>)> = Vec::new();
     for (i, d) in rows.iter().enumerate() {
-        if quantity(d) == 0 {
-            continue;
+        let key = shape(d);
+        if let Some((_, group)) = groups.iter_mut().find(|(k, _)| *k == key) {
+            group.push(i);
+        } else if groups.len() < max_slots {
+            groups.push((key, vec![i]));
+        } else {
+            return None;
         }
-        let slot = groups.iter().position(|g| key(g[0]) == key(i)).unwrap_or(groups.len());
-        if slot == groups.len() {
-            if slot == max_slots {
-                return None;
-            }
-            groups.push(Vec::new());
-        }
-        groups[slot].extend(std::iter::repeat_n(i, quantity(d)));
     }
-    groups.iter().all(|g| g.len().is_multiple_of(copies)).then(|| groups.concat())
+    if groups.iter().any(|(_, group)| {
+        !group.iter().map(|&i| quantity(&rows[i])).sum::<usize>().is_multiple_of(copies)
+    }) {
+        return None;
+    }
+    let mut labels = Vec::with_capacity(total);
+    for (_, group) in groups {
+        for i in group {
+            labels.extend(std::iter::repeat_n(i, quantity(&rows[i])));
+        }
+    }
+    Some(Assignments { slots, copies, labels })
 }
 
 #[derive(Clone, Copy)]
@@ -88,6 +131,13 @@ fn enclosure_loss(joined: u64, left: u64, right: u64) -> u64 {
 // by 2^15. Both the stock and every block therefore fit in u64.
 fn volume<const D: usize>(size: [u32; D]) -> u64 {
     size.into_iter().map(u64::from).product()
+}
+
+// Exclude the cut axis. The transverse product is a single u32 in 2D
+// or at most 2^30 in 3D (BoxRecovery.face_score).
+fn face<const D: usize>(mut size: [u32; D], axis: usize) -> u64 {
+    size[axis] = 1;
+    volume(size)
 }
 
 impl<const D: usize> Join<D> {
@@ -170,15 +220,10 @@ impl<const D: usize> Search<D> {
                         // Maximize the fraction of the two faces in contact.
                         // This avoids absorbing a thin but poorly matched part.
                         Order::Face => {
-                            let mut face = 1;
-                            let mut contact = 1;
-                            for (k, &extent) in size.iter().enumerate() {
-                                if k != axis {
-                                    face *= u64::from(extent);
-                                    contact *= u64::from(a.size[k].min(b.size[k]));
-                                }
-                            }
-                            [face - contact, face]
+                            let overlap: [u32; D] =
+                                std::array::from_fn(|k| a.size[k].min(b.size[k]));
+                            let area = face(size, axis);
+                            [area - face(overlap, axis), area]
                         }
                     };
                     let join = Join {
@@ -213,14 +258,52 @@ impl<const D: usize> Search<D> {
             if success {
                 // Only commit offsets for a complete tree. Translating a
                 // child adds to all its descendants (BoxRecovery.Tree.emit).
-                let mut leaves = a.copies;
-                while leaves != 0 {
-                    self.positions[leaves.trailing_zeros() as usize][axis] += b.size[axis];
-                    leaves &= leaves - 1;
+                for i in bits(a.copies) {
+                    self.positions[i][axis] += b.size[axis];
                 }
                 return true;
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniform_rows_need_no_label_table_even_at_the_copy_limit() {
+        let copies = 1 << 15;
+        let rows = [copies * 31, copies];
+        let plan = assignments(&rows, copies, 32, |&n| n, |_| ()).expect("uniform rows");
+        assert!(!plan.mixed());
+        assert_eq!(plan.groups(rows.into_iter()).collect::<Vec<_>>(), [(0, 31), (1, 1)]);
+    }
+
+    #[test]
+    fn split_labels_follow_slots_in_placement_order() {
+        let rows = [(0, 1), (1, 3), (0, 4), (0, 1)];
+        let plan = assignments(&rows, 3, 3, |d| d.1, |d| d.0).expect("split rows");
+        let groups = plan.groups(rows.iter().map(|d| d.1)).collect::<Vec<_>>();
+        assert_eq!(groups, [(0, 1), (2, 1), (1, 1)]);
+        let order = [2, 0, 1];
+        let first = order.map(|i| groups[i].0).to_vec();
+        let layouts = plan.layouts(first, order.into_iter(), |p, row| *p = row);
+        assert_eq!(layouts, [(0, vec![1, 0, 2]), (0, vec![1, 2, 2]), (0, vec![1, 2, 3])]);
+        assert!(assignments(&rows, 3, 3, |d| d.1, |d| *d).is_none());
+    }
+
+    #[test]
+    fn face_score_matches_wide_division_at_both_limits() {
+        fn check<const D: usize>(cap: [u32; D], size: [u32; D]) {
+            for axis in 0..D {
+                let old = |s: [u32; D]| u128::from(volume(s) / u64::from(s[axis]));
+                let score = (face(size, axis) << 32) / face(cap, axis);
+                assert_eq!(u128::from(score), (old(size) << 32) / old(cap));
+            }
+        }
+        check([u32::MAX; 2], [u32::MAX, u32::MAX - 1]);
+        check([1 << 15; 3], [1 << 15, 1 << 15, 1777]);
     }
 }

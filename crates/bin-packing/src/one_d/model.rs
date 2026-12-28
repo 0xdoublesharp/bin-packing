@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::axis::end_with_gap_at_most;
+use crate::price::OrderedFloat;
 use crate::{BinPackingError, Result};
 
 /// Maximum allowed value for stock/demand lengths and kerf/trim. Chosen so that
@@ -49,7 +50,7 @@ pub struct Stock1D {
     #[serde(default)]
     pub trim: u32,
     /// Per-unit cost of consuming a piece of this stock type.
-    #[serde(default = "default_stock_cost")]
+    #[serde(default = "crate::price::default_cost")]
     pub cost: f64,
     /// Optional cap on the number of pieces of this stock type that may be used.
     #[serde(default)]
@@ -592,33 +593,6 @@ impl OneDSolution {
             !other.exact,
         )
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct OrderedFloat(pub f64);
-
-impl PartialEq for OrderedFloat {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.to_bits() == other.0.to_bits()
-    }
-}
-
-impl Eq for OrderedFloat {}
-
-impl PartialOrd for OrderedFloat {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for OrderedFloat {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.total_cmp(&other.0)
-    }
-}
-
-fn default_stock_cost() -> f64 {
-    1.0
 }
 
 fn count_stock_usage(stock_count: usize, bins: &[PackedBin]) -> Vec<usize> {

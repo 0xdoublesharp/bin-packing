@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::price::OrderedFloat;
 use crate::{BinPackingError, Result};
 
 /// Maximum supported per-axis dimension. Chosen so that
@@ -108,15 +109,11 @@ pub struct Bin3D {
     /// Bin depth (z axis).
     pub depth: u32,
     /// Per-unit cost of consuming a bin of this type.
-    #[serde(default = "default_bin_cost")]
+    #[serde(default = "crate::price::default_cost")]
     pub cost: f64,
     /// Optional cap on the number of bins of this type that may be used.
     #[serde(default)]
     pub quantity: Option<usize>,
-}
-
-fn default_bin_cost() -> f64 {
-    1.0
 }
 
 fn default_rotation_mask() -> RotationMask3D {
@@ -474,27 +471,13 @@ impl ThreeDSolution {
             self.unplaced.len(),
             self.bin_count,
             self.total_waste_volume,
-            OrderedFloat3D(self.total_cost),
+            OrderedFloat(self.total_cost),
         ) < (
             other.unplaced.len(),
             other.bin_count,
             other.total_waste_volume,
-            OrderedFloat3D(other.total_cost),
+            OrderedFloat(other.total_cost),
         )
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct OrderedFloat3D(f64);
-impl Eq for OrderedFloat3D {}
-impl PartialOrd for OrderedFloat3D {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for OrderedFloat3D {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.total_cmp(&other.0)
     }
 }
 

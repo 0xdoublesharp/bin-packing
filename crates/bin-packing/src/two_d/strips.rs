@@ -1,9 +1,9 @@
 //! Nested bounded knapsacks for mixed-size slicing orders. Select parts
 //! for one strip by covered area, then select whole strips by height.
 //! All arithmetic and disjointness checks use the padded sheet.
-use super::model::gcd;
 use super::{Placement2D, SolverMetrics2D, TwoDOptions, TwoDProblem, TwoDSolution};
 use crate::axis::area_u64;
+use crate::axis::gcd;
 
 const WINDOW: usize = u32::BITS as usize;
 const CELLS: usize = 256;

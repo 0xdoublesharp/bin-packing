@@ -94,7 +94,7 @@ theorem threshold_preserves_chain {k C : Nat} (hk : 0 < k) (hhalf : 2 * k ≤ C)
     · have hshort : ¬ C - k < x := fun hlong => long ⟨x, hx, hlong⟩
       simp [applyThreshold, hsmall, hshort]
 
-private theorem sum_scaled_le (xs : List Nat) (f g : Nat → Nat) (c : Nat)
+private theorem sum_scaled_le (xs : List α) (f g : α → Nat) (c : Nat)
     (h : ∀ x ∈ xs, f x ≤ c * g x) : (xs.map f).sum ≤ c * (xs.map g).sum := by
   induction xs with
   | nil => simp
@@ -642,6 +642,52 @@ private theorem ceilDiv_le {load capacity count : Nat} (h : load ≤ capacity * 
     exact Nat.add_le_add_right h _
 
 private def maxLoad (loads : List Nat) : Nat := loads.max?.getD 0
+
+/-- A scale pair that cannot improve the sheet count needs no division.
+The guide still inspects ties to choose its prices. -/
+theorem sheet_count_step {best load capacity : Nat} (positive : 0 < capacity) :
+    (if load > best * capacity then ceilDiv load capacity else best) =
+      max best (ceilDiv load capacity) := by
+  split
+  · rename_i exceeds
+    have le : best ≤ ceilDiv load capacity := by
+      apply (Nat.le_div_iff_mul_le positive).mpr
+      exact Nat.le_trans (Nat.le_of_lt exceeds) (Nat.le_add_right _ _)
+    exact (Nat.max_eq_right le).symm
+  · rename_i small
+    have bound : load ≤ capacity * best := by
+      rw [Nat.mul_comm]
+      exact Nat.le_of_not_lt small
+    exact (Nat.max_eq_left (ceilDiv_le bound)).symm
+
+/-- The guarded scan over (load, capacity) cells returns the maximum
+of the starting count and all the unconditionally rounded loads. -/
+theorem sheet_count_scan (cells : List (Nat × Nat)) (best : Nat)
+    (positive : ∀ c ∈ cells, 0 < c.2) :
+    cells.foldl (fun n c => if c.1 > n * c.2 then ceilDiv c.1 c.2 else n) best =
+      maxLoad (best :: cells.map (fun c => ceilDiv c.1 c.2)) := by
+  induction cells generalizing best with
+  | nil => rfl
+  | cons c cs ih =>
+    simp only [List.foldl_cons, sheet_count_step (positive c (by simp))]
+    exact ih (max best (ceilDiv c.1 c.2)) (fun t ht => positive t (List.mem_cons_of_mem _ ht))
+
+/-- Each fitting copy costs at most one transformed sheet. This keeps
+the running maximum within the validated sum of demand quantities. -/
+theorem sheet_count_le_copies (ds : List Demand) (weight : Demand → Nat)
+    {best capacity : Nat} (prev : best ≤ (ds.map Demand.quantity).sum)
+    (fits : ∀ d ∈ ds, weight d ≤ capacity) :
+    max best (ceilDiv (weightedLoad ds weight) capacity) ≤ (ds.map Demand.quantity).sum := by
+  refine Nat.max_le.mpr ⟨prev, ceilDiv_le ?_⟩
+  exact sum_scaled_le ds (fun d => weight d * d.quantity) Demand.quantity capacity
+    (fun d hd => Nat.mul_le_mul_right d.quantity (fits d hd))
+
+/-- The count is at most u32::MAX and each axis scales by at most six.
+The product used in the comparison therefore fits in u128. -/
+theorem sheet_count_product_fits {best capacity : Nat}
+    (copies : best ≤ 2^32 - 1) (cap : capacity ≤ 36 * (2^32 - 1)^2) :
+    best * capacity < 2^128 :=
+  Nat.lt_of_le_of_lt (Nat.mul_le_mul copies cap) (by decide)
 
 private theorem le_maxLoad {loads : List Nat} {load : Nat} (h : load ∈ loads) :
     load ≤ maxLoad loads :=

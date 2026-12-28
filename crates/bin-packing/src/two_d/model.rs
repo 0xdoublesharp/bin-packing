@@ -5,15 +5,8 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::axis::{area_u64, effective_axis_bound};
+use crate::price::OrderedFloat;
 use crate::{BinPackingError, Result};
-
-/// Common unit for reducing a discrete length search without rounding.
-pub(super) fn gcd(mut a: u32, mut b: u32) -> u32 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
-}
 
 /// Algorithm selector for [`solve_2d`](super::solve_2d).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -76,7 +69,7 @@ pub struct Sheet2D {
     /// Sheet height.
     pub height: u32,
     /// Per-unit cost of consuming a sheet of this type.
-    #[serde(default = "default_sheet_cost")]
+    #[serde(default = "crate::price::default_cost")]
     pub cost: f64,
     /// Optional cap on the number of sheets of this type that may be used.
     #[serde(default)]
@@ -957,27 +950,6 @@ impl TwoDSolution {
             Reverse(other.total_sum_sq_usable_drop_areas),
         )
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct OrderedFloat(pub f64);
-
-impl Eq for OrderedFloat {}
-
-impl PartialOrd for OrderedFloat {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for OrderedFloat {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.total_cmp(&other.0)
-    }
-}
-
-fn default_sheet_cost() -> f64 {
-    1.0
 }
 
 fn default_can_rotate() -> bool {

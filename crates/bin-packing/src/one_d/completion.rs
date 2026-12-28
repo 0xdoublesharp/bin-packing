@@ -12,6 +12,7 @@ mod tail;
 use std::collections::BTreeMap;
 
 use super::model::{PackedBin, PieceInstance, Stock1D};
+use crate::axis::gcd;
 
 const MAX_CUTS: usize = 4096;
 const PROBES: usize = 262_144;
@@ -21,13 +22,6 @@ const SUBSET_MAX_CUTS: usize = 24;
 struct Cut {
     id: usize,
     weight: u32,
-}
-
-fn gcd(mut a: u32, mut b: u32) -> u32 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
 }
 
 /// For a breakpoint h, write C = kh + r. Ignore weights <= r. Each

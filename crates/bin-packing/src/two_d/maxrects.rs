@@ -6,6 +6,7 @@ pub(super) use rotation_tree::{ImprovementSearch, winning_mask, winning_mask_imp
 use rand::{Rng, SeedableRng, rngs::SmallRng};
 
 use crate::Result;
+use crate::price::OrderedFloat;
 
 use super::model::{
     FreeBounds, ItemInstance2D, Placement2D, Rect, Sheet2D, SolverMetrics2D, TwoDOptions,
@@ -251,12 +252,12 @@ struct FastPackResult {
 
 impl FastPackResult {
     #[inline]
-    fn primary_key(&self) -> (usize, usize, u64, super::model::OrderedFloat) {
+    fn primary_key(&self) -> (usize, usize, u64, OrderedFloat) {
         (
             self.unplaced.len(),
             self.sheets.len(),
             self.total_waste_area,
-            super::model::OrderedFloat(self.total_cost),
+            OrderedFloat(self.total_cost),
         )
     }
 

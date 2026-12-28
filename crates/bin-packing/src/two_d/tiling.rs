@@ -3,8 +3,9 @@
 //! can occur in a full sheet, then solve one exact cover across *all* sheets.
 //! A miss, including budget exhaustion, is never evidence of infeasibility.
 
-use super::{Placement2D, SolverMetrics2D, TwoDOptions, TwoDProblem, TwoDSolution, model::gcd};
+use super::{Placement2D, SolverMetrics2D, TwoDOptions, TwoDProblem, TwoDSolution};
 use crate::axis::area_u64;
+use crate::axis::gcd;
 
 const MAX_PARTS: usize = u128::BITS as usize;
 const MAX_SIDE: usize = 2 * MAX_PARTS;

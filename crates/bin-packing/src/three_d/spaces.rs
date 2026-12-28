@@ -16,6 +16,7 @@ use super::model::ItemInstance3D;
 use super::{
     Placement3D, Rotation3D, SolverMetrics3D, ThreeDOptions, ThreeDProblem, ThreeDSolution,
 };
+use crate::axis::gcd;
 
 const MAX_BOXES: usize = 512;
 const MAX_PROBES: usize = 262_144;
@@ -54,13 +55,6 @@ fn pack_space_overlap_dual(used: Space) -> u128 {
 #[inline(always)]
 fn swar3_contains(outer: u128, inner: u128) -> bool {
     (((outer | SWAR3_GUARD) - inner) & SWAR3_GUARD) == SWAR3_GUARD
-}
-
-fn gcd(mut a: u32, mut b: u32) -> u32 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
 }
 
 fn icbrt_u64(n: u64) -> u64 {

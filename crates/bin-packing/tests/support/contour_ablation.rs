@@ -196,7 +196,7 @@ fn control(
         limit: 4 * builder.pieces.len(),
         order: Order::Contact,
     };
-    builder.fill::<false>(&[root], (1 << builder.pieces.len()) - 1, slack, sweep)
+    builder.fill::<false>(&[root], (1 << builder.pieces.len()) - 1, slack, sweep, None)
 }
 
 fn prior(builder: &mut Builder, width: u32, slack: u64) -> bool {
@@ -330,7 +330,7 @@ fn a_gap_on_both_axes_cannot_disqualify_an_ordinary_fit() {
     (p.demands[0].width, p.demands[0].height) = (49, 98);
     (p.demands[1].width, p.demands[1].height) = (50, 99);
     assert!(measured(&p, Builder::aligned).0.is_none());
-    let (mixed, probes) = measured(&p, Builder::mixed);
+    let (mixed, probes) = measured(&p, |b, w, s| b.mixed(w, s, SpanOrder::Wide));
     let mixed = mixed.expect("partial spans in both directions");
     assert!(probes <= 32 * p.demands.len());
     verify(&p, mixed.layouts.iter().map(|l| l.placements.as_slice()), false);
@@ -398,7 +398,7 @@ fn alternate_corner_orders_recover_other_mixed_gaps_with_bounded_work() {
         assert!(probes <= 32 * p.demands.len());
         if let Some(solution) = fit {
             verify(&p, solution.layouts.iter().map(|l| l.placements.as_slice()), false);
-            if measured(&p, Builder::mixed).0.is_none() {
+            if measured(&p, |b, w, s| b.mixed(w, s, SpanOrder::Wide)).0.is_none() {
                 recovered += 1;
             }
         }

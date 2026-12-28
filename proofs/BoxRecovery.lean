@@ -15,6 +15,32 @@ def enclose (a b : Axes) : Axis → Axes
 
 def volume (e : Axes) : Nat := e.x * e.y * e.z
 
+def resize (cap : Axes) (length : Nat) : Axis → Axes
+  | .x => {cap with x := length}
+  | .y => {cap with y := length}
+  | .z => {cap with z := length}
+
+/-- Replacing the cut length by one gives exactly the face formerly
+computed by division, with no loss of precision on any axis. -/
+theorem face_area (e : Axes) (axis : Axis) (pos : 0 < side e axis) :
+    volume e / side e axis = volume (resize e 1 axis) := by
+  cases axis <;> simp only [side, volume, resize, Nat.one_mul, Nat.mul_one] at *
+  · rw [Nat.mul_assoc, Nat.mul_div_cancel_left _ pos]
+  · rw [Nat.mul_comm e.x, Nat.mul_assoc, Nat.mul_div_cancel_left _ pos]
+  · exact Nat.mul_div_cancel _ pos
+
+/-- A 2D edge or a 3D face of two lengths at most 2^15 fits the
+32-bit numerator field. The fixed-point score fits in a single word. -/
+theorem face_score {a b area : Nat}
+    (bound : (a < 2^32 ∧ b = 1) ∨ (a ≤ 2^15 ∧ b ≤ 2^15)) :
+    a * b * 2^32 < 2^64 ∧ a * b * 2^32 / area < 2^64 := by
+  have lim : a * b < 2^32 := by
+    rcases bound with ⟨h, rfl⟩ | ⟨ha, hb⟩
+    · simpa using h
+    · exact Nat.lt_of_le_of_lt (Nat.mul_le_mul ha hb) (by decide)
+  have fits : a * b * 2^32 < 2^64 := by omega
+  exact ⟨fits, Nat.lt_of_le_of_lt (Nat.div_le_self ..) fits⟩
+
 theorem encloses (a b : Axes) (axis : Axis) :
     CutFits (enclose a b axis) a b (side a axis) axis := by
   cases axis <;> simp only [CutFits, enclose, side] <;> omega
@@ -119,6 +145,23 @@ theorem transverse_support {α : Type} (sizes : α → List Nat) (use : α → N
   rw [eq]
   exact Contour.section_projection sizes use others allowed (limit.imp_right (by omega))
 
+/-- When a row divides evenly, each representative stands for exactly
+one copy in each bin. Expanding them recovers that row in order. -/
+theorem uniform_slots {α : Type} (row : α) (quantity copies : Nat)
+    (divisible : copies ∣ quantity) :
+    ((List.replicate (quantity / copies) row).map (List.replicate copies)).flatten =
+      List.replicate quantity row := by
+  have expand (n : Nat) :
+      ((List.replicate n row).map (List.replicate copies)).flatten =
+        List.replicate (copies * n) row := by
+    induction n with
+    | zero => simp
+    | succ n ih =>
+      simp only [List.replicate_succ, List.map_cons, List.flatten_cons, ih, Nat.mul_succ]
+      rw [Nat.add_comm (copies * n) copies]
+      simp
+  rw [expand, Nat.mul_div_cancel' divisible]
+
 /-- A slot in a repeated layout may use different source labels if
 every copy admits the slot geometry. Concatenating the assignments
 accounts for each original label once, up to a permutation of copies. -/
@@ -137,11 +180,6 @@ theorem assign_slots {α β : Type} (slots : List (List α)) (demand : List α)
   obtain ⟨size, ok⟩ := compatible row mem
   have eq : row.map shape = row.map (fun _ => representative row) := List.map_congr_left ok
   simp only [eq, List.map_const', size, Function.comp_apply]
-
-def resize (cap : Axes) (length : Nat) : Axis → Axes
-  | .x => {cap with x := length}
-  | .y => {cap with y := length}
-  | .z => {cap with z := length}
 
 /-- Recursing from a stock cut uses the exact complement of the
 first child's span. The cut separates all left and right descendants,
