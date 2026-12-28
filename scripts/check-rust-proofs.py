@@ -538,6 +538,7 @@ def check(bindings):
                     ('scale_load_limit', ('u32',) * 3, 'u128'),
                     ('add_charge_u32', ('u32',) * 5, 'u32'),
                     ('add_charge_u64', ('u64',) * 5, 'u64'),
+                    ('enclosure_loss', ('u64',) * 3, 'u64'),
                 ):
                     specs.append(('GeneratedRustProduction', f'{source}_{suffix}', source,
                                   parameters, result))
@@ -580,7 +581,7 @@ def main():
     if args.bindings:
         print('Lean checked Node and wasm32 safe integers and both payload-addition MIR profiles.')
     else:
-        print('Lean checked ten production Rust arithmetic predicates in dev and release MIR.')
+        print('Lean checked eleven production Rust arithmetic predicates in dev and release MIR.')
     return 0
 
 

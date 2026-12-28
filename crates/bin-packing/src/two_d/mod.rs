@@ -222,6 +222,17 @@ fn start_auto(
         bounds::best_dff_guide(problem, complete)
     });
     let lower = guide.as_ref().map_or(0, |g| g.0);
+    // For a dense repeated order, a single slicing tree can certify
+    // the count before we build and repair the individual sheets.
+    if lower > 1
+        && shortcut.is_none()
+        && seed.as_ref().is_none_or(|s| {
+            s.as_ref().is_ok_and(|s| !s.unplaced.is_empty() || s.sheet_count > lower)
+        })
+        && let Some(fit) = contour::retry_candidate(problem, options, lower)
+    {
+        return AutoStart { alternative: None, initial: Ok(fit), guide: None };
+    }
     let mut ensemble = match seed {
         None => solve_auto_guillotine_fast(problem, options, lower),
         Some(seed) if fast_single => {
@@ -264,16 +275,13 @@ fn solve_auto_finalists(
     options: TwoDOptions,
 ) -> Result<(TwoDSolution, Option<TwoDSolution>)> {
     let start = start_auto(&problem, &options, None);
-    let mut ensemble = start.challenger(&problem, &options).map_or(start.initial, Ok);
     let lower = start.guide.as_ref().map_or(0, |g| g.0);
-    // Only retry dense, small orders when all standard constructors and
-    // repairs missed a possible one-sheet fit. Never replace a one-sheet
-    // incumbent or use a failed retry to infer a stronger bound.
+    let can_improve = |s: &TwoDSolution| s.sheet_count > lower || !s.unplaced.is_empty();
+    let mut ensemble = start.challenger(&problem, &options).map_or(start.initial, Ok);
+    // One-sheet repairs may interlock. A failed search changes no bound.
     if lower == 1
-        && !options.guillotine_required
-        && !is_fast_single_stock(&problem)
-        && ensemble.as_ref().is_ok_and(|s| s.sheet_count > 1 || !s.unplaced.is_empty())
-        && let Some(fit) = contour::aligned_candidate(&problem, &options)
+        && ensemble.as_ref().is_ok_and(can_improve)
+        && let Some(fit) = contour::retry_candidate(&problem, &options, lower)
     {
         ensemble = Ok(fit);
     }

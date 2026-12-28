@@ -125,12 +125,13 @@ theorem mask_covers (sides : α → Nat × Nat) (use : α → Nat) (xs : List α
 /-! The 3D section sweep may have more than two choices per box.
 Use the same old mask for every rotation, including when projecting
 the footprint area instead of an edge. -/
-def sectionStep (m : Mask) (sizes : List Nat) : Mask :=
-  sizes.foldr (fun size acc => acc ||| m.rotateLeft size) m
+def sectionStep (mode : Mode) (m : Mask) (sizes : List Nat) : Mask :=
+  sizes.foldr (fun size acc => acc ||| move mode m size) m
 
-private theorem section_bit {m : Mask} {total n : Nat} {sizes : List Nat}
-    (bit : m.getLsbD (total % 128) = true) (ok : n = 0 ∨ n ∈ sizes) :
-    (sectionStep m sizes).getLsbD ((total + n) % 128) = true := by
+private theorem section_bit {mode : Mode} {m : Mask} {total n : Nat} {sizes : List Nat}
+    (bit : m.getLsbD (total % 128) = true) (ok : n = 0 ∨ n ∈ sizes)
+    (limit : mode = .cyclic ∨ total + n < 128) :
+    (sectionStep mode m sizes).getLsbD ((total + n) % 128) = true := by
   induction sizes with
   | nil =>
     have : n = 0 := by simpa using ok
@@ -140,24 +141,26 @@ private theorem section_bit {m : Mask} {total n : Nat} {sizes : List Nat}
     rcases ok with h | h
     · exact Or.inl (ih (Or.inl h))
     · rcases List.mem_cons.mp h with rfl | h
-      · exact Or.inr ((shifted m total n).trans bit)
+      · exact Or.inr ((move_bit limit).trans bit)
       · exact Or.inl (ih (Or.inr h))
 
 theorem section_projection (sizes : α → List Nat) (use : α → Nat) (rows : List α)
-    (allowed : ∀ p ∈ rows, use p = 0 ∨ use p ∈ sizes p) :
-    ((rows.map sizes).foldl sectionStep 1#128).getLsbD ((rows.map use).sum % 128) = true := by
+    (allowed : ∀ p ∈ rows, use p = 0 ∨ use p ∈ sizes p) {mode : Mode}
+    (limit : mode = .cyclic ∨ (rows.map use).sum < 128) :
+    ((rows.map sizes).foldl (sectionStep mode) 1#128).getLsbD ((rows.map use).sum % 128) = true := by
   suffices general : ∀ (xs : List α) (m : Mask) (start : Nat),
       (∀ p ∈ xs, use p = 0 ∨ use p ∈ sizes p) → m.getLsbD (start % 128) = true →
-      ((xs.map sizes).foldl sectionStep m).getLsbD ((start + (xs.map use).sum) % 128) = true by
-    simpa using general rows 1#128 0 allowed (by decide)
+      (mode = .cyclic ∨ start + (xs.map use).sum < 128) →
+      ((xs.map sizes).foldl (sectionStep mode) m).getLsbD ((start + (xs.map use).sum) % 128) = true by
+    simpa only [Nat.zero_add] using general rows 1#128 0 allowed (by decide) (by simpa using limit)
   intro xs
   induction xs with
-  | nil => exact fun _ _ _ bit => bit
+  | nil => exact fun _ _ _ bit _ => bit
   | cons p xs ih =>
-    intro m start ok bit
-    simp only [List.map_cons, List.sum_cons, List.foldl_cons, ← Nat.add_assoc]
+    intro m start ok bit bound
+    simp only [List.map_cons, List.sum_cons, List.foldl_cons, ← Nat.add_assoc] at bound ⊢
     exact ih _ _ (fun q h => ok q (List.mem_cons_of_mem _ h))
-      (section_bit bit (ok p (List.mem_cons_self ..)))
+      (section_bit bit (ok p (List.mem_cons_self ..)) (bound.imp_right (by omega))) bound
 
 /-- For a section of equal-length free rays, each with an attainable
 occupied length, the minimum total unused volume scales with its area. -/
@@ -375,6 +378,20 @@ theorem scan_safe {sides : List (Nat × Nat)} {tiles bands : List Rect} {mode : 
     (limit : mode = .cyclic ∨ ∀ b ∈ bands, b.w < 128) :
     scan (mask mode sides) bands + area tiles ≤ area bands := by
   exact Nat.le_trans (Nat.add_le_add_left (area_le_charge cover) _) (load_bound ok sep limit)
+
+/-- The splitter checks one rectangular child before assigning any of
+its descendants. Repeating the largest reachable span on every row
+is an upper bound on the area of every feasible assignment. -/
+theorem child_capacity {sides : List (Nat × Nat)} {tiles : List Rect} {w h : Nat}
+    (ok : Permitted sides tiles) (sep : tiles.Pairwise separated)
+    (cover : Covered (lines [⟨0, 0, w, h⟩]) tiles) :
+    area tiles ≤ (w - deficit (mask .cyclic sides) w) * h := by
+  have bound := scan_safe (mode := .cyclic) ok sep cover (.inl rfl)
+  simp only [scan, area, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil,
+    Nat.add_zero] at bound
+  rw [Nat.sub_mul, Nat.mul_comm (deficit _ _)]
+  unfold area
+  omega
 
 private theorem swapped_area (tiles : List Rect) : area (tiles.map Rect.swap) = area tiles := by
   simp [area, Function.comp_def, Rect.swap, Nat.mul_comm]
@@ -688,6 +705,16 @@ private theorem covered_by_spans {tiles bands : List Rect}
 def Fits (rs : List Run) (p : Rect) : Prop :=
   0 < p.w ∧ 0 < p.h ∧ headroom 0 p.x (p.x + p.w) (p.y + p.h - 1) rs
 
+/-- Looking at the highest occupied row of one tile suffices: some
+stack pop must span its full width and reach at least its height.
+Matching either allowed orientation is necessary, but need not suffice. -/
+theorem available_span {rs : List Run} {p : Rect} (fit : Fits rs p) :
+    ∃ b ∈ horizontal rs, p.w ≤ b.w ∧ p.h ≤ b.y + b.h := by
+  obtain ⟨w, h, head⟩ := fit
+  obtain ⟨b, hb, l, r, _, high⟩ :=
+    sweep_spans (s := []) trivial (by omega) head (Or.inl (Nat.zero_le _))
+  exact ⟨b, hb, by omega, by omega⟩
+
 theorem horizontal_cover {rs : List Run} {tiles : List Rect}
     (fit : ∀ p ∈ tiles, Fits rs p) : Covered (lines (horizontal rs)) tiles := by
   apply covered_by_spans
@@ -919,6 +946,168 @@ theorem aligned_fill {mode : Mode} {width chosen : Nat}
   rw [show width - chosen = (rest.map use).sum by omega]
   exact Nat.eq_zero_of_le_zero (by
     simpa only [Nat.sub_self] using deficit_le bit (Nat.le_refl _))
+
+/-! ## Reserving space on either or both axes
+
+A mixed-gap retry can cover more than the physical tile and discard the
+extra strip. This is a construction choice, never a necessary condition
+for packing. Each axis has its own projection of the remaining tiles. -/
+
+/-- Both mask modes keep the reservation inside the span. For exact
+projections, the residual span admits a subset of the remaining sides. -/
+theorem reservation_span (ps : List (Nat × Nat)) (mode : Mode) {span side : Nat}
+    (fits : side ≤ span) :
+    let gap := deficit (mask mode ps) (span - side)
+    side + gap ≤ span ∧
+      (mode = .exact → span < 128 → Reaches (side + gap) ps span) := by
+  have empty : (ps.map (fun _ => 0 : Nat × Nat → Nat)).sum = 0 := by
+    induction ps with
+    | nil => rfl
+    | cons p ps ih => simp [ih]
+  have bit := mask_covers id (fun _ => 0) ps (fun _ _ => Or.inl rfl)
+    (mode := mode) (Or.inr (by rw [empty]; decide))
+  rw [List.map_id, empty] at bit
+  have bound := deficit_le bit (Nat.zero_le (span - side))
+  dsimp
+  refine ⟨by omega, ?_⟩
+  intro eq short
+  subst mode
+  obtain ⟨reach, small, _⟩ := exact_gap ps (by omega : span - side < 128)
+  let gap := deficit (mask .exact ps) (span - side)
+  have offset := reaches_offset ps (side + gap) 0 (span - side - gap)
+  rw [Nat.add_zero, show side + gap + (span - side - gap) = span by unfold gap; omega] at offset
+  exact offset.mpr reach
+
+/-- Replacing the highest run by the columns under and beside the
+reservation consumes exactly the physical area and one nonnegative
+charge for the discarded area. The two gaps share a corner. -/
+theorem reservation_budget {W H w h a b slack : Nat}
+    (x : w ≤ a) (y : h ≤ b) (wide : a ≤ W) (high : b ≤ H)
+    (affordable : a * b - w * h ≤ slack) :
+    (a * (H - b) + (W - a) * H) + w * h + slack =
+      W * H + (slack - (a * b - w * h)) := by
+  have material := Nat.mul_le_mul x y
+  have below := Nat.mul_le_mul_left a high
+  have side := Nat.mul_le_mul_right H wide
+  rw [Nat.mul_sub, Nat.sub_mul]
+  omega
+
+/-- Shrinking a list of disjoint, in-bounds reservations to the
+corresponding original tiles keeps every physical rectangle valid. -/
+theorem release_reservations (entries : List (Rect × Rect)) (W H : Nat)
+    (cover : ∀ e ∈ entries, e.1.x = e.2.x ∧ e.1.y = e.2.y ∧
+      e.1.w ≤ e.2.w ∧ e.1.h ≤ e.2.h)
+    (fit : ∀ p ∈ entries.map Prod.snd, p.x + p.w ≤ W ∧ p.y + p.h ≤ H)
+    (apart : (entries.map Prod.snd).Pairwise separated) :
+    (∀ p ∈ entries.map Prod.fst, p.x + p.w ≤ W ∧ p.y + p.h ≤ H) ∧
+      (entries.map Prod.fst).Pairwise separated := by
+  constructor
+  · intro p hp
+    obtain ⟨e, he, rfl⟩ := List.mem_map.mp hp
+    have := fit _ (List.mem_map.mpr ⟨e, he, rfl⟩)
+    have := cover e he
+    omega
+  · rw [List.pairwise_map] at apart ⊢
+    refine apart.imp_of_mem ?_
+    intro a b ha hb sep
+    have left := cover a ha
+    have right := cover b hb
+    simp only [separated] at sep ⊢
+    omega
+
+/-- A through-cut may partition an enclosing rectangle into two blocks
+of unequal extent on the other axis. Translating the second layout into
+its assigned half keeps both layouts valid. The bounding box charges at
+least the two child areas, even if the shared edge is only partial. -/
+theorem join_blocks {a b c d x y W H : Nat} {left right : List Rect}
+    (cut : (x = a ∧ y = 0 ∧ W = a + c ∧ H = max b d) ∨
+      (x = 0 ∧ y = b ∧ W = max a c ∧ H = b + d))
+    (l : ∀ p ∈ left, p.x + p.w ≤ a ∧ p.y + p.h ≤ b)
+    (r : ∀ p ∈ right, p.x + p.w ≤ c ∧ p.y + p.h ≤ d)
+    (ls : left.Pairwise separated) (rs : right.Pairwise separated) :
+    let joined := left ++ right.map (fun p => {p with x := p.x + x, y := p.y + y})
+    (∀ p ∈ joined, p.x + p.w ≤ W ∧ p.y + p.h ≤ H) ∧
+      joined.Pairwise separated ∧ a * b + c * d ≤ W * H := by
+  dsimp
+  refine ⟨?_, List.pairwise_append.mpr ⟨ls, ?_, ?_⟩, ?_⟩
+  · intro p hp
+    rcases List.mem_append.mp hp with hl | hr
+    · have := l p hl
+      omega
+    · obtain ⟨q, hq, rfl⟩ := List.mem_map.mp hr
+      have := r q hq
+      dsimp
+      omega
+  · rw [List.pairwise_map]
+    apply rs.imp
+    intro p q hpq
+    simp only [separated] at hpq ⊢
+    omega
+  · intro p hp q hq
+    obtain ⟨z, _, rfl⟩ := List.mem_map.mp hq
+    have := l p hp
+    simp only [separated]
+    omega
+  · rcases cut with ⟨_, _, rfl, rfl⟩ | ⟨_, _, rfl, rfl⟩
+    · rw [Nat.add_mul]
+      exact Nat.add_le_add (Nat.mul_le_mul_left _ (Nat.le_max_left ..))
+        (Nat.mul_le_mul_left _ (Nat.le_max_right ..))
+    · rw [Nat.mul_add]
+      exact Nat.add_le_add (Nat.mul_le_mul_right _ (Nat.le_max_left ..))
+        (Nat.mul_le_mul_right _ (Nat.le_max_right ..))
+
+/-- Reserve one visit per remaining tile, then let the current branch
+use one third of the spare visits. Exhausting that allowance leaves the
+parent's remaining budget intact for alternate corners. -/
+theorem sweep_share {used reserve limit : Nat} (fits : used + reserve ≤ limit) :
+    let spare := limit - used - reserve
+    let child := used + reserve + spare / 3
+    used + reserve ≤ child ∧ child ≤ limit ∧ limit - child ≥ 2 * (spare / 3) := by
+  dsimp
+  omega
+
+/-- A restart can share the spare visits among a positive number of
+remaining choices. The last choice may use the entire residual budget;
+while another choice remains, at least an equal share is left for it. -/
+theorem branch_share {used reserve limit choices : Nat} (fits : used + reserve ≤ limit)
+    (positive : 0 < choices) :
+    let spare := limit - used - reserve
+    let child := used + reserve + spare / choices
+    used + reserve ≤ child ∧ child ≤ limit ∧
+      (choices = 1 → child = limit) ∧ (2 ≤ choices → spare / choices ≤ limit - child) := by
+  let spare := limit - used - reserve
+  have bound := Nat.div_le_self spare choices
+  have last : choices = 1 → spare / choices = spare := by
+    intro one
+    rw [one, Nat.div_one]
+  have share : 2 ≤ choices → 2 * (spare / choices) ≤ spare := by
+    intro two
+    exact Nat.le_trans (Nat.mul_le_mul_right _ two) (Nat.mul_div_le spare choices)
+  unfold spare at *
+  dsimp
+  omega
+
+/-- A feasible layout for one equal share of every source row can be
+reused on distinct copies of the same stock. Validity may include
+rotations, clearance, slicing and any other per-container condition.
+Count by source index (zero outside the order), never by label. -/
+theorem replicate_layout {α : Type} (layout : α) (valid : α → Prop)
+    (count : α → Nat → Nat) (demand : Nat → Nat) {copies stock : Nat}
+    (available : copies ≤ stock) (fits : valid layout)
+    (exact : ∀ i, demand i % copies = 0 ∧ count layout i = demand i / copies) :
+    let layouts := List.replicate copies layout
+    layouts.length = copies ∧ layouts.length ≤ stock ∧
+      (∀ l ∈ layouts, valid l) ∧
+      (∀ i, (layouts.map (fun l => count l i)).sum = demand i) := by
+  dsimp
+  rw [List.length_replicate]
+  refine ⟨rfl, available, ?_, ?_⟩
+  · intro l hl
+    rwa [List.eq_of_mem_replicate hl]
+  · intro i
+    obtain ⟨divisible, share⟩ := exact i
+    rw [List.map_replicate, List.sum_replicate_nat, share]
+    simpa only [divisible, Nat.zero_add] using Nat.mod_add_div (demand i) copies
 
 private def Included (a b : Mask) : Prop :=
   ∀ i, a.getLsbD i = true → b.getLsbD i = true

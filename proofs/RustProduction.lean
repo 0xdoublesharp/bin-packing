@@ -7,6 +7,16 @@ namespace Packing.RustProduction
 
 open GeneratedRustProduction
 
+/-- BoxRecovery.volume_le supplies the precondition for arbitrary
+orientations of the left and right subtrees. The checked build cannot
+panic and the optimized build cannot wrap on either subtraction. -/
+theorem enclosure_loss_refines (v a b : BitVec 64) (h : a.toNat + b.toNat ≤ v.toNat) :
+    enclosure_loss_checked v a b = some (v.toNat - a.toNat - b.toNat) ∧
+    enclosure_loss_optimized v a b = some (v.toNat - a.toNat - b.toNat) := by
+  have left : ¬v.toNat < a.toNat := by omega
+  have right : ¬v.toNat - a.toNat < b.toNat := by omega
+  simp [enclosure_loss_checked, enclosure_loss_optimized, left, right]
+
 /-- Kerf relief expands an axis up to the largest coordinate. -/
 def effectiveBound (extent kerf : Nat) (relief : Bool) : Nat :=
   if relief then min (2^32 - 1) (extent + kerf) else extent

@@ -145,10 +145,10 @@ fn run_portfolio<const HYBRID: bool>(
             return s.bin_count as u64;
         }
         let lower = super::conditional::lower_bound(problem);
-        if lower >= 3 || complete.is_some_and(|s| s.bin_count as u64 == lower) {
+        if complete.is_some_and(|s| s.bin_count as u64 == lower) {
             lower
         } else {
-            lower.max(super::bounds::separation_bound(problem))
+            super::bounds::separation_lower(problem, lower)
         }
     });
     // With one stock type, a complete packing at the bound also settles
@@ -195,6 +195,43 @@ fn run_portfolio<const HYBRID: bool>(
         }
     }
     let mut tried = candidates.len();
+    // A template can win only by reproducing the entire order at the
+    // independent count bound. Search exhaustion proves nothing.
+    let target = stronger.get().copied().unwrap_or(lower);
+    // Exact tilings favor face compression. Unequal faces favor the
+    // waste-aware joins. The order changes work, never the count bound.
+    let tight = HYBRID && target > 0 && {
+        let bin = &problem.bins[0];
+        let capacity = volume_u64(bin.width, bin.height, bin.depth);
+        if let Some(s) = best.as_ref().filter(|s| s.unplaced.is_empty()) {
+            s.total_waste_volume == (s.bin_count as u64 - target) * capacity
+        } else {
+            // Limited inventory can leave the first layout incomplete.
+            // Use every demanded copy when deciding which search goes first.
+            problem
+                .demands
+                .iter()
+                .map(|d| u128::from(volume_u64(d.width, d.height, d.depth)) * d.quantity as u128)
+                .sum::<u128>()
+                == u128::from(target) * u128::from(capacity)
+        }
+    };
+    let template = |tried: usize| {
+        if !HYBRID || target == 0 {
+            return None;
+        }
+        let mut s = super::sections::candidate(problem, options.guillotine_required, target)?;
+        certify(&mut s);
+        s.metrics.notes.push(format!(
+            "auto: tried {} algorithms, {} reached the bin count bound {target}",
+            tried + 1,
+            s.algorithm
+        ));
+        Some(s)
+    };
+    if !tight && let Some(s) = template(tried - remaining.len()) {
+        return Ok(s);
+    }
     if let Some(mut s) = super::patterns::candidate(problem, lower, !options.guillotine_required) {
         tried += 1;
         certify(&mut s);
@@ -225,17 +262,7 @@ fn run_portfolio<const HYBRID: bool>(
         }
         best = Some(s);
     }
-    // Only a complete one-bin witness can win this pass. Sections need
-    // not admit through-cuts, and an exhausted search changes no bound.
-    if stronger.get().copied().unwrap_or(lower) == 1
-        && !options.guillotine_required
-        && let Some(mut s) = super::sections::candidate(problem)
-    {
-        certify(&mut s);
-        s.metrics.notes.push(format!(
-            "auto: tried {} algorithms, section_sweep reached the bin count bound 1",
-            tried - remaining.len() + 1
-        ));
+    if tight && let Some(s) = template(tried - remaining.len()) {
         return Ok(s);
     }
     // When running sequentially on a single-stock order (`lower > 0`), any complete
@@ -289,6 +316,16 @@ fn run_portfolio<const HYBRID: bool>(
             certify(&mut next);
             sol = next;
         }
+    }
+    if HYBRID
+        && !sol.exact
+        && bound > 0
+        && let Some(mut next) =
+            super::sections::recover(problem, options.guillotine_required, bound)
+    {
+        tried += 1;
+        certify(&mut next);
+        sol = next;
     }
     let kind = if options.guillotine_required { "guillotine " } else { "" };
     sol.metrics

@@ -3,13 +3,15 @@ use bin_packing::three_d::{
     Bin3D, BoxDemand3D, RotationMask3D, ThreeDAlgorithm, ThreeDOptions, ThreeDProblem, solve_3d,
 };
 use bin_packing::two_d::{
-    RectDemand2D, Sheet2D, TwoDAlgorithm, TwoDOptions, TwoDProblem, solve_2d,
+    RectDemand2D, Sheet2D, TwoDAlgorithm, TwoDOptions, TwoDProblem, lower_bound_2d, solve_2d,
 };
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
 
 #[path = "../tests/support/bar_benchmark.rs"]
 mod bar_benchmark;
+#[path = "support/controls.rs"]
+mod controls;
 #[path = "../tests/support/sheet_benchmark.rs"]
 mod sheet_benchmark;
 
@@ -429,5 +431,71 @@ fn benchmark_three_d(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, benchmark_one_d, benchmark_two_d, benchmark_three_d);
+// Keep order generation, cloning and correctness checks out of the timed
+// loop. Run each check only when its benchmark passes the Criterion filter.
+fn benchmark_controls(c: &mut Criterion) {
+    let mut group = c.benchmark_group("solver_controls");
+    let cuts = controls::short_bars();
+    group.throughput(Throughput::Elements(cuts.demands.len() as u64));
+    for algorithm in
+        [OneDAlgorithm::FirstFitDecreasing, OneDAlgorithm::BestFitDecreasing, OneDAlgorithm::Auto]
+    {
+        group.bench_function(format!("ShortBars/{algorithm:?}"), |bench| {
+            let solve =
+                |p| solve_1d(p, OneDOptions { algorithm, seed: Some(13), ..Default::default() });
+            let s = solve(cuts.clone()).expect("short order");
+            assert!(s.unplaced.is_empty() && s.stock_count == 6);
+            bench.iter_batched(|| cuts.clone(), solve, BatchSize::SmallInput);
+        });
+    }
+    for (label, rotate) in [("Fixed", false), ("Rotatable", true)] {
+        let panels = controls::millimetre_panels(rotate);
+        group.throughput(Throughput::Elements(panels.demands.len() as u64));
+        group.bench_function(BenchmarkId::new("PanelLowerBound", label), |bench| {
+            assert_eq!(lower_bound_2d(&panels).expect("panel bound"), 4);
+            bench.iter(|| lower_bound_2d(black_box(&panels)));
+        });
+        group.bench_function(BenchmarkId::new("PanelGuillotineAuto", label), |bench| {
+            let solve = |p| {
+                solve_2d(
+                    p,
+                    TwoDOptions { guillotine_required: true, seed: Some(17), ..Default::default() },
+                )
+            };
+            let s = solve(panels.clone()).expect("panels");
+            assert!(s.unplaced.is_empty() && s.guillotine);
+            assert_eq!(s.sheet_count, 4);
+            bench.iter_batched(|| panels.clone(), solve, BatchSize::SmallInput);
+        });
+    }
+    for (label, stock) in [("Unlimited", None), ("Single", Some(1))] {
+        let sheets = controls::dense_sheet(stock);
+        group.throughput(Throughput::Elements(sheets.demands.len() as u64));
+        group.bench_function(BenchmarkId::new("DenseSheetAuto", label), |bench| {
+            let solve = |p| solve_2d(p, TwoDOptions { seed: Some(17), ..Default::default() });
+            let s = solve(sheets.clone()).expect("incompatible pair");
+            assert_eq!(s.unplaced.is_empty(), stock.is_none());
+            assert_eq!(s.sheet_count, stock.unwrap_or(2));
+            bench.iter_batched(|| sheets.clone(), solve, BatchSize::SmallInput);
+        });
+        let bins = controls::dense_bin(stock);
+        group.throughput(Throughput::Elements(bins.demands.len() as u64));
+        group.bench_function(BenchmarkId::new("DenseBinAuto", label), |bench| {
+            let solve = |p| {
+                solve_3d(
+                    p,
+                    ThreeDOptions { seed: Some(7), multistart_runs: 0, ..Default::default() },
+                )
+            };
+            let s = solve(bins.clone()).expect("forced depth");
+            assert_eq!(s.unplaced.is_empty(), stock.is_none());
+            assert_eq!(s.bin_count, stock.unwrap_or(2));
+            assert!(!s.exact || s.unplaced.is_empty());
+            bench.iter_batched(|| bins.clone(), solve, BatchSize::SmallInput);
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, benchmark_one_d, benchmark_two_d, benchmark_three_d, benchmark_controls);
 criterion_main!(benches);

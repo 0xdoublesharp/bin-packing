@@ -78,7 +78,7 @@ fn pooled<const N: usize>(pieces: &[Piece], remaining: u32, runs: &[Run]) -> u64
     }
     scan(
         runs,
-        |len, count| {
+        |len, count, _| {
             rows[len as usize] += area_u64(len, count) as i64;
             0
         },
@@ -140,7 +140,7 @@ fn exact<const N: usize>(pieces: &[Piece], remaining: u32, runs: &[Run]) -> u64 
     }
     let (vertical, horizontal) = scan(
         runs,
-        |len, n| area_u64(exact_deficit(&x, len), n),
+        |len, n, _| area_u64(exact_deficit(&x, len), n),
         |len, n| area_u64(exact_deficit(&y, len), n),
     );
     vertical.max(horizontal)
@@ -168,7 +168,7 @@ fn measured(
     search: impl FnOnce(&mut Builder, u32, u64) -> bool,
 ) -> (Option<TwoDSolution>, usize) {
     let mut probes = 0;
-    let result = candidate_with(p, &Default::default(), |builder, width, slack| {
+    let result = candidate_with(p, &Default::default(), 1, |builder, width, slack| {
         let found = search(builder, width, slack);
         probes = builder.probes;
         found
@@ -210,7 +210,7 @@ fn prior(builder: &mut Builder, width: u32, slack: u64) -> bool {
 // Each fixture has several distinct demands and one stock. Regular bands
 // cannot apply, so this reproduces Auto with the original contour rule.
 fn prior_auto(input: TwoDProblem, settings: TwoDOptions) -> TwoDSolution {
-    let shortcut = candidate_with(&input, &settings, prior);
+    let shortcut = candidate_with(&input, &settings, 1, prior);
     if let Some((solution, true)) = shortcut {
         return solution;
     }
@@ -330,9 +330,158 @@ fn a_gap_on_both_axes_cannot_disqualify_an_ordinary_fit() {
     (p.demands[0].width, p.demands[0].height) = (49, 98);
     (p.demands[1].width, p.demands[1].height) = (50, 99);
     assert!(measured(&p, Builder::aligned).0.is_none());
+    let (mixed, probes) = measured(&p, Builder::mixed);
+    let mixed = mixed.expect("partial spans in both directions");
+    assert!(probes <= 32 * p.demands.len());
+    verify(&p, mixed.layouts.iter().map(|l| l.placements.as_slice()), false);
     let fit = solve_auto(p.clone(), TwoDOptions::default()).expect("ordinary witness");
     assert_eq!(fit.sheet_count, 1);
     verify(&p, fit.layouts.iter().map(|l| l.placements.as_slice()), false);
+}
+
+#[test]
+fn two_axis_retry_accepts_repeated_parts_across_portfolios() {
+    for n in [16, 17, MAX_PARTS] {
+        // A thin strip remains on both axes. Coprime padded heights and
+        // widths force unit resolution, even across the mask boundary.
+        let mut p = verified_problem(0);
+        let sheet = &mut p.sheets[0];
+        sheet.kerf = 1;
+        sheet.width = 8 * n as u32;
+        sheet.height = 49;
+        sheet.quantity = Some(1);
+        p.demands.truncate(2);
+        for (i, d) in p.demands.iter_mut().enumerate() {
+            d.width = 7 - i as u32;
+            d.height = 47 + i as u32;
+            d.quantity = if i == 0 { n - 1 } else { 1 };
+            d.can_rotate = false;
+        }
+        for _ in 0..2 {
+            assert!(measured(&p, Builder::aligned).0.is_none());
+            for guillotine_required in [false, true] {
+                let opts = TwoDOptions { guillotine_required, ..Default::default() };
+                let fit = retry_candidate(&p, &opts, 1).expect("one row of padded strips");
+                assert!(fit.metrics.explored_states <= 6 * 256 + 33 * n);
+                assert_eq!(fit.sheet_count, 1);
+                assert!(fit.guillotine);
+                geometry::assert_slicing(&fit);
+                verify(&p, fit.layouts.iter().map(|l| l.placements.as_slice()), false);
+            }
+            let s = &mut p.sheets[0];
+            std::mem::swap(&mut s.width, &mut s.height);
+            for d in &mut p.demands {
+                std::mem::swap(&mut d.width, &mut d.height);
+            }
+        }
+    }
+}
+
+#[test]
+fn alternate_corner_orders_recover_other_mixed_gaps_with_bounded_work() {
+    let mut recovered = 0;
+    for id in 0..2 * PER_FAMILY {
+        let (mut p, mut witness) = challenge(id);
+        // A valid tiling remains feasible after independently shortening
+        // opposite sides in the physical orientation of different rows.
+        for (i, (d, tile)) in p.demands.iter_mut().zip(&mut witness).enumerate() {
+            match i % 3 {
+                0 => tile.width -= tile.width.div_ceil(20),
+                1 => tile.height -= tile.height.div_ceil(20),
+                _ => {}
+            }
+            (d.width, d.height) =
+                if tile.rotated { (tile.height, tile.width) } else { (tile.width, tile.height) };
+        }
+        verify(&p, std::iter::once(witness.as_slice()), false);
+        let (fit, probes) = measured(&p, Builder::alternate);
+        assert!(probes <= 32 * p.demands.len());
+        if let Some(solution) = fit {
+            verify(&p, solution.layouts.iter().map(|l| l.placements.as_slice()), false);
+            if measured(&p, Builder::mixed).0.is_none() {
+                recovered += 1;
+            }
+        }
+    }
+    assert!(recovered > 0);
+}
+
+#[test]
+fn fixed_cuts_and_supported_profiles_replay_with_and_without_residue_aliases() {
+    for scale in [1u32, 17] {
+        let mut p = verified_problem(0);
+        let s = &mut p.sheets[0];
+        (s.width, s.height, s.kerf) = (10 * scale - 1, 10 * scale - 1, 1);
+        p.demands.truncate(3);
+        // The two right-hand panels have different heights and can be
+        // separated by a through-cut. Both columns leave a narrow gap.
+        let sizes = [
+            (4 * scale + 1, 10 * scale - 1),
+            (6 * scale - 1, 5 * scale),
+            (6 * scale - 1, 5 * scale - 1),
+        ];
+        for (d, (w, h)) in p.demands.iter_mut().zip(sizes) {
+            (d.width, d.height, d.can_rotate, d.quantity) = (w - 1, h - 1, false, 1);
+        }
+        for cut in [false, true] {
+            let (fit, probes) = measured(&p, |b, w, slack| {
+                if cut { b.fixed_joins(w, slack, true) } else { b.supported(w, slack) }
+            });
+            let fit = fit.expect("two columns");
+            assert!(probes > 0);
+            geometry::assert_slicing(&fit);
+            verify(&p, fit.layouts.iter().map(|l| l.placements.as_slice()), false);
+        }
+    }
+}
+
+#[test]
+fn replay_requires_whole_rows_and_enough_stock() {
+    let mut p = verified_problem(0);
+    let s = &mut p.sheets[0];
+    (s.width, s.height, s.kerf) = (99, 99, 1);
+    p.demands.truncate(3);
+    // Two unequal columns. One row requires rotation before it fits.
+    for (d, (w, h, rotate)) in
+        p.demands.iter_mut().zip([(48, 98, false), (51, 49, true), (49, 45, false)])
+    {
+        (d.width, d.height, d.can_rotate) = (w, h, rotate);
+    }
+    let opts = TwoDOptions { guillotine_required: true, ..Default::default() };
+    let (joined, visits) = measured(&p, Builder::joined);
+    let joined = joined.expect("join the two smaller parts first");
+    assert_eq!(visits, p.demands.len() - 1);
+    geometry::assert_slicing(&joined);
+    verify(&p, joined.layouts.iter().map(|l| l.placements.as_slice()), false);
+    for copies in [2, 3, 11] {
+        for d in &mut p.demands {
+            d.quantity = copies;
+        }
+        p.sheets[0].quantity = Some(copies - 1);
+        assert!(retry_candidate(&p, &opts, copies).is_none());
+        p.sheets[0].quantity = Some(copies);
+        let fit = retry_candidate(&p, &opts, copies).expect("repeat the cutting plan");
+        assert_eq!(fit.sheet_count, copies);
+        assert!(fit.guillotine);
+        geometry::assert_slicing(&fit);
+        verify(&p, fit.layouts.iter().map(|l| l.placements.as_slice()), false);
+        let mut expanded = p.clone();
+        expanded.demands = (0..copies)
+            .flat_map(|_| p.demands.iter())
+            .enumerate()
+            .map(|(i, d)| super::super::RectDemand2D {
+                name: i.to_string(),
+                quantity: 1,
+                ..d.clone()
+            })
+            .collect();
+        let split = retry_candidate(&expanded, &opts, copies).expect("distribute individual rows");
+        verify(&expanded, split.layouts.iter().map(|l| l.placements.as_slice()), false);
+        // The total is still divisible but the individual shapes are not.
+        p.demands[0].quantity -= 1;
+        p.demands[1].quantity += 1;
+        assert!(retry_candidate(&p, &opts, copies).is_none());
+    }
 }
 
 #[test]

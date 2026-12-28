@@ -118,6 +118,8 @@
 
 #[cfg(any(feature = "one-d", feature = "two-d"))]
 mod axis;
+#[cfg(any(feature = "two-d", feature = "three-d"))]
+mod block_join;
 mod error;
 #[cfg(feature = "irregular")]
 pub mod irregular;

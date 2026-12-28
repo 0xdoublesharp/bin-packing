@@ -105,7 +105,7 @@ fn deficit(mask: u128, target: u32) -> u32 {
 // Take the maximum: both bounds may charge the same empty cells.
 fn scan(
     runs: &[Run],
-    mut rows: impl FnMut(u32, u32) -> u64,
+    mut rows: impl FnMut(u32, u32, u32) -> u64,
     mut columns: impl FnMut(u32, u32) -> u64,
 ) -> (u64, u64) {
     let mut vertical = 0;
@@ -120,7 +120,7 @@ fn scan(
             let (left, height) = stack[top];
             top -= 1;
             let thickness = height - run.h.max(stack[top].1);
-            horizontal += rows(x - left, thickness);
+            horizontal += rows(x - left, thickness, height);
             start = left;
         }
         if stack[top].1 < run.h {
@@ -130,6 +130,29 @@ fn scan(
         x += run.w;
     }
     (vertical, horizontal)
+}
+
+// In the mixed retry, many corners leave narrow channels. Use each
+// stack pop's full headroom, not just the thickness billed by the area
+// bound. Every remaining piece needs at least one span big enough to
+// contain an allowed orientation (Contour.available_span).
+fn spans_available(runs: &[Run], pieces: &[Piece], mut missing: u32) -> bool {
+    scan(
+        runs,
+        |w, _, h| {
+            let mut pending = missing;
+            while pending != 0 {
+                let i = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                if pieces[i].tiles.iter().any(|t| t.w != 0 && t.w <= w && t.h <= h) {
+                    missing ^= 1 << i;
+                }
+            }
+            0
+        },
+        |_, _| 0,
+    );
+    missing == 0
 }
 
 #[derive(Clone, Copy)]
@@ -143,7 +166,7 @@ impl Projection {
     fn new(runs: &[Run], rays: Rays) -> Self {
         let (vertical, horizontal) = scan(
             runs,
-            |len, count| area_u64(count, deficit(rays.x, len)),
+            |len, count, _| area_u64(count, deficit(rays.x, len)),
             |len, count| area_u64(count, deficit(rays.y, len)),
         );
         Self { rays, vertical, minimum: vertical.max(horizontal) }
@@ -178,9 +201,17 @@ fn project<const EXACT: bool>(pieces: &[Piece], mut remaining: u32, runs: &[Run]
 
 #[derive(Clone, Copy)]
 enum Preference {
+    Supported,
     Shallow,
     Large,
     Small,
+}
+
+#[derive(Clone, Copy)]
+enum SpanOrder {
+    Wide,
+    ShortSide,
+    Large,
 }
 
 #[derive(Clone, Copy)]
@@ -190,6 +221,8 @@ enum Order {
     // A separate witness search. Try to close this span with the unused
     // pieces, allowing empty space between levels instead of within a row.
     Aligned(u32, Preference),
+    // Project each axis separately, without requiring either to tile.
+    Mixed(SpanOrder),
 }
 
 impl Order {
@@ -213,6 +246,41 @@ struct Builder {
     path: Vec<(usize, u32, u32, Tile)>,
     height: u32,
     probes: usize,
+    require_slicing: bool,
+}
+
+// A through-cut combines any two blocks whose outer rectangle fits.
+// Charge the unmatched part of the edge even when both children contain
+// earlier cuts. The children occupy disjoint halves (Contour.join_blocks).
+struct Join {
+    children: [(usize, Tile); 2],
+    outer: Tile,
+    beside: bool,
+    waste: u64,
+    contact: u32,
+}
+
+impl Join {
+    fn new(children: [(usize, Tile); 2], beside: bool, width: u32, height: u32) -> Option<Self> {
+        let [(_, a), (_, b)] = children;
+        let (w, h, contact) = if beside {
+            (a.w.checked_add(b.w)?, a.h.max(b.h), a.h.min(b.h))
+        } else {
+            (a.w.max(b.w), a.h.checked_add(b.h)?, a.w.min(b.w))
+        };
+        if w > width || h > height {
+            return None;
+        }
+        let waste = area_u64(w, h) - area_u64(a.w, a.h) - area_u64(b.w, b.h);
+        Some(Self { children, outer: Tile { w, h, rotated: false }, beside, waste, contact })
+    }
+
+    fn better_than(&self, other: &Self) -> bool {
+        // Compare waste fractions without rounding or division.
+        let cross =
+            |a: &Self, b: &Self| u128::from(a.waste) * u128::from(area_u64(b.outer.w, b.outer.h));
+        (cross(self, other), Reverse(self.contact)) < (cross(other, self), Reverse(other.contact))
+    }
 }
 
 impl Builder {
@@ -240,6 +308,159 @@ impl Builder {
         let orders = [Preference::Shallow, Preference::Large, Preference::Small];
         orders.into_iter().any(|p| self.perpendicular(width, slack, Order::Aligned(self.height, p)))
             || orders.into_iter().any(|p| self.sweep(width, slack, Order::Aligned(width, p)))
+    }
+
+    fn mixed(&mut self, width: u32, slack: u64) -> bool {
+        let order = Order::Mixed(SpanOrder::Wide);
+        self.sweep(width, slack, order) || self.perpendicular(width, slack, order)
+    }
+
+    // A wide first tile can block an interlocking layout on both sweeps.
+    // After the cutting-tree attempts, diversify the corners with two
+    // short passes per axis. Neither pass restricts the allowed rotations.
+    fn alternate(&mut self, width: u32, slack: u64) -> bool {
+        [SpanOrder::ShortSide, SpanOrder::Large].into_iter().any(|preference| {
+            let order = Order::Mixed(preference);
+            self.sweep(width, slack, order) || self.perpendicular(width, slack, order)
+        })
+    }
+
+    // If a line through a tile is filled completely, the other parts
+    // must supply its complement (BoxRecovery.transverse_support).
+    // Restrict only the final aligned attempt. Failure tells us nothing
+    // about other layouts, including those with gaps on every axis.
+    fn supported(&mut self, width: u32, slack: u64) -> bool {
+        let original = self.pieces.clone();
+        for transpose in [false, true] {
+            self.pieces.clone_from(&original);
+            for i in 0..self.pieces.len() {
+                let mut rays = Rays { x: 1, y: 1 };
+                for (j, piece) in self.pieces.iter().enumerate() {
+                    if i != j {
+                        rays = if width < 128 && self.height < 128 {
+                            rays.add::<true>(piece.tiles)
+                        } else {
+                            rays.add::<false>(piece.tiles)
+                        };
+                    }
+                }
+                for t in &mut self.pieces[i].tiles {
+                    let missing = if transpose {
+                        deficit(rays.y, self.height - t.h)
+                    } else {
+                        deficit(rays.x, width - t.w)
+                    };
+                    if missing != 0 {
+                        *t = Tile::default();
+                    }
+                }
+            }
+            if self.pieces.iter().any(|p| p.tiles.iter().all(|t| t.w == 0)) {
+                continue;
+            }
+            let found = if transpose {
+                self.perpendicular(width, slack, Order::Aligned(self.height, Preference::Supported))
+            } else {
+                self.sweep(width, slack, Order::Aligned(width, Preference::Supported))
+            };
+            if found {
+                return true;
+            }
+        }
+        self.pieces = original;
+        false
+    }
+
+    // Try fixed legal orientations before mixing rotations. This permits
+    // backtracking on the grouping of parts without enumerating all masks.
+    fn fixed_joins(&mut self, width: u32, slack: u64, top_down: bool) -> bool {
+        let first = |p: &Piece| if p.tiles[0].w > 0 { p.tiles[0] } else { p.tiles[1] };
+        let sizes = self.pieces.iter().map(|p| {
+            let t = first(p);
+            [t.w, t.h]
+        });
+        let Some((positions, visits)) =
+            crate::block_join::layout([width, self.height], sizes, slack, top_down)
+        else {
+            return false;
+        };
+        self.probes += visits;
+        self.path.extend(
+            positions.into_iter().enumerate().map(|(i, [x, y])| (i, x, y, first(&self.pieces[i]))),
+        );
+        true
+    }
+
+    // Build a slicing tree from the leaves up. Each round merges two
+    // blocks and never backtracks. At most n-1 visits and four orientation
+    // pairs per unordered pair of active blocks in each visit.
+    fn joined(&mut self, width: u32, mut slack: u64) -> bool {
+        let n = self.pieces.len();
+        let mut blocks: Vec<_> = self.pieces.iter().map(|p| p.tiles).collect();
+        let mut active = (1u32 << n) - 1;
+        let mut joins = Vec::with_capacity(n - 1);
+        while !active.is_power_of_two() {
+            self.probes += 1;
+            let mut best: Option<Join> = None;
+            let mut left = active;
+            while left != 0 {
+                let i = left.trailing_zeros() as usize;
+                left &= left - 1;
+                let mut right = left;
+                while right != 0 {
+                    let j = right.trailing_zeros() as usize;
+                    right &= right - 1;
+                    for a in blocks[i].into_iter().filter(|t| t.w != 0) {
+                        for b in blocks[j].into_iter().filter(|t| t.w != 0) {
+                            for beside in [true, false] {
+                                let children = [(i, a), (j, b)];
+                                if let Some(next) = Join::new(children, beside, width, self.height)
+                                    && next.waste <= slack
+                                    && best.as_ref().is_none_or(|old| next.better_than(old))
+                                {
+                                    best = Some(next);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(join) = best else { return false };
+            let [(i, _), (j, _)] = join.children;
+            blocks[i] = [join.outer, Tile::default()];
+            active ^= 1 << j;
+            slack -= join.waste;
+            joins.push(join);
+        }
+        // Each parent used its first child's slot. Expand in reverse
+        // order, inheriting its origin and offsetting the second child.
+        self.path.extend((0..n).map(|i| (i, 0, 0, Tile::default())));
+        for join in joins.into_iter().rev() {
+            let [(i, a), (j, b)] = join.children;
+            let (_, x, y, _) = self.path[i];
+            let (dx, dy) = if join.beside { (a.w, 0) } else { (0, a.h) };
+            self.path[i].3 = a;
+            self.path[j] = (j, x + dx, y + dy, b);
+        }
+        true
+    }
+
+    // Check the actual kerf-padded tiles, without the extra reservations.
+    // Axis normalization and transposition preserve the through-cuts.
+    fn slicing(&self, width: u32) -> bool {
+        let tiles: Vec<_> = self
+            .path
+            .iter()
+            .map(|&(_, x, y, tile)| Placement2D {
+                name: String::new(),
+                x,
+                y,
+                width: tile.w,
+                height: tile.h,
+                rotated: tile.rotated,
+            })
+            .collect();
+        geometry::is_slicing(&tiles, width, self.height)
     }
 
     fn transpose(&mut self, width: &mut u32) {
@@ -270,7 +491,13 @@ impl Builder {
             + match order {
                 Order::Contact => 4 * self.pieces.len(),
                 Order::LowLoss => 2 * self.pieces.len(),
+                Order::Aligned(_, Preference::Supported) => 128 * self.pieces.len(),
                 Order::Aligned(..) => 256,
+                // Exact fills skip all six aligned sweeps.
+                Order::Mixed(SpanOrder::Wide) => {
+                    (if slack == 0 { 32 } else { 16 }) * self.pieces.len()
+                }
+                Order::Mixed(_) => 8 * self.pieces.len(),
             };
         let root = Run { x: 0, w: width, h: self.height };
         let all = (1 << self.pieces.len()) - 1;
@@ -291,7 +518,8 @@ impl Builder {
     // The highest headroom is the topmost unfilled row. In a tiling, the
     // leftmost cell in this run forces its tile's top-left corner. No
     // coordinate choices remain. Bound *all* visits, including failures,
-    // by the sweep limit. Each visit costs O(n log n) including sorting.
+    // by the sweep limit. A standard visit costs O(n log n) including
+    // sorting. The extra mixed-retry span check costs at most O(n²).
     fn fill<const SPLIT: bool>(
         &mut self,
         runs: &[Run],
@@ -300,7 +528,7 @@ impl Builder {
         sweep: Sweep<impl Fn(&[Piece], u32, &[Run]) -> Projection + Copy>,
     ) -> bool {
         if remaining == 0 {
-            return true;
+            return !self.require_slicing || self.slicing(runs.last().map_or(0, |r| r.x + r.w));
         }
         // Even a perfect suffix needs one visit per remaining piece.
         let reserve = if SPLIT { remaining.count_ones() as usize - 1 } else { 0 };
@@ -310,6 +538,10 @@ impl Builder {
         self.probes += 1;
         let projection = (sweep.project)(&self.pieces, remaining, runs);
         if projection.minimum > slack {
+            return false;
+        }
+        if matches!(sweep.order, Order::Mixed(_)) && !spans_available(runs, &self.pieces, remaining)
+        {
             return false;
         }
         // The child mask excludes the tile just placed. On a short axis
@@ -343,8 +575,17 @@ impl Builder {
                 }
                 let area = area_u64(tile.w, tile.h);
                 let penalty = match sweep.order {
-                    Order::Contact | Order::Aligned(_, Preference::Large) => 0,
+                    Order::Contact
+                    | Order::Aligned(_, Preference::Large)
+                    | Order::Mixed(SpanOrder::Large) => 0,
                     Order::LowLoss => estimate,
+                    // Prefer closing the current span sooner. Transposing
+                    // the sweep gives long vertical pieces the same chance.
+                    Order::Mixed(SpanOrder::Wide) => u64::from(u32::MAX - tile.w),
+                    Order::Aligned(_, Preference::Supported)
+                    | Order::Mixed(SpanOrder::ShortSide) => {
+                        u64::from((run.w - tile.w).min(run.h - tile.h))
+                    }
                     Order::Aligned(_, Preference::Shallow) => u64::from(tile.h),
                     Order::Aligned(_, Preference::Small) => area,
                 };
@@ -356,21 +597,52 @@ impl Builder {
             }
         }
         choices.sort_unstable_by_key(|&(score, i, tile)| (score, i, tile.rotated));
-        for (_, i, tile) in choices {
+        let count = choices.len();
+        for (rank, (_, i, tile)) in choices.into_iter().enumerate() {
             if (SPLIT && self.probes + reserve > sweep.limit)
                 || (!SPLIT && self.probes >= sweep.limit)
             {
                 break;
             }
-            let next = Profile::cover(runs, at, tile.w, tile.h);
+            let rest = remaining ^ (1 << i);
+            // Keep enough probes for a complete suffix, but avoid spending
+            // all the spare probes at the first corner. On the shorter
+            // restarts divide them evenly among the remaining choices
+            // (Contour.sweep_share, Contour.branch_share).
+            let sweep = if let Order::Mixed(preference) = sweep.order {
+                let shares = if matches!(preference, SpanOrder::Wide) { 3 } else { count - rank };
+                let minimum = self.probes + reserve;
+                let limit = minimum + (sweep.limit - minimum) / shares;
+                Sweep { limit, ..sweep }
+            } else {
+                sweep
+            };
             self.path.push((i, run.x, self.height - run.h, tile));
+            if matches!(sweep.order, Order::Mixed(_)) && rest != 0 && slack != 0 {
+                // Leave room to align the next row and column independently.
+                // Use only unplaced tiles. Neither deficit exceeds the free
+                // span, even on cyclic masks (Contour.reservation_span).
+                let rays = (sweep.project)(&self.pieces, rest, &[]).rays;
+                let w = tile.w + deficit(rays.x, run.w - tile.w);
+                let h = tile.h + deficit(rays.y, run.h - tile.h);
+                let cost = area_u64(w, h) - area_u64(tile.w, tile.h);
+                // Pay the corner only once, and retain just the physical
+                // tile on the path (reservation_budget, release_reservations).
+                if cost > 0
+                    && cost <= slack
+                    && self.fill::<SPLIT>(
+                        Profile::cover(runs, at, w, h).as_slice(),
+                        rest,
+                        slack - cost,
+                        sweep,
+                    )
+                {
+                    return true;
+                }
+            }
+            let next = Profile::cover(runs, at, tile.w, tile.h);
             let order = sweep.order.next(run.w - tile.w);
-            if self.fill::<SPLIT>(
-                next.as_slice(),
-                remaining ^ (1 << i),
-                slack,
-                Sweep { order, ..sweep },
-            ) {
+            if self.fill::<SPLIT>(next.as_slice(), rest, slack, Sweep { order, ..sweep }) {
                 return true;
             }
             self.path.pop();
@@ -396,31 +668,86 @@ pub(super) fn candidate(
     problem: &TwoDProblem,
     options: &TwoDOptions,
 ) -> Option<(TwoDSolution, bool)> {
-    candidate_with(problem, options, Builder::search)
+    candidate_with(problem, options, 1, Builder::search)
 }
 
-/// Only used when Auto has no one-sheet incumbent. Failure leaves the
-/// previous result intact, including when a feasible row needs a gap.
-pub(super) fn aligned_candidate(
+/// An equal-share layout need not exist, even at the proven minimum.
+/// Only use this retry when Auto can still improve the sheet count.
+pub(super) fn retry_candidate(
     problem: &TwoDProblem,
     options: &TwoDOptions,
+    copies: usize,
 ) -> Option<TwoDSolution> {
-    candidate_with(problem, options, Builder::aligned).map(|(layout, _)| layout)
+    candidate_with(problem, options, copies, |builder, width, slack| {
+        // A pair that cannot separate in any allowed orientation rules
+        // out this template before the more expensive retries. Padding
+        // accounts for the kerf (Bounds.incompatible_bins with unit depth).
+        for (i, a) in builder.pieces.iter().enumerate() {
+            for b in &builder.pieces[..i] {
+                if !a.tiles.iter().any(|u| {
+                    u.w > 0
+                        && b.tiles
+                            .iter()
+                            .any(|v| v.w > 0 && (u.w <= width - v.w || u.h <= builder.height - v.h))
+                }) {
+                    return false;
+                }
+            }
+        }
+        builder.require_slicing = options.guillotine_required;
+        (copies > 1 && builder.search(width, slack))
+            || (slack > 0 && builder.fixed_joins(width, slack, false))
+            || builder.aligned(width, slack)
+            || builder.mixed(width, slack)
+            || builder.joined(width, slack)
+            || (slack == 0 && builder.fixed_joins(width, slack, false))
+            || (!options.guillotine_required && builder.alternate(width, slack))
+            || (!options.guillotine_required && builder.supported(width, slack))
+            || (slack > 0 && builder.fixed_joins(width, slack, true))
+    })
+    .map(|(layout, _)| layout)
 }
 
 // Static dispatch lets tests vary only the pruning rule, including on failed searches.
 fn candidate_with(
     problem: &TwoDProblem,
     options: &TwoDOptions,
+    copies: usize,
     search: impl FnOnce(&mut Builder, u32, u64) -> bool,
 ) -> Option<(TwoDSolution, bool)> {
     let [sheet] = problem.sheets.as_slice() else { return None };
-    if sheet.quantity == Some(0) || problem.demands.len() > MAX_PARTS {
+    // Bound the extra allocation for this optional materialized retry.
+    if !(1..=1 << 15).contains(&copies) || sheet.quantity.is_some_and(|n| n < copies) {
         return None;
     }
-    let n = problem.demands.iter().map(|d| d.quantity).sum();
-    let groups = problem.demands.iter().enumerate().map(|(i, d)| (i, d.quantity));
-    let fit = fit_padded(sheet, &problem.demands, n, groups, true, search)?;
+    // Equal geometry may be supplied in different rows. Assign each
+    // position its own source per sheet, preserving the emitted path order.
+    let mut sources = Vec::new();
+    let mut slots = Vec::new();
+    let fit = if copies > 1 && problem.demands.iter().any(|d| !d.quantity.is_multiple_of(copies)) {
+        sources = crate::block_join::assignments(
+            &problem.demands,
+            copies,
+            MAX_PARTS,
+            |d| d.quantity,
+            |d| (d.width, d.height, d.can_rotate),
+        )?;
+        let groups = sources.chunks_exact(copies).map(|g| (g[0], 1));
+        fit_padded(sheet, &problem.demands, groups.len(), groups, true, |builder, width, slack| {
+            if !search(builder, width, slack) {
+                return false;
+            }
+            slots.extend(builder.path.iter().map(|entry| entry.0));
+            true
+        })?
+    } else {
+        if problem.demands.len() > MAX_PARTS {
+            return None;
+        }
+        let n = problem.demands.iter().map(|d| d.quantity).sum::<usize>() / copies;
+        let groups = problem.demands.iter().enumerate().map(|(i, d)| (i, d.quantity / copies));
+        fit_padded(sheet, &problem.demands, n, groups, true, search)?
+    };
     let guillotine = fit.slicing();
     if options.guillotine_required && !guillotine {
         return None;
@@ -431,17 +758,29 @@ fn candidate_with(
     let optimal = fit.spare == 0 && (k == 0 || options.min_usable_side > k);
     let explored_states = fit.probes;
     let placements = fit.unpad(k);
+    let note = if copies == 1 {
+        "one sheet proves the minimum sheet count"
+    } else {
+        "repeated layout reaches the sheet count lower bound"
+    };
+    // Contour.replicate_layout and BoxRecovery.assign_slots. Only
+    // the labels differ between these copies of the checked layout.
+    let mut layouts: Vec<_> = std::iter::repeat_n((0, placements), copies).collect();
+    if !slots.is_empty() {
+        for (copy, (_, layout)) in layouts.iter_mut().enumerate() {
+            for (p, &slot) in layout.iter_mut().zip(&slots) {
+                let row = sources[slot * copies + copy];
+                p.name.clone_from(&problem.demands[row].name);
+            }
+        }
+    }
     let solution = TwoDSolution::from_layouts(
         "contour",
         guillotine,
         &problem.sheets,
-        vec![(0, placements)],
+        layouts,
         Vec::new(),
-        SolverMetrics2D {
-            iterations: 1,
-            explored_states,
-            notes: vec!["one sheet proves the minimum sheet count".into()],
-        },
+        SolverMetrics2D { iterations: 1, explored_states, notes: vec![note.into()] },
         options.min_usable_side,
     )
     .ok()?;
@@ -523,7 +862,13 @@ fn fit_padded(
     }
     let (w, h) = (width / gx, height / gy);
     let slack = area_u64(w, h).checked_sub((capacity - spare) / area_u64(gx, gy))?;
-    let mut builder = Builder { pieces, path: Vec::with_capacity(n), height: h, probes: 0 };
+    let mut builder = Builder {
+        pieces,
+        path: Vec::with_capacity(n),
+        height: h,
+        probes: 0,
+        require_slicing: false,
+    };
     if !search(&mut builder, w, slack) {
         return None;
     }
@@ -645,6 +990,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn span_filter_matches_all_unit_column_windows() {
+        for code in 0..256u32 {
+            let columns: [u32; 4] = std::array::from_fn(|i| (code >> (2 * i)) & 3);
+            let mut profile = Profile::default();
+            for (x, h) in columns.into_iter().enumerate() {
+                profile.push(Run { x: x as u32, w: 1, h });
+            }
+            let fits = |w: u32, h| columns.windows(w as usize).any(|c| c.iter().all(|&y| y >= h));
+            for w in 1..=5 {
+                for h in 1..=4 {
+                    let mut p = Piece {
+                        demand: 0,
+                        tiles: [Tile { w, h, rotated: false }, Tile::default()],
+                    };
+                    assert_eq!(spans_available(profile.as_slice(), &[p], 1), fits(w, h));
+                    p.tiles[1] = Tile { w: h, h: w, rotated: true };
+                    assert_eq!(
+                        spans_available(profile.as_slice(), &[p], 1),
+                        fits(w, h) || fits(h, w)
+                    );
+                }
+            }
+        }
+    }
+
     fn ring(unit: u32, kerf: u32) -> TwoDProblem {
         TwoDProblem {
             sheets: vec![Sheet2D {
@@ -678,6 +1049,14 @@ mod tests {
             assert!(
                 candidate(&p, &TwoDOptions { guillotine_required: true, ..Default::default() })
                     .is_none()
+            );
+            assert!(
+                retry_candidate(
+                    &p,
+                    &TwoDOptions { guillotine_required: true, ..Default::default() },
+                    1
+                )
+                .is_none()
             );
             let adaptive = solve_2d_adaptive(p, Default::default()).expect("one sheet");
             assert!(adaptive.count_optimal && adaptive.stopped_on_bound);
@@ -739,6 +1118,7 @@ mod tests {
             path: vec![],
             height: 1,
             probes: 0,
+            require_slicing: false,
         };
         for runs in [&[][..], &[Run { x: 0, w: 1, h: 0 }][..]] {
             let sweep = Sweep { project: project::<true>, limit: 5, order: Order::Contact };

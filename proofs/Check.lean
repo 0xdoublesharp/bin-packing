@@ -2,6 +2,7 @@ import Staged
 import Optimality
 import ExactLinear
 import BarScan
+import BoxRecovery
 import ScaleLoad
 import ExactGrid
 import Loading
@@ -46,11 +47,20 @@ run_cmd do
     `Packing.Insertion.insert_width, `Packing.Insertion.minimum_inserted,
     `Packing.Optimality.lattice_capacity, `Packing.Optimality.checkOptimalLinear_sound,
     `Packing.BarScan.same_moves,
+    `Packing.BoxRecovery.encloses, `Packing.BoxRecovery.volume_le,
+    `Packing.BoxRecovery.budget, `Packing.BoxRecovery.Tree.sound,
+    `Packing.BoxRecovery.valid, `Packing.BoxRecovery.split_copies, `Packing.BoxRecovery.assign_slots, `Packing.BoxRecovery.partition,
+    `Packing.BoxRecovery.replay_valid, `Packing.BoxRecovery.transverse_support,
     `Packing.ScaleLoad.same_loads, `Packing.ScaleLoad.factors_fit,
     `Packing.ScaleLoad.sum_fits, `Packing.ScaleLoad.limit_fits,
     `Packing.Bounds.sheet_scale_bounds,
     `Packing.Bounds.incompatible_of_minima, `Packing.Bounds.incompatible_bins,
+    `Packing.Bounds.forced_axis_of_minima, `Packing.Bounds.incompatible_count,
+    `Packing.Bounds.forced_axis_count, `Packing.Bounds.separation_copies,
+    `Packing.Bounds.incompatible_of_self, `Packing.Bounds.forced_axis_of_self,
+    `Packing.Bounds.separation_sum_fits,
     `Packing.Bounds.three_intervals_fit, `Packing.Bounds.three_box_count,
+    `Packing.Bounds.checkConflict_sound,
     `Packing.Bounds.defer_sheet_prices,
     `Packing.Optimality.two_bar_interval, `Packing.Optimality.sheet_lift_valid,
     `Packing.Optimality.Shortfall.bar, `Packing.Optimality.Shortfall.packing,
@@ -73,11 +83,13 @@ run_cmd do
     `Packing.Bounds.floor_preserves_chain, `Packing.Bounds.threshold_preserves_chain,
     `Packing.Bounds.transformed_layout_fits_2d, `Packing.Bounds.transformed_layout_fits_3d,
     `Packing.Bounds.lower_bound_2d_sound, `Packing.Bounds.lower_bound_3d_sound,
-    `Packing.Bounds.checkLowerBound2D_sound,
+    `Packing.Bounds.checkLowerBound2D_sound, `Packing.Bounds.enhanced_scale_preserves_chain,
+    `Packing.Bounds.cached_sheet_load, `Packing.Bounds.padded_layout_load, `Packing.Bounds.geometric_bound_2d_sound,
     `Contour.split_bound, `Contour.histogram_bound, `Contour.histogram_prune_sound, `Contour.prune_sound,
     `Contour.exact_gap, `Contour.exact_dominates, `Contour.aliasing_example,
     `Contour.aligned_exact, `Contour.aligned_fill,
-    `Contour.section_projection, `Contour.section_waste,
+    `Contour.branch_share, `Contour.available_span, `Contour.replicate_layout, `Contour.sweep_share, `Contour.join_blocks, `Contour.reservation_span, `Contour.reservation_budget, `Contour.release_reservations,
+    `Contour.section_projection, `Contour.section_waste, `Contour.child_capacity,
     `Contour.periodic_waste,
     `Contour.octet_stock, `Contour.octet_balanced, `Contour.periodic_waste_3d,
     `Packing.Slicing.price_order, `Packing.Slicing.price_cut, `Packing.Slicing.price_fits,
@@ -148,6 +160,8 @@ def checkCertificate (entry : Json) : Except String Bool := do
   | "exact_min_cost_1d" => ExactLinear.checkOutput .cost problem solution
   | "optimal_2d" => Optimality.checkOptimalRectangularOutput .sheet problem solution
   | "optimal_3d" => Optimality.checkOptimalRectangularOutput .box problem solution
+  | "conflict_2d" => return Bounds.checkConflict (← readCertificate .sheet problem solution)
+  | "conflict_3d" => return Bounds.checkConflict (← readCertificate .box problem solution)
   | "exact_count_2d" => ExactGrid.checkOutput .sheet problem solution
   | "exact_count_3d" => ExactGrid.checkOutput .box problem solution
   | "lower_bound_2d" => Bounds.checkLowerBound2D problem solution

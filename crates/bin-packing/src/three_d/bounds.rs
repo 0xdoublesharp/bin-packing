@@ -1,4 +1,5 @@
-//! Integer conservative-scale bounds for fixed-orientation, single-stock packing.
+//! Single-stock lower bounds from forced separation with rotations and
+//! integer conservative scales for fixed orientations.
 //!
 //! For an axis of length C and integer q >= 1, replace each item length x
 //! by floor(x/q), and the bin length by floor(C/q). Any disjoint interval
@@ -14,63 +15,166 @@
 //! as 40-cubes in a 100-cube having at most 2 slots on each axis. This is a
 //! bounded family, not the strongest possible conservative-scale bound.
 
-use super::model::ThreeDProblem;
+use super::model::{Bin3D, BoxDemand3D, ThreeDProblem};
 
-/// Incompatible pairs require distinct bins, and three mutually
-/// incompatible copies require three bins. Coordinate-wise minima cover
-/// *all* fitting rotations, even when no one rotation realizes all three
-/// minima (Bounds.incompatible_of_minima and Bounds.three_box_count).
-pub(super) fn separation_bound(problem: &ThreeDProblem) -> u64 {
-    const MAX: usize = 16;
-    let [bin] = problem.bins.as_slice() else { return 0 };
-    if problem.demands.len() > MAX {
-        return 0;
-    }
-    let cap = [bin.width, bin.height, bin.depth];
-    let mut sizes = [[0; 3]; MAX];
-    let mut n = 0;
-    let mut fixed = true;
-    for d in &problem.demands {
-        if d.quantity > MAX - n {
-            return 0;
+/// One bit per *shape*, not per physical copy. The linear bounds apply to
+/// every order, even if the optional graph would need multiple words per row.
+const WORD: usize = u64::BITS as usize;
+
+#[derive(Clone, Copy, Default)]
+struct Shape {
+    size: [u32; 3],
+    quantity: u32,
+    // Axes along which two copies might separate.
+    self_axes: u8,
+}
+
+fn separating_axes(a: [u32; 3], b: [u32; 3], cap: [u32; 3]) -> u8 {
+    (0..3).fold(0, |mask, k| mask | (u8::from(a[k] + b[k] <= cap[k]) << k))
+}
+
+/// All sizes are coordinate-wise minima over the fitting rotations. They
+/// may come from different rotations. If they already force separation,
+/// so do the physical extents (Bounds.forced_axis_of_minima).
+fn minimum_shape(bin: &Bin3D, d: &BoxDemand3D, cap: [u32; 3]) -> Option<Shape> {
+    let mut choices = super::conditional::fitting(bin, d);
+    let mut size = choices.next()?;
+    for other in choices {
+        for k in 0..3 {
+            size[k] = size[k].min(other[k]);
         }
-        let mut choices = super::conditional::fitting(bin, d);
-        let Some(mut size) = choices.next() else { return 0 };
-        for other in choices {
-            fixed &= other == size;
-            for i in 0..3 {
-                size[i] = size[i].min(other[i]);
+    }
+    Some(Shape { size, quantity: d.quantity as u32, self_axes: separating_axes(size, size, cap) })
+}
+
+/// Strengthen an existing lower bound, skipping the graph when it could
+/// only prove a count already reached by a cheaper bound.
+pub(super) fn separation_lower(problem: &ThreeDProblem, lower: u64) -> u64 {
+    let [bin] = problem.bins.as_slice() else { return lower };
+    let cap = [bin.width, bin.height, bin.depth];
+    let mut rows = [Shape::default(); WORD];
+    let mut largest = [0; 3];
+    let mut isolated = 0u64;
+    let mut projected = [0u64; 3];
+
+    for (i, d) in problem.demands.iter().enumerate() {
+        let Some(row) = minimum_shape(bin, d, cap) else { return lower };
+        let Shape { size, quantity, self_axes } = row;
+        if lower < 3 {
+            if problem.demands.len() <= WORD {
+                rows[i] = row;
+            } else {
+                for k in 0..3 {
+                    largest[k] = largest[k].max(size[k]);
+                }
             }
         }
-        sizes[n..n + d.quantity].fill(size);
-        n += d.quantity;
+        // Every copy larger than half on all axes needs its own bin.
+        // If two axes exceed half, those copies must occupy disjoint
+        // intervals on the third axis in each bin. Sum their minimum
+        // lengths there, including all copies, without expanding orders.
+        // See Bounds.incompatible_of_self, Bounds.forced_axis_of_self
+        // and Bounds.separation_sum_fits for the u64 accumulation limit.
+        if self_axes == 0 {
+            isolated += u64::from(quantity);
+        }
+        for (k, sum) in projected.iter_mut().enumerate() {
+            if self_axes & !(1 << k) == 0 {
+                *sum += u64::from(size[k]) * u64::from(quantity);
+            }
+        }
     }
-    let mut prior = [0u16; MAX];
-    let mut bound = 0;
-    let mut axes = 0u8;
-    for i in 0..n {
-        let mut mask = 0;
-        for j in 0..i {
-            let pair = (0..3)
-                .fold(0u8, |bits, k| bits | (u8::from(sizes[i][k] + sizes[j][k] <= cap[k]) << k));
-            if pair == 0 {
-                // An earlier common neighbor closes an incompatible triple.
-                if prior[j] & mask != 0 {
+
+    // Bounds.incompatible_count, Bounds.forced_axis_count and
+    // Bounds.separation_copies. Skip divisions for trivial bounds.
+    let mut bound = if isolated > 1 { isolated.max(lower) } else { lower };
+    for (sum, side) in projected.into_iter().zip(cap) {
+        if sum > u64::from(side) {
+            bound = bound.max(sum.div_ceil(u64::from(side)));
+        }
+    }
+    if bound >= 3 {
+        return bound;
+    }
+    if problem.demands.len() <= WORD {
+        return embedded_triples(&rows[..problem.demands.len()], cap, bound);
+    }
+
+    // A row that can separate from even the largest possible partner on
+    // two axes cannot be in a conflict or forced-axis triangle. If just
+    // one axis remains, the two largest partners must overload it.
+    // Only merge equal minima after this filter. The work and storage
+    // per input row stay bounded, independent of the physical copy count.
+    let relevant = |size: [u32; 3]| {
+        let axes = separating_axes(size, largest, cap);
+        if axes == 0 {
+            return true;
+        }
+        let k = axes.trailing_zeros() as usize;
+        bound < 2 && axes.is_power_of_two() && size[k] + 2 * largest[k] > cap[k]
+    };
+    if !relevant(largest) {
+        return bound;
+    }
+    let mut n = 0;
+    for d in &problem.demands {
+        let Some(row) = minimum_shape(bin, d, cap) else { return bound };
+        if !relevant(row.size) {
+            continue;
+        }
+        if let Some(existing) = rows[..n].iter_mut().find(|r| r.size == row.size) {
+            existing.quantity += row.quantity;
+        } else if n < WORD {
+            rows[n] = row;
+            n += 1;
+        } else {
+            return bound;
+        }
+    }
+    embedded_triples(&rows[..n], cap, bound)
+}
+
+/// Each graph edge denotes either an incompatible pair or one whose
+/// separation is forced onto a single axis. Intersecting earlier neighbors
+/// finds every triangle exactly once, independent of row order. No graph
+/// or failed search is ever used to infer that a packing is feasible.
+fn embedded_triples(rows: &[Shape], cap: [u32; 3], mut bound: u64) -> u64 {
+    let mut conflicts = [0u64; WORD];
+    let mut forced = [[0u64; 3]; WORD];
+    for (i, a) in rows.iter().enumerate() {
+        for (j, b) in rows[..i].iter().enumerate() {
+            let axes = separating_axes(a.size, b.size, cap);
+            if axes == 0 {
+                if conflicts[i] & conflicts[j] != 0
+                    || (a.self_axes == 0 && a.quantity >= 2)
+                    || (b.self_axes == 0 && b.quantity >= 2)
+                {
                     return 3;
                 }
-                mask |= 1 << j;
+                conflicts[i] |= 1 << j;
                 bound = 2;
+            } else if bound < 2 && axes.is_power_of_two() {
+                let k = axes.trailing_zeros() as usize;
+                let total = a.size[k] + b.size[k];
+                // The third copy can come from either endpoint's row.
+                let repeated = |r: &Shape| {
+                    r.quantity >= 2 && r.self_axes == axes && total + r.size[k] > cap[k]
+                };
+                if repeated(a) || repeated(b) {
+                    bound = 2;
+                    continue;
+                }
+                let mut common = forced[i][k] & forced[j][k];
+                while common != 0 {
+                    let third = common.trailing_zeros() as usize;
+                    if total + rows[third].size[k] > cap[k] {
+                        bound = 2;
+                        break;
+                    }
+                    common &= common - 1;
+                }
+                forced[i][k] |= 1 << j;
             }
-            axes |= pair;
-        }
-        prior[i] = mask;
-    }
-    // If every pair can separate only on the same axis, the three
-    // intervals must fit together. Use the actual forced extents here.
-    if bound == 0 && n == 3 && fixed && axes.is_power_of_two() {
-        let k = axes.trailing_zeros() as usize;
-        if sizes[0][k] + sizes[1][k] + sizes[2][k] > cap[k] {
-            return 2;
         }
     }
     bound
@@ -132,7 +236,7 @@ fn axis_scales(extent: u32) -> Vec<u32> {
 }
 
 #[cfg(test)]
-use crate::three_d::{Bin3D, BoxDemand3D, RotationMask3D};
+use crate::three_d::RotationMask3D;
 #[cfg(test)]
 #[path = "../../tests/support/box_triples.rs"]
 mod box_triples;
@@ -142,6 +246,10 @@ mod tests {
     use super::*;
 
     use super::box_triples::problem;
+
+    fn separation_bound(problem: &ThreeDProblem) -> u64 {
+        separation_lower(problem, 0)
+    }
 
     /// Independent unit-cell occupancy oracle. Enumerates every integer
     /// placement and bin assignment. Integral box sizes admit integral
@@ -217,6 +325,115 @@ mod tests {
     }
 
     #[test]
+    fn a_forced_subset_survives_extra_rows_inventory_and_axis_changes() {
+        let mut p = problem(&[(4, 10, 4), (7, 10, 4), (7, 10, 3), (1, 1, 1)]);
+        p.bins[0].width = 10;
+        p.bins[0].height = 10;
+        p.bins[0].depth = 10;
+        assert_eq!(super::super::conditional::lower_bound(&p), 1);
+        for _ in 0..3 {
+            // Neither row position nor the loose filler should affect the proof.
+            for _ in 0..4 {
+                assert_eq!(separation_bound(&p), 2);
+                p.demands.rotate_left(1);
+            }
+            for stock in [None, Some(2), Some(1)] {
+                p.bins[0].quantity = stock;
+                let result =
+                    crate::three_d::solve_3d(p.clone(), Default::default()).expect("order");
+                let complete = stock.is_none_or(|n| n >= 2);
+                assert_eq!(result.exact, complete);
+                assert_eq!(result.unplaced.is_empty(), complete);
+                if complete {
+                    assert_eq!(result.bin_count, 2);
+                    assert_eq!(result.lower_bound, Some(2.0));
+                }
+            }
+            p.bins[0].quantity = Some(0);
+            assert!(matches!(
+                crate::three_d::solve_3d(p.clone(), Default::default()),
+                Err(crate::BinPackingError::InvalidInput(_))
+            ));
+            p.bins[0].quantity = None;
+            for d in &mut p.demands {
+                (d.width, d.height, d.depth) = (d.depth, d.width, d.height);
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_graph_skips_distinct_shapes_that_cannot_participate() {
+        let mut rows: Vec<_> = (1..=100).map(|w| (w, 1, 1)).collect();
+        rows.extend([(40, 100, 40), (70, 100, 40), (70, 100, 30)]);
+        let mut p = problem(&rows);
+        p.bins[0].width = 100;
+        p.bins[0].height = 100;
+        p.bins[0].depth = 100;
+        assert_eq!(separation_lower(&p, 1), 2);
+        p.demands.reverse();
+        assert_eq!(separation_lower(&p, 1), 2);
+        p.demands.drain(..3);
+        assert_eq!(separation_lower(&p, 1), 1);
+    }
+
+    #[test]
+    fn projection_loads_are_independent_of_quantity_encoding() {
+        let mut many = problem(&[(2, 2, 1), (1, 1, 1)]);
+        many.demands[0].quantity = 65;
+        assert_eq!(separation_bound(&many), 33);
+        assert_eq!(separation_lower(&many, 30), 33);
+        let mut singles = vec![(2, 2, 1); 65];
+        singles.push((1, 1, 1));
+        assert_eq!(separation_bound(&problem(&singles)), 33);
+        many.demands[0].quantity = u32::MAX as usize - 1;
+        assert_eq!(separation_bound(&many), u64::from(u32::MAX) / 2);
+        many.demands[0].depth = 2;
+        assert_eq!(separation_bound(&many), u64::from(u32::MAX) - 1);
+        many.bins.push(many.bins[0].clone());
+        assert_eq!(separation_bound(&many), 0);
+    }
+
+    #[test]
+    fn repeated_endpoint_can_force_a_triple_across_rotation_choices() {
+        // The two copies may swap width and height. Their componentwise
+        // minima (7,7,4) force separation from (4,10,3) on depth alone.
+        let mut pair = problem(&[(4, 10, 3), (7, 10, 4), (1, 1, 1)]);
+        pair.bins[0].width = 10;
+        pair.bins[0].height = 10;
+        pair.bins[0].depth = 10;
+        pair.demands[1].quantity = 2;
+        pair.demands[1].allowed_rotations = RotationMask3D::XYZ.union(RotationMask3D::YXZ);
+        pair.demands[2].quantity = 100;
+        assert_eq!(separation_bound(&pair), 2);
+        pair.demands.reverse();
+        assert_eq!(separation_bound(&pair), 2);
+
+        let mut filled = vec![(1, 1, 1); 100];
+        filled.extend([(7, 10, 4), (4, 10, 3), (7, 10, 4)]);
+        let mut split = problem(&filled);
+        split.bins = pair.bins;
+        assert_eq!(separation_bound(&split), 2);
+    }
+
+    #[test]
+    fn projected_minima_never_overstate_rotated_four_box_optima() {
+        for ([a, b, c], _) in box_triples::instances() {
+            let mut p = problem(&[a, b, c, (1, 1, 1)]);
+            p.demands[0].allowed_rotations = RotationMask3D::ALL;
+            let bound = separation_bound(&p);
+            if bound > 1 {
+                for rotation in RotationMask3D::ALL.iter() {
+                    let (x, y, z) = rotation.apply(a.0, a.1, a.2);
+                    if x <= 3 && y <= 3 && z <= 2 {
+                        let shapes = [(x, y, z), b, c, (1, 1, 1)];
+                        assert!(bound <= brute_force_count(&shapes) as u64, "{shapes:?}: {bound}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn incompatible_rotatable_copies_can_be_part_of_a_larger_order() {
         let mut input = problem(&[(1, 1, 1), (3, 2, 2), (2, 2, 2)]);
         input.demands[1].allowed_rotations = RotationMask3D::ALL;
@@ -225,7 +442,7 @@ mod tests {
         input.demands[1].quantity = 1;
         assert_eq!(separation_bound(&input), 2);
         input.demands[1].quantity = 16;
-        assert_eq!(separation_bound(&input), 0);
+        assert_eq!(separation_bound(&input), 17);
     }
 
     #[test]

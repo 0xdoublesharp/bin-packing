@@ -1,6 +1,9 @@
-//! Fixed, constructive one-sheet and one-bin optima. No solver selects the instances.
-//! For the quality and timing reports, use
+//! Fixed challenges and a separate frozen evaluation set. No solver selects the instances.
+//! For the development quality and timing reports, use
 //! `RAYON_NUM_THREADS=1 cargo test --release -p bin-packing --test packing_challenges auto_one_ -- --ignored --test-threads=1 --nocapture`.
+//! Replace `auto_one_` with `holdout_` and omit `--ignored` for known optima.
+//! Use `--include-ignored` with both external data directories set as described in
+//! `support/holdout.rs` to include industrial geometry checks.
 #![cfg(feature = "two-d")]
 
 use std::time::{Duration, Instant};
@@ -10,6 +13,10 @@ use bin_packing::three_d::{ThreeDOptions, ThreeDProblem, solve_3d};
 use bin_packing::two_d::adaptive::{AdaptiveOptions2D, solve_2d_adaptive};
 use bin_packing::two_d::{Placement2D, RectDemand2D, Sheet2D, TwoDOptions, TwoDProblem, solve_2d};
 
+#[path = "support/holdout.rs"]
+mod holdout;
+#[path = "support/holdout_checks.rs"]
+mod holdout_checks;
 #[path = "support/packing_inputs.rs"]
 mod packing_inputs;
 use packing_inputs::{FAMILIES, PER_FAMILY, verified_problem, verify};

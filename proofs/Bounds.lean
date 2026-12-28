@@ -13,6 +13,7 @@ inductive AxisScale where
   | threshold (k : Nat)
   | conditional (mask : Nat)
   | feketeSchepers (k : Nat)
+  | sheetFS (k : Nat)
   deriving DecidableEq
 
 instance : BEq AxisScale := ⟨fun a b => decide (a = b)⟩
@@ -42,6 +43,7 @@ def AxisScale.apply (scale : AxisScale) (capacity length : Nat) : Nat :=
   | .threshold k => applyThreshold k capacity length
   | .conditional m => Conditional.scale m capacity length
   | .feketeSchepers k => commonFS k capacity length
+  | .sheetFS k => applyFS k capacity length
 
 def ChainPreserving (capacity : Nat) (f : Nat → Nat) : Prop :=
   ∀ xs : List Nat, xs.sum ≤ capacity → (xs.map f).sum ≤ f capacity
@@ -230,6 +232,55 @@ theorem scale_preserves_chain {capacity : Nat} {scale : AxisScale}
           applyThreshold (capacity / (slot + 1)) capacity capacity
         rw [heq]
         exact threshold_preserves_chain (by omega) hhalf xs hx
+
+/- The sheet bound samples at most 24 distinct breakpoints. Work with
+the sorted list so that the sample is independent of demand order. -/
+private def breakpoint (capacity d : Nat) : Nat :=
+  if d ≤ capacity / 2 then d else if d < capacity then capacity - d + 1 else 0
+
+private def sampledBreakpoints (capacity : Nat) (sizes : List Nat) : List Nat :=
+  let raw := sizes.map (breakpoint capacity)
+  let points := ((raw.filter (fun t => decide (0 < t ∧ 2 * t ≤ capacity))).mergeSort).eraseDups
+  if 24 < points.length then
+    (List.range 24).filterMap (fun i => points[i * points.length / 24]?)
+  else points
+
+private theorem sampled_breakpoint_valid {capacity t : Nat} {sizes : List Nat}
+    (h : t ∈ sampledBreakpoints capacity sizes) : 0 < t ∧ 2 * t ≤ capacity := by
+  let raw := sizes.map (breakpoint capacity)
+  let points := ((raw.filter (fun k => decide (0 < k ∧ 2 * k ≤ capacity))).mergeSort).eraseDups
+  have mem : t ∈ points := by
+    unfold sampledBreakpoints at h
+    dsimp only at h
+    split at h
+    · obtain ⟨i, _, hi⟩ := List.mem_filterMap.mp h
+      obtain ⟨hi', heq⟩ := List.getElem?_eq_some_iff.mp hi
+      exact heq ▸ List.getElem_mem hi'
+    · exact h
+  simp only [points, List.mem_eraseDups, List.mem_mergeSort, List.mem_filter,
+    decide_eq_true_eq] at mem
+  exact mem.2
+
+/-- Rust uses unnormalized Fekete–Schepers loads for sheets. Add the
+six FS rows and the demand-dependent threshold scales after the fixed rows. -/
+def enhancedAxisScales (capacity : Nat) (sizes : List Nat) : List AxisScale :=
+  (axisScales capacity ++ (List.range' 1 6).map AxisScale.sheetFS ++
+    (sampledBreakpoints capacity sizes).map AxisScale.threshold).eraseDups
+
+theorem enhanced_scale_preserves_chain {capacity : Nat} {sizes : List Nat} {s : AxisScale}
+    (h : s ∈ enhancedAxisScales capacity sizes) :
+    ChainPreserving capacity (s.apply capacity) := by
+  simp only [enhancedAxisScales, List.mem_eraseDups, List.mem_append, List.mem_map] at h
+  rcases h with (h | ⟨k, _, rfl⟩) | ⟨t, ht, rfl⟩
+  · exact scale_preserves_chain h
+  · exact fs_preserves_chain k capacity
+  · obtain ⟨pos, half⟩ := sampled_breakpoint_valid ht
+    intro xs hx
+    change (xs.map (applyThreshold t capacity)).sum ≤ applyThreshold t capacity capacity
+    have eq : applyThreshold t capacity capacity = capacity := by
+      simp [applyThreshold, show ¬ capacity < t by omega]
+    rw [eq]
+    exact threshold_preserves_chain pos half xs hx
 
 private def predecessors (pieces : List Piece) (start size : Piece → Nat) (t : Nat) :
     List Piece :=
@@ -725,11 +776,112 @@ private theorem geometric_bound_sound {stock : Stock} {demands : List Demand}
 def areaBound2D (problem : TwoDProblem) : Nat :=
   volumeBound (problem.sheets.map Sheet2D.toStock) (problem.demands.map RectDemand2D.toDemand)
 
+private def padXY (kerf : Nat) (a : Axes) : Axes :=
+  ⟨a.x + kerf, a.y + kerf, a.z⟩
+
+private def paddedRow (sheet : Sheet2D) (d : Demand) : Nat × List Axes :=
+  (d.quantity, ((d.orientations.map Prod.snd).eraseDups.filter
+      (fun a => decide (FitsShape sheet.toStock.extent a))).map (padXY sheet.kerf))
+
+private def rowX (fx : Nat → Nat) (row : Nat × List Axes) : Nat × List Nat :=
+  (row.1, row.2.map fun a => fx a.x)
+
+private def rowY (fy : Nat → Nat) (row : Nat × List Axes) : List Nat :=
+  row.2.map fun a => fy a.y * a.z
+
+private def rowLoad (x : Nat × List Nat) (y : List Nat) : Nat :=
+  ((List.zipWith (· * ·) x.2 y).min?.getD 0) * x.1
+
+private theorem zip_mapped (xs : List α) (f : α → β) (g : α → γ) (h : β → γ → δ) :
+    List.zipWith h (xs.map f) (xs.map g) = xs.map (fun x => h (f x) (g x)) := by
+  induction xs with
+  | nil => rfl
+  | cons _ _ ih => simp only [List.map_cons, List.zipWith_cons_cons, ih]
+
+/-- Caching the two axes keeps the orientations paired within each
+demand. Minimize their products, never the sides independently. -/
+theorem cached_sheet_load (sheet : Sheet2D) (ds : List Demand) (fx fy : Nat → Nat) :
+    let rows := ds.map (paddedRow sheet)
+    (List.zipWith rowLoad (rows.map (rowX fx)) (rows.map (rowY fy))).sum =
+      weightedLoad ds (minFittingCharge sheet.toStock.extent fun a =>
+        volume (transform fx fy id (padXY sheet.kerf a))) := by
+  simp only [List.map_map, Function.comp_def, zip_mapped, rowLoad, rowX, rowY, paddedRow,
+    weightedLoad, minFittingCharge, volume, transform, padXY, Nat.mul_assoc, id_eq]
+
+/-- Use only orientations fitting the physical sheet, then pad both
+the part and the stock by the kerf before applying each pair of scales. -/
 def geometricBound2D (sheet : Sheet2D) (demands : List RectDemand2D) : Nat :=
-  let capacity := sheet.toStock.extent
-  geometricBound capacity (demands.map RectDemand2D.toDemand)
-    (scaleTriples (axisScales sheet.width) (axisScales sheet.height) [.identity])
-    (minFittingVolume capacity)
+  let cap := padXY sheet.kerf sheet.toStock.extent
+  let rows := (demands.map RectDemand2D.toDemand).map (paddedRow sheet)
+  let sizes := rows.flatMap Prod.snd
+  let xs := (enhancedAxisScales cap.x (sizes.map Axes.x)).map fun x =>
+    (x.apply cap.x cap.x, rows.map (rowX (x.apply cap.x)))
+  let ys := (enhancedAxisScales cap.y (sizes.map Axes.y)).map fun y =>
+    (y.apply cap.y cap.y, rows.map (rowY (y.apply cap.y)))
+  maxLoad ((cartesian xs ys).map fun (x, y) =>
+    ceilDiv (List.zipWith rowLoad x.2 y.2).sum (x.1 * y.1))
+
+/-- Enlarging the upper edge of each footprint by the blade width
+turns physical clearance into ordinary separation in the padded stock.
+Unit depth is unchanged. No through-cut assumption is needed. -/
+theorem padded_layout_load {stock : Stock} {layout : Layout}
+    (valid : layout.Valid stock) (raw : stock.bounds = stock.extent)
+    (fx fy fz : Nat → Nat)
+    (hx : ChainPreserving (stock.extent.x + stock.gap) fx)
+    (hy : ChainPreserving (stock.extent.y + stock.gap) fy)
+    (hz : ChainPreserving stock.extent.z fz) :
+    (layout.pieces.map (fun p => volume (transform fx fy fz (padXY stock.gap p.extent)))).sum ≤
+      volume (transform fx fy fz (padXY stock.gap stock.extent)) := by
+  let pad := fun p : Piece => { p with extent := padXY stock.gap p.extent }
+  have fits : ∀ p ∈ layout.pieces.map pad, Positive p.extent ∧
+      Inside (padXY stock.gap stock.extent) p := by
+    intro p hp
+    obtain ⟨q, hq, rfl⟩ := List.mem_map.mp hp
+    have h := valid.2.2.1 q hq
+    simp only [Fits, AxisFits, raw, pad, padXY, Positive, Inside] at h ⊢
+    omega
+  have apart : (layout.pieces.map pad).Pairwise (Separated 0) := by
+    apply List.pairwise_map.mpr
+    apply valid.2.2.2.1.imp
+    intro p q h
+    simp only [Separated, AxisSeparated, pad, padXY] at h ⊢
+    omega
+  simpa only [List.map_map, Function.comp_def, pad] using
+    (transformed_layout_fits_3d (padXY stock.gap stock.extent)
+      (layout.pieces.map pad) fx fy fz hx hy hz fits apart).2.2
+
+theorem geometric_bound_2d_sound {sheet : Sheet2D} {ds : List RectDemand2D}
+    {layouts : List Layout} (h : CompletePacking [sheet.toStock]
+      (ds.map RectDemand2D.toDemand) layouts) (hr : sheet.edgeKerfRelief = false) :
+    geometricBound2D sheet ds ≤ layouts.length := by
+  let cap := padXY sheet.kerf sheet.toStock.extent
+  have valid : ∀ l ∈ layouts, l.Valid sheet.toStock := by
+    intro l hl
+    obtain ⟨stock, mem, v⟩ := h.validLayout l hl
+    exact List.mem_singleton.mp mem ▸ v
+  apply maxLoad_le
+  intro _ hm
+  obtain ⟨⟨x, y⟩, hs, rfl⟩ := List.mem_map.mp hm
+  obtain ⟨hx, hy⟩ := mem_cartesian.mp hs
+  obtain ⟨sx, hsx, rfl⟩ := List.mem_map.mp hx
+  obtain ⟨sy, hsy, rfl⟩ := List.mem_map.mp hy
+  let fx := sx.apply cap.x
+  let fy := sy.apply cap.y
+  let cost := fun size => volume (transform fx fy id (padXY sheet.kerf size))
+  apply ceilDiv_le
+  rw [cached_sheet_load sheet (ds.map RectDemand2D.toDemand) fx fy]
+  apply Nat.le_trans (placement_load_le h (minFittingCharge sheet.toStock.extent cost)
+    (cost ∘ Piece.extent) ?_)
+  · apply total_placement_load_le
+    intro l hl
+    have hload := padded_layout_load (valid l hl) (by simp [Sheet2D.toStock, hr])
+      fx fy id (enhanced_scale_preserves_chain hsx) (enhanced_scale_preserves_chain hsy)
+      (by simp [ChainPreserving])
+    change (l.pieces.map (cost ∘ Piece.extent)).sum ≤ fx cap.x * fy cap.y
+    simpa [Function.comp_def, cost, volume, transform, cap, padXY, Sheet2D.toStock] using hload
+  · intro l hl p hp d _ hm
+    obtain ⟨⟨_, x, _⟩, ⟨_, y, _⟩, ⟨_, z, _⟩⟩ := (valid l hl).2.2.1 p hp
+    exact min_charge_le cost (o := (p.rotation, p.extent)) hm.2 ⟨x, y, z⟩
 
 def lowerBound2D (problem : TwoDProblem) : Nat :=
   let area := areaBound2D problem
@@ -755,16 +907,7 @@ theorem lower_bound_2d_sound (problem : TwoDProblem) (layouts : List Layout)
     intro sheet hs hr
     have hsingle : CompletePacking [sheet.toStock] (problem.demands.map RectDemand2D.toDemand)
         layouts := by simpa [TwoDProblem.Complete, hs] using h
-    apply geometric_bound_sound hsingle (by simp [Sheet2D.toStock, hr])
-    · apply scaleTriples_chains
-      · exact fun _ hm => scale_preserves_chain hm
-      · exact fun _ hm => scale_preserves_chain hm
-      · intro s hm
-        simp only [List.mem_singleton] at hm
-        subst s
-        change ChainPreserving 1 id
-        simp [ChainPreserving]
-    · exact fun s _ _ _ _ ho hf => min_fitting_le s ho hf
+    exact geometric_bound_2d_sound hsingle hr
   refine ⟨harea, hgeom, ?_⟩
   unfold lowerBound2D
   split
@@ -1204,8 +1347,8 @@ theorem checkJoint3D_sound {problem output : Json} {decoded : ThreeDProblem} {re
     exact Nat.le_trans hcheck.2 (ceilDiv_le bound)
   · simp at hcheck
 
-/-! Three boxes with fixed orientations. To handle rotations, a proposed
-bound must hold for every triple of permitted fitting orientations. -/
+/-! Separation bounds for selected copies from an order. The lower bound
+on any subset remains valid when more pieces are packed. -/
 
 /-- No coordinate can separate this pair inside one bin. -/
 def Incompatible3D (capacity a b : Axes) : Prop :=
@@ -1216,6 +1359,27 @@ def ForcedAxis3D (axis : Axes → Nat) (capacity a b : Axes) : Prop :=
   (axis = Axes.x ∨ capacity.x < a.x + b.x) ∧
   (axis = Axes.y ∨ capacity.y < a.y + b.y) ∧
   (axis = Axes.z ∨ capacity.z < a.z + b.z)
+
+/-- Testing one shape against itself suffices for membership in the
+set of copies larger than half the stock in every dimension. -/
+theorem incompatible_of_self {s a b : Axes}
+    (ha : Incompatible3D s a a) (hb : Incompatible3D s b b) :
+    Incompatible3D s a b := by
+  unfold Incompatible3D at *
+  omega
+
+/-- The same linear test applies when one projection is unrestricted. -/
+theorem forced_axis_of_self {s a b : Axes} {axis : Axes → Nat}
+    (ha : ForcedAxis3D axis s a a) (hb : ForcedAxis3D axis s b b) :
+    ForcedAxis3D axis s a b := by
+  have step {P : Prop} {x y c : Nat} (hx : P ∨ c < x + x) (hy : P ∨ c < y + y) :
+      P ∨ c < x + y := by
+    rcases hx with h | h
+    · exact .inl h
+    rcases hy with h' | h'
+    · exact .inl h'
+    exact .inr (by omega)
+  exact ⟨step ha.1 hb.1, step ha.2.1 hb.2.1, step ha.2.2 hb.2.2⟩
 
 /-- A coordinate-wise minimum may combine different fitting rotations.
 If even those minima conflict, so do the actual orientations. -/
@@ -1254,6 +1418,110 @@ private theorem forced_axis_separated {s : Stock} {a b : Piece} {axis : Axes →
     · exact z
     · unfold AxisSeparated at z
       omega
+
+/-- Conservative coordinate minima preserve a forced separation direction.
+They need not all be attained by the same rotation. -/
+theorem forced_axis_of_minima {s a b u v : Axes} {axis : Axes → Nat}
+    (ha : u.x ≤ a.x ∧ u.y ≤ a.y ∧ u.z ≤ a.z)
+    (hb : v.x ≤ b.x ∧ v.y ≤ b.y ∧ v.z ≤ b.z)
+    (h : ForcedAxis3D axis s u v) : ForcedAxis3D axis s a b := by
+  unfold ForcedAxis3D at *
+  exact ⟨h.1.imp_right (by omega), h.2.1.imp_right (by omega), h.2.2.imp_right (by omega)⟩
+
+/- Selected copies carry the assigned bin number, their physical placement,
+and the minimum extent on each axis over all fitting rotations. The selected
+copies may be any subset of an order, including several from the same row. -/
+abbrev SeparationCopy := Nat × Piece × Axes
+
+def SeparationCopy.fits (s : Stock) (n : Nat) (p : SeparationCopy) : Prop :=
+  p.1 < n ∧ Fits s p.2.1 ∧ p.2.2.x ≤ p.2.1.extent.x ∧
+    p.2.2.y ≤ p.2.1.extent.y ∧ p.2.2.z ≤ p.2.1.extent.z
+
+def SeparationCopy.apart (a b : SeparationCopy) : Prop :=
+  a.1 = b.1 → Separated 0 a.2.1 b.2.1
+
+/-- Copies that conflict on all three axes must occupy distinct bins. -/
+theorem incompatible_count {s : Stock} {n : Nat} (xs : List SeparationCopy)
+    (fits : ∀ p ∈ xs, SeparationCopy.fits s n p)
+    (pairs : xs.Pairwise fun a b =>
+      SeparationCopy.apart a b ∧ Incompatible3D s.bounds a.2.2 b.2.2) :
+    xs.length ≤ n := by
+  have nodup : (xs.map Prod.fst).Nodup := by
+    apply pairwise_map_of_mem pairs
+    intro a ha b hb h
+    exact incompatible_bins (fits a ha).2.1 (fits b hb).2.1 h.1
+      (incompatible_of_minima (fits a ha).2.2 (fits b hb).2.2 h.2)
+  have sub : xs.map Prod.fst ⊆ List.range n := by
+    intro i hi
+    obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hi
+    exact List.mem_range.mpr (fits p hp).1
+  simpa using nodup.length_le_of_subset sub
+
+/-- If all selected pairs can separate only on the chosen axis, each bin
+contributes one interval of available length on that axis. Project onto
+a grid whose first coordinate is the assigned bin. -/
+theorem forced_axis_count {s : Stock} {n : Nat} (xs : List SeparationCopy)
+    (axis : Axes → Nat) (haxis : axis = Axes.x ∨ axis = Axes.y ∨ axis = Axes.z)
+    (fits : ∀ p ∈ xs, SeparationCopy.fits s n p)
+    (pairs : xs.Pairwise fun a b =>
+      SeparationCopy.apart a b ∧ ForcedAxis3D axis s.bounds a.2.2 b.2.2) :
+    ceilDiv (xs.map (fun p => axis p.2.2)).sum (axis s.bounds) ≤ n := by
+  let project : SeparationCopy → Piece := fun p => { p.2.1 with
+    origin := ⟨p.1, axis p.2.1.origin, 0⟩, extent := ⟨1, axis p.2.2, 1⟩ }
+  have minlen : ∀ p ∈ xs, axis p.2.2 ≤ axis p.2.1.extent := by
+    intro p hp
+    obtain ⟨x, y, z⟩ := (fits p hp).2.2
+    rcases haxis with rfl | rfl | rfl <;> assumption
+  have inside : ∀ p ∈ xs.map project, Inside ⟨n, axis s.bounds, 1⟩ p := by
+    intro p hp
+    obtain ⟨a, ha, rfl⟩ := List.mem_map.mp hp
+    have h := (fits a ha).2.1
+    have edge : axis a.2.1.origin + axis a.2.1.extent ≤ axis s.bounds := by
+      rcases haxis with rfl | rfl | rfl
+      · exact h.1.2.2
+      · exact h.2.1.2.2
+      · exact h.2.2.2.2
+    exact ⟨(fits a ha).1, Nat.le_trans (Nat.add_le_add_left (minlen a ha) _) edge, Nat.le_refl 1⟩
+  have sep : (xs.map project).Pairwise (Separated 0) := by
+    apply pairwise_map_of_mem pairs
+    intro a ha b hb h
+    by_cases same : a.1 = b.1
+    · have forced := forced_axis_of_minima (fits a ha).2.2 (fits b hb).2.2 h.2
+      have apart := forced_axis_separated (fits a ha).2.1 (fits b hb).2.1 (h.1 same) forced
+      have la := minlen a ha
+      have lb := minlen b hb
+      apply Or.inr
+      apply Or.inl
+      simp only [project, AxisSeparated] at apart ⊢
+      omega
+    · apply Or.inl
+      simp only [project, AxisSeparated]
+      omega
+  apply ceilDiv_le
+  simpa [project, Function.comp_def, volume, Nat.mul_comm] using
+    volume_fits_inside ⟨n, axis s.bounds, 1⟩ _ inside sep
+
+/-- Aggregating equal copies preserves their exact contribution. -/
+theorem separation_copies (rows : List (Nat × Nat)) :
+    (rows.flatMap (fun row => List.replicate row.1 row.2)).sum =
+      (rows.map (fun row => row.1 * row.2)).sum := by
+  induction rows with
+  | nil => rfl
+  | cons row rows ih => simp [List.sum_replicate_nat, ih]
+
+/-- A validated order's projected load fits in Rust's u64 accumulator. -/
+theorem separation_sum_fits (rows : List (Nat × Nat))
+    (limit : (rows.map Prod.fst).sum < 2^32) (extent : ∀ r ∈ rows, r.2 ≤ 2^15) :
+    (rows.map (fun row => row.1 * row.2)).sum < 2^64 := by
+  have h : (rows.map (fun row => row.1 * row.2)).sum ≤ (rows.map Prod.fst).sum * 2^15 := by
+    clear limit
+    induction rows with
+    | nil => simp
+    | cons row rows ih =>
+      simp only [List.map_cons, List.sum_cons, Nat.add_mul]
+      exact Nat.add_le_add (Nat.mul_le_mul_left _ (extent row (by simp)))
+        (ih fun r hr => extent r (List.mem_cons_of_mem _ hr))
+  omega
 
 /-- Three disjoint intervals occupy at most the length of their container. -/
 theorem three_intervals_fit {p q r x y z cap : Nat}
@@ -1308,6 +1576,98 @@ theorem three_box_count {s : Stock} {a b c : Piece} {i j k n : Nat}
       (forced_axis_separated ha hb (ab (by omega)) fab)
       (forced_axis_separated ha hc (ac (by omega)) fac)
       (forced_axis_separated hb hc (bc (by omega)) fbc)) overflow
+
+/-! Replay a pair or a forced triple independently of Rust's conflict
+graph. Enumerate legal orientations, including any that the search may
+have skipped. Other rows can only add constraints. -/
+private def conflict (s a b c : Axes) : Bool :=
+  let blockedX := s.x < a.x + b.x ∧ s.x < a.x + c.x ∧ s.x < b.x + c.x
+  let blockedY := s.y < a.y + b.y ∧ s.y < a.y + c.y ∧ s.y < b.y + c.y
+  let blockedZ := s.z < a.z + b.z ∧ s.z < a.z + c.z ∧ s.z < b.z + c.z
+  decide ((s.x < a.x + b.x ∧ s.y < a.y + b.y ∧ s.z < a.z + b.z) ∨
+    (blockedY ∧ blockedZ ∧ s.x < a.x + b.x + c.x) ∨ (blockedX ∧ blockedZ ∧ s.y < a.y + b.y + c.y) ∨
+    (blockedX ∧ blockedY ∧ s.z < a.z + b.z + c.z))
+
+private theorem conflict_sound {s : Stock} {a b c : Piece}
+    (ha : Fits s a) (hb : Fits s b) (hc : Fits s c)
+    (ab : Separated 0 a b) (ac : Separated 0 a c) (bc : Separated 0 b c)
+    (bad : conflict s.bounds a.extent b.extent c.extent = true) : False := by
+  have h := three_box_count (i := 0) (j := 0) (k := 0) (n := 1)
+    ha hb hc (by decide) (by decide) (by decide) (fun _ => ab) (fun _ => ac) (fun _ => bc)
+  apply Nat.not_le_of_gt (show 1 < 2 by decide)
+  simp only [conflict, decide_eq_true_eq] at bad
+  rcases bad with pair | ⟨y,z,over⟩ | ⟨x,z,over⟩ | ⟨x,y,over⟩
+  · exact h.2.1 (.inl pair)
+  · exact h.2.2 Axes.x (.inl rfl)
+      ⟨.inl rfl, .inr y.1, .inr z.1⟩ ⟨.inl rfl, .inr y.2.1, .inr z.2.1⟩
+      ⟨.inl rfl, .inr y.2.2, .inr z.2.2⟩ over
+  · exact h.2.2 Axes.y (.inr (.inl rfl))
+      ⟨.inr x.1, .inl rfl, .inr z.1⟩ ⟨.inr x.2.1, .inl rfl, .inr z.2.1⟩
+      ⟨.inr x.2.2, .inl rfl, .inr z.2.2⟩ over
+  · exact h.2.2 Axes.z (.inr (.inr rfl))
+      ⟨.inr x.1, .inr y.1, .inl rfl⟩ ⟨.inr x.2.1, .inr y.2.1, .inl rfl⟩
+      ⟨.inr x.2.2, .inr y.2.2, .inl rfl⟩ over
+
+private theorem distinct_apart {xs : List Piece} {a b : Piece} {gap : Nat}
+    (apart : xs.Pairwise (Separated gap)) (ha : a ∈ xs) (hb : b ∈ xs)
+    (ne : a.name ≠ b.name) : Separated 0 a b := by
+  obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp ha
+  obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hb
+  have pairs := List.pairwise_iff_getElem.mp apart
+  rcases Nat.lt_trichotomy i j with lt | eq | gt
+  · have h := pairs i j hi hj lt
+    unfold Separated AxisSeparated at h ⊢
+    omega
+  · subst j; exact False.elim (ne rfl)
+  · have h := pairs j i hj hi gt
+    unfold Separated AxisSeparated at h ⊢
+    omega
+
+def checkConflict (cert : Certificate) : Bool :=
+  match cert.stock with
+  | [s] =>
+    cert.check && cert.shortages.isEmpty && decide (cert.layoutCount = 2) &&
+    cert.demands.any fun a => cert.demands.any fun b => cert.demands.any fun c =>
+      decide (0 < a.quantity ∧ 0 < b.quantity ∧ 0 < c.quantity ∧
+        a.name ≠ b.name ∧ a.name ≠ c.name ∧ b.name ≠ c.name) &&
+      a.orientations.all fun x => b.orientations.all fun y => c.orientations.all fun z =>
+        conflict s.bounds x.2 y.2 z.2
+  | _ => false
+
+theorem checkConflict_sound {cert : Certificate} {s : Stock}
+    (stock : cert.stock = [s]) (checked : checkConflict cert = true) :
+    cert.Valid ∧ cert.shortages = [] ∧ ∀ layouts,
+      CompletePacking cert.stock cert.demands layouts → cert.layoutCount ≤ layouts.length := by
+  simp only [checkConflict, stock, Bool.and_eq_true, Certificate.check_iff, List.isEmpty_iff,
+    decide_eq_true_eq, List.any_eq_true, List.all_eq_true] at checked
+  obtain ⟨⟨⟨valid, full⟩, count⟩, a, ha, b, hb, c, hc, ⟨qa,qb,qc,ab,ac,bc⟩, bad⟩ := checked
+  refine ⟨valid, full, ?_⟩
+  intro layouts packed
+  have placed (d : Demand) (mem : d ∈ cert.demands) (qty : 0 < d.quantity) :
+      ∃ p ∈ layouts.flatMap Layout.pieces, Matches p d := by
+    obtain ⟨copies, hd, hp, hmatch⟩ := packed.assigned
+    have hm : d ∈ demandCopies cert.demands := List.mem_flatMap.mpr
+      ⟨d, mem, List.mem_replicate.mpr ⟨Nat.ne_of_gt qty, rfl⟩⟩
+    obtain ⟨copy, h, rfl⟩ := List.mem_map.mp (hd.mem_iff.mpr hm)
+    exact ⟨copy.2, hp.mem_iff.mp (List.mem_map.mpr ⟨copy, h, rfl⟩), hmatch copy h⟩
+  obtain ⟨p, hp, np, op⟩ := placed a ha qa
+  obtain ⟨q, hq, nq, oq⟩ := placed b hb qb
+  obtain ⟨r, hr, nr, orr⟩ := placed c hc qc
+  rw [count]
+  match layouts with
+  | [] => simp at hp
+  | _ :: _ :: _ => simp
+  | [l] =>
+    simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil] at hp hq hr
+    obtain ⟨bin, hbin, ok⟩ := packed.validLayout l (by simp)
+    simp only [stock, List.mem_singleton] at hbin
+    subst bin
+    have apart := ok.2.2.2.1
+    exact False.elim (conflict_sound (ok.2.2.1 p hp) (ok.2.2.1 q hq) (ok.2.2.1 r hr)
+      (distinct_apart apart hp hq (by simpa only [np, nq] using ab))
+      (distinct_apart apart hp hr (by simpa only [np, nr] using ac))
+      (distinct_apart apart hq hr (by simpa only [nq, nr] using bc))
+      (bad _ op _ oq _ orr))
 
 end Packing.Bounds
 

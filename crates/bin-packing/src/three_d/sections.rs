@@ -3,19 +3,19 @@
 //! A miss leaves the rest of Auto and its lower bound unchanged.
 //!
 //! Coordinates below use x for the sweep direction. Bits in `left`
-//! index unplaced demands, while bits in `active` index the path of
+//! index individual copies, while bits in `active` index the path of
 //! placed boxes. Active footprints are disjoint in yz. Released boxes
 //! all end at or before x (Optimality.section_step).
 use super::common::{build_solution, placement_feasible, volume_u64};
 use super::{Placement3D, Rotation3D, SolverMetrics3D, ThreeDProblem, ThreeDSolution};
 use std::cmp::Reverse;
 
-// Area fits u32; even 16 maximum box volumes fit u64.
+// Area fits u32; even 32 maximum box volumes fit u64.
 const _: () = assert!(super::MAX_DIMENSION_3D <= 1 << 15);
-const MAX_BOXES: usize = 16;
+const MAX_BOXES: usize = u32::BITS as usize;
 const VISITS_PER_AXIS: usize = 2048;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct Tile {
     size: [u32; 3],
     rotation: Rotation3D,
@@ -33,6 +33,9 @@ struct Search {
     cap: [u32; 3],
     pieces: Vec<Vec<Tile>>,
     path: Vec<Entry>,
+    previous: Vec<u32>,
+    prefer_volume: bool,
+    cyclic: bool,
     visits: usize,
     limit: usize,
 }
@@ -52,7 +55,43 @@ fn reachable(mask: u128, length: u32) -> bool {
     mask & (1 << (length % 128)) != 0
 }
 
+// A short axis has exact subset sums. For a longer axis, wrap modulo
+// 128: collisions can only admit extra choices (Contour.section_projection).
+#[inline]
+fn extend(mask: u128, length: u32, capacity: u32) -> u128 {
+    if capacity < 128 { mask << length } else { mask.rotate_left(length) }
+}
+
 impl Search {
+    // For each tile, look for full lines through it along both transverse
+    // axes. Each other copy can contribute at most once. Eliminate only
+    // unsupported orientations in this sweep (BoxRecovery.transverse_support).
+    fn restrict(&mut self, all: u32) -> bool {
+        for row in bits(all) {
+            let [_, h, d] = self.cap;
+            let mut ys = 1u128;
+            let mut zs = 1u128;
+            let mut areas = 1u128;
+            for other in bits(all ^ (1 << row)) {
+                let (y, z, area) = (ys, zs, areas);
+                for t in &self.pieces[other] {
+                    ys |= extend(y, t.size[1], h);
+                    zs |= extend(z, t.size[2], d);
+                    areas |= area.rotate_left(t.size[1] * t.size[2]);
+                }
+            }
+            self.pieces[row].retain(|t| {
+                reachable(ys, h - t.size[1])
+                    && reachable(zs, d - t.size[2])
+                    && reachable(areas, h * d - t.size[1] * t.size[2])
+            });
+            if self.pieces[row].is_empty() {
+                return false;
+            }
+        }
+        true
+    }
+
     // First uncovered point in a transverse section. A covered row
     // stays covered until one of its rectangles ends.
     fn corner(&self, active: u32) -> Option<[u32; 2]> {
@@ -85,14 +124,15 @@ impl Search {
     // admit extra choices (Contour.section_projection).
     fn projections(&self, left: u32, width: u32) -> [u128; 4] {
         let mut mask = [1u128; 4];
+        let cap = if self.cyclic { [128; 3] } else { self.cap };
         for i in bits(left) {
             let old = mask;
             for t in &self.pieces[i] {
                 if t.size[0] <= width {
-                    mask[0] |= old[0].rotate_left(t.size[1]);
-                    mask[1] |= old[1].rotate_left(t.size[2]);
+                    mask[0] |= extend(old[0], t.size[1], cap[1]);
+                    mask[1] |= extend(old[1], t.size[2], cap[2]);
                     mask[2] |= old[2].rotate_left(t.size[1] * t.size[2]);
-                    mask[3] |= old[3].rotate_left(t.size[0]);
+                    mask[3] |= extend(old[3], t.size[0], cap[0]);
                 }
             }
         }
@@ -126,6 +166,11 @@ impl Search {
         let width = self.cap[0] - x;
         let mut choices = Vec::new();
         for row in bits(left) {
+            // Equal copies have identical continuations. Always take the
+            // first remaining one, regardless of their source row labels.
+            if self.previous[row] & left != 0 {
+                continue;
+            }
             let rest = left ^ (1 << row);
             let mut reach = None;
             for &tile in &self.pieces[row] {
@@ -163,7 +208,12 @@ impl Search {
                 }
                 let contacts = u8::from(y + h == y_end) + u8::from(z + d == z_end);
                 choices.push((
-                    Reverse((contacts, Reverse(loss), h * d, w)),
+                    Reverse((
+                        contacts,
+                        Reverse(loss),
+                        if self.prefer_volume { volume_u64(w, h, d) } else { u64::from(h * d) },
+                        w,
+                    )),
                     Entry { row, tile, lo: [x, y, z], hi: [x + w, y + h, z + d] },
                 ));
             }
@@ -257,27 +307,53 @@ impl Search {
     }
 }
 
-pub(super) fn candidate(problem: &ThreeDProblem) -> Option<ThreeDSolution> {
+pub(super) fn candidate(
+    problem: &ThreeDProblem,
+    slicing: bool,
+    target: u64,
+) -> Option<ThreeDSolution> {
+    attempt(problem, slicing, target, false)
+}
+
+// Reserve the larger search for orders the ordinary portfolio could
+// not certify. This cannot displace an earlier optimal incumbent.
+pub(super) fn recover(
+    problem: &ThreeDProblem,
+    slicing: bool,
+    target: u64,
+) -> Option<ThreeDSolution> {
+    attempt(problem, slicing, target, true)
+}
+
+fn attempt(
+    problem: &ThreeDProblem,
+    slicing: bool,
+    target: u64,
+    deep: bool,
+) -> Option<ThreeDSolution> {
     let [bin] = problem.bins.as_slice() else { return None };
-    let n = problem.demands.len();
-    if !(2..=MAX_BOXES).contains(&n)
-        || bin.quantity == Some(0)
-        || problem.demands.iter().any(|d| d.quantity != 1)
+    let copies = usize::try_from(target).ok()?;
+    if !(1..=super::MAX_BIN_COUNT_3D).contains(&copies)
+        || bin.quantity.is_some_and(|stock| stock < copies)
     {
         return None;
     }
+    let source = crate::block_join::assignments(
+        &problem.demands,
+        copies,
+        MAX_BOXES,
+        |d| d.quantity,
+        |d| (d.width, d.height, d.depth, d.allowed_rotations),
+    )?;
+    let n = source.len() / copies;
     let cap = [bin.width, bin.height, bin.depth];
     let capacity = volume_u64(bin.width, bin.height, bin.depth);
-    let used = problem.demands.iter().map(|d| volume_u64(d.width, d.height, d.depth)).sum();
-    let slack = capacity.checked_sub(used)?;
-    // With gaps, target dense bins and require at least one box
-    // with a fixed orientation. Otherwise both the gap positions and
-    // all orientations branch before a section has any constraints.
-    if slack > capacity / 10 {
-        return None;
-    }
+    let mut slack = capacity;
     let mut pieces = Vec::with_capacity(n);
-    for d in &problem.demands {
+    let mut previous = Vec::with_capacity(n);
+    for &row in source.iter().step_by(copies) {
+        let d = &problem.demands[row];
+        slack = slack.checked_sub(volume_u64(d.width, d.height, d.depth))?;
         let mut tiles = Vec::<Tile>::new();
         for rotation in d.allowed_rotations.iter() {
             let (w, h, z) = rotation.apply(d.width, d.height, d.depth);
@@ -286,83 +362,249 @@ pub(super) fn candidate(problem: &ThreeDProblem) -> Option<ThreeDSolution> {
                 tiles.push(Tile { size, rotation });
             }
         }
+        if tiles.is_empty() {
+            return None;
+        }
+        previous.push(pieces.iter().rposition(|p| *p == tiles).map_or(0, |i| 1 << i));
         pieces.push(tiles);
     }
-    if slack != 0 && pieces.iter().all(|tiles| tiles.len() > 1) {
+    let mut search = Search {
+        cap,
+        pieces,
+        previous,
+        path: Vec::with_capacity(n),
+        prefer_volume: false,
+        cyclic: false,
+        visits: 0,
+        limit: 0,
+    };
+    let all = u32::MAX >> (MAX_BOXES - n);
+    if slack > 0
+        && (!deep || slack <= capacity / 8)
+        && let Some((origins, visits)) =
+            crate::block_join::layout(cap, search.pieces.iter().map(|p| p[0].size), slack, deep)
+    {
+        search.visits = visits;
+        for (row, lo) in origins.into_iter().enumerate() {
+            let tile = search.pieces[row][0];
+            let hi = std::array::from_fn(|k| lo[k] + tile.size[k]);
+            search.path.push(Entry { row, tile, lo, hi });
+        }
+        return replay(problem, &source, search, 0, true, copies);
+    }
+    // When the unused space could hold an average part, full transverse
+    // sections are a poor model. Leave open space to the space constructors.
+    if slicing || slack * n as u64 > capacity {
         return None;
     }
-    let mut search = Search { cap, pieces, path: Vec::with_capacity(n), visits: 0, limit: 0 };
+    let original = search.pieces.clone();
     for axis in 0..3 {
-        if axis != 0 {
-            for piece in &mut search.pieces {
-                for t in piece {
-                    t.size.rotate_left(1);
-                }
-            }
-            search.cap.rotate_left(1);
+        search.cap = cap;
+        search.cap.rotate_left(axis);
+        search.pieces.clone_from(&original);
+        for t in search.pieces.iter_mut().flatten() {
+            t.size.rotate_left(axis);
         }
-        search.limit = search.visits + VISITS_PER_AXIS;
-        if !search.fill(0, (1 << n) - 1, 0, slack) {
+        if !search.restrict(all) {
             continue;
         }
-        // Replay physical extents, dropping any reserved gaps
-        // (Optimality.release_reservations). Check the actual boxes
-        // against the original bin independently of section state.
-        let mut placements = Vec::with_capacity(n);
-        for entry in search.path {
-            let d = &problem.demands[entry.row];
-            let rotation = entry.tile.rotation;
-            let (width, height, depth) = rotation.apply(d.width, d.height, d.depth);
-            let mut point = entry.lo;
-            point.rotate_right(axis);
-            let [x, y, z] = point;
-            if !placement_feasible(
-                x,
-                y,
-                z,
-                width,
-                height,
-                depth,
-                bin.width,
-                bin.height,
-                bin.depth,
-                &placements,
-            ) {
-                return None;
-            }
-            placements.push(Placement3D {
-                name: d.name.clone(),
-                x,
-                y,
-                z,
-                width,
-                height,
-                depth,
-                rotation,
-            });
-        }
-        let metrics = SolverMetrics3D {
-            iterations: axis + 1,
-            explored_states: search.visits,
-            ..Default::default()
+        // Share quick probes across both ranking orders. If all ordinary
+        // constructors fail, every axis still has the full original cyclic
+        // budget, independent of its position in the traversal.
+        let orders: &[(bool, usize)] = if deep {
+            &[(false, VISITS_PER_AXIS)]
+        } else {
+            &[(false, VISITS_PER_AXIS / 8), (true, VISITS_PER_AXIS / 4)]
         };
-        return build_solution(
-            "section_sweep",
-            &problem.bins,
-            vec![(0, placements)],
-            Vec::new(),
-            metrics,
-            false,
-        )
-        .ok();
+        for &(prefer_volume, budget) in orders {
+            search.prefer_volume = prefer_volume;
+            search.cyclic = deep;
+            search.limit = search.visits + budget;
+            if search.fill(0, all, 0, slack) {
+                return replay(problem, &source, search, axis, false, copies);
+            }
+            // Reordering cannot help if the first traversal exhausted the tree.
+            if search.visits < search.limit {
+                break;
+            }
+        }
     }
     None
+}
+
+// Check each original copy, its authorized orientation, and the physical
+// placement independently of the search. See BoxRecovery.replay_valid.
+fn replay(
+    problem: &ThreeDProblem,
+    source: &[usize],
+    search: Search,
+    axis: usize,
+    slicing: bool,
+    copies: usize,
+) -> Option<ThreeDSolution> {
+    let bin = &problem.bins[0];
+    let mut seen = 0u32;
+    if search.path.len() * copies != source.len() {
+        return None;
+    }
+    let mut placements = Vec::with_capacity(search.path.len());
+    for entry in &search.path {
+        let d = &problem.demands[*source.get(entry.row * copies)?];
+        let rotation = entry.tile.rotation;
+        if seen & (1 << entry.row) != 0 || !d.allowed_rotations.contains(rotation) {
+            return None;
+        }
+        seen |= 1 << entry.row;
+        let (width, height, depth) = rotation.apply(d.width, d.height, d.depth);
+        let mut point = entry.lo;
+        point.rotate_right(axis);
+        let [x, y, z] = point;
+        if !placement_feasible(
+            x,
+            y,
+            z,
+            width,
+            height,
+            depth,
+            bin.width,
+            bin.height,
+            bin.depth,
+            &placements,
+        ) {
+            return None;
+        }
+        placements.push(Placement3D {
+            name: d.name.clone(),
+            x,
+            y,
+            z,
+            width,
+            height,
+            depth,
+            rotation,
+        });
+    }
+    let metrics = SolverMetrics3D {
+        iterations: axis + 1,
+        explored_states: search.visits,
+        ..Default::default()
+    };
+    // Only source labels vary between identical slots. Every other
+    // attribute was checked on the representative copy above.
+    let mut bins = Vec::with_capacity(copies);
+    bins.push((0, placements));
+    for copy in 1..copies {
+        let mut repeated = bins[0].1.clone();
+        for (placement, entry) in repeated.iter_mut().zip(&search.path) {
+            let row = source[entry.row * copies + copy];
+            placement.name.clone_from(&problem.demands[row].name);
+        }
+        bins.push((0, repeated));
+    }
+    build_solution(
+        if slicing { "slicing_joins" } else { "section_sweep" },
+        &problem.bins,
+        // Contour.replicate_layout. The divisibility and inventory
+        // checks above apply to every row, including repeated labels.
+        bins,
+        Vec::new(),
+        metrics,
+        slicing,
+    )
+    .ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::three_d::{Bin3D, BoxDemand3D, RotationMask3D};
+
+    fn mixed() -> ThreeDProblem {
+        ThreeDProblem {
+            bins: vec![Bin3D {
+                name: "stock".into(),
+                width: 12,
+                height: 10,
+                depth: 8,
+                cost: 1.0,
+                quantity: Some(1),
+            }],
+            demands: vec![
+                BoxDemand3D {
+                    name: "panel".into(),
+                    width: 5,
+                    height: 6,
+                    depth: 8,
+                    allowed_rotations: RotationMask3D::YXZ,
+                    quantity: 2,
+                },
+                BoxDemand3D {
+                    name: "side".into(),
+                    width: 5,
+                    height: 10,
+                    depth: 7,
+                    allowed_rotations: RotationMask3D::XYZ,
+                    quantity: 1,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn grouped_and_split_copies_keep_rotation_and_mixed_gaps() {
+        let mut p = mixed();
+        let s = candidate(&p, true, 1).expect("unequal faces");
+        assert_eq!(s.algorithm, "slicing_joins");
+        assert!(s.guillotine && !s.exact && s.unplaced.is_empty());
+        assert_eq!(s.total_waste_volume, 130);
+        let placements = &s.layouts[0].placements;
+        assert_eq!(placements.len(), 3);
+        for panel in &placements[..2] {
+            assert_eq!(panel.rotation, Rotation3D::Yxz);
+            assert_eq!([panel.width, panel.height, panel.depth], [6, 5, 8]);
+        }
+        p.demands[0].quantity = 1;
+        p.demands.insert(1, p.demands[0].clone());
+        let split = candidate(&p, true, 1).expect("separate copies");
+        assert_eq!(split.layouts, s.layouts);
+        assert_eq!(split.metrics.explored_states, s.metrics.explored_states);
+        p.demands.reverse();
+        assert!(candidate(&p, true, 1).is_some());
+    }
+
+    #[test]
+    fn repeat_only_whole_orders_at_the_stock_limit() {
+        let mut p = mixed();
+        for d in &mut p.demands {
+            d.quantity *= 2;
+        }
+        assert!(candidate(&p, true, 2).is_none());
+        p.bins[0].quantity = Some(2);
+        let s = candidate(&p, true, 2).expect("two identical orders");
+        assert_eq!(s.layouts.len(), 2);
+        assert_eq!(s.layouts[0], s.layouts[1]);
+        assert_eq!(s.total_waste_volume, 260);
+        p.demands[1].quantity -= 1;
+        assert!(candidate(&p, true, 2).is_none());
+        assert!(candidate(&p, true, 0).is_none());
+    }
+
+    #[test]
+    fn copy_mask_uses_the_high_bit_and_declines_overflow() {
+        let mut p = mixed();
+        p.bins[0].width = 33;
+        p.demands.truncate(1);
+        let unit = &mut p.demands[0];
+        unit.allowed_rotations = RotationMask3D::XYZ;
+        (unit.width, unit.height, unit.depth) = (1, 10, 8);
+        unit.quantity = 32;
+        let s = candidate(&p, true, 1).expect("full mask");
+        let mut xs: Vec<_> = s.layouts[0].placements.iter().map(|t| t.x).collect();
+        xs.sort_unstable();
+        assert_eq!(xs, (0..32).collect::<Vec<_>>());
+        p.demands[0].quantity += 1;
+        assert!(candidate(&p, false, 1).is_none());
+    }
 
     #[test]
     fn residue_collisions_never_certify_an_overlap_or_ignore_stock() {
@@ -388,17 +630,17 @@ mod tests {
             demands: vec![piece("a", 6, 8), piece("b", 7, 7)],
         };
         // 97% of capacity, yet no separating axis.
-        assert!(candidate(&p).is_none());
+        assert!(candidate(&p, false, 1).is_none());
         p.demands = vec![piece("a", 6, 10), piece("b", 4, 10)];
-        let s = candidate(&p).expect("exact fill");
+        let s = candidate(&p, false, 1).expect("exact fill");
         assert_eq!((s.bin_count, s.total_waste_volume), (1, 0));
         p.bins[0].quantity = Some(0);
-        assert!(candidate(&p).is_none());
+        assert!(candidate(&p, false, 1).is_none());
         p.bins[0].quantity = Some(1);
         p.demands[0].quantity = 2;
-        assert!(candidate(&p).is_none());
+        assert!(candidate(&p, false, 1).is_none());
         p.demands[0].quantity = 1;
         p.bins.push(Bin3D { name: "second".into(), ..p.bins[0].clone() });
-        assert!(candidate(&p).is_none());
+        assert!(candidate(&p, false, 1).is_none());
     }
 }

@@ -52,6 +52,10 @@ mod box_inputs;
 mod box_partitions;
 #[path = "support/box_triples.rs"]
 mod box_triples;
+#[path = "../benches/support/controls.rs"]
+mod controls;
+#[path = "support/holdout.rs"]
+mod holdout;
 #[path = "support/packing_inputs.rs"]
 mod packing_inputs;
 #[path = "support/sheet_benchmark.rs"]
@@ -873,6 +877,165 @@ fn sheet_cases(cases: &mut Vec<Value>) {
         case["problem"]["sheets"][1]["quantity"] = json!(1);
     });
     cases.extend([exact, capped]);
+}
+
+// The controls use the same options as the Criterion runs. For the
+// dense pair and triple, capacity alone cannot prove the count. Check
+// the layouts, including accounting for unplaced items under shortage.
+fn control_cases(cases: &mut Vec<Value>) {
+    let cuts = controls::short_bars();
+    for algorithm in
+        [OneDAlgorithm::FirstFitDecreasing, OneDAlgorithm::BestFitDecreasing, OneDAlgorithm::Auto]
+    {
+        let options = OneDOptions { algorithm, seed: Some(13), ..Default::default() };
+        let s = solve_1d(cuts.clone(), options).expect("complementary cuts");
+        cases.push(certificate("optimal_1d", format!("short bars {algorithm:?}"), &cuts, &s));
+    }
+    for rotate in [false, true] {
+        let p = controls::millimetre_panels(rotate);
+        let options =
+            TwoDOptions { guillotine_required: true, seed: Some(17), ..Default::default() };
+        let s = solve_2d(p.clone(), options).expect("panel order");
+        assert!(s.guillotine);
+        cases.push(certificate("optimal_2d", format!("large panels {rotate}"), &p, &s));
+    }
+    for stock in [None, Some(1)] {
+        let p = controls::dense_sheet(stock);
+        let s = solve_2d(p.clone(), TwoDOptions { seed: Some(17), ..Default::default() })
+            .expect("conflicting panels");
+        let kind = if stock.is_none() { "conflict_2d" } else { "2d" };
+        cases.push(certificate(kind, format!("dense pair {stock:?}"), &p, &s));
+        let p = controls::dense_bin(stock);
+        let options = ThreeDOptions { seed: Some(7), multistart_runs: 0, ..Default::default() };
+        let s = solve_3d(p.clone(), options).expect("conflicting boxes");
+        assert_eq!(s.exact, stock.is_none());
+        let kind = if stock.is_none() { "conflict_3d" } else { "3d" };
+        let witness = certificate(kind, format!("dense triple {stock:?}"), &p, &s);
+        if stock.is_none() {
+            let mut opened = witness.clone();
+            for d in opened["problem"]["demands"].as_array_mut().expect("cartons") {
+                d["allowed_rotations"] = json!(RotationMask3D::ALL);
+            }
+            reject(cases, &opened, "all rotations break the forced triple", |_| {});
+            opened["dimension"] = json!("3d");
+            opened["label"] = json!("same layout remains feasible after allowing rotations");
+            cases.push(opened);
+        }
+        cases.push(witness);
+    }
+}
+
+// On a miss, certify the planted optimum separately from the solver's
+// actual placements. A miss must be feasible and cannot claim exactness.
+// The small negative controls require independent exhaustive exclusion.
+fn holdout_cases(cases: &mut Vec<Value>) {
+    for (i, (problem, options, optimum)) in holdout::bars().enumerate() {
+        let s = solve_1d(problem.clone(), options).expect("repeated bar order");
+        assert!(s.unplaced.is_empty() && s.stock_count == optimum);
+        assert!(s.lower_bound.is_none_or(|b| b <= optimum as f64));
+        cases.push(certificate("optimal_1d", format!("1D repeated {i}"), &problem, &s));
+    }
+    let sheets =
+        holdout::sheets().map(|p| (p, false)).chain(holdout::sheet_negatives().map(|p| (p, true)));
+    for (i, ((problem, options, optimum), negative)) in sheets.enumerate() {
+        let s = solve_2d(problem.clone(), options).expect("evaluation sheet");
+        assert!(s.unplaced.is_empty() && s.sheet_count >= optimum);
+        assert!(lower_bound_2d(&problem).expect("valid sheet") <= optimum);
+        let kind = if negative {
+            "exact_count_2d"
+        } else if s.sheet_count == optimum {
+            "optimal_2d"
+        } else {
+            let stock = &problem.sheets[0];
+            let placements: Vec<_> = holdout::partition::<2>(i, holdout::SEED)
+                .1
+                .into_iter()
+                .zip(&problem.demands)
+                .map(|(([x, y], _), d)| Placement2D {
+                    name: d.name.clone(),
+                    x,
+                    y,
+                    width: d.width,
+                    height: d.height,
+                    rotated: false,
+                })
+                .collect();
+            let layout = json!({
+                "sheet_name": stock.name, "width": stock.width, "height": stock.height,
+                "placements": placements,
+            });
+            let witness = json!({
+                "sheet_count": optimum, "layouts": vec![layout; optimum], "unplaced": [],
+            });
+            cases.push(certificate("optimal_2d", format!("2D witness {i}"), &problem, &witness));
+            "2d"
+        };
+        cases.push(certificate(kind, format!("2D evaluation {i}"), &problem, &s));
+    }
+    let boxes =
+        holdout::boxes().map(|p| (p, false)).chain(holdout::box_negatives().map(|p| (p, true)));
+    for (i, ((problem, options, optimum), negative)) in boxes.enumerate() {
+        if let Some(expanded) = holdout::expanded(&problem) {
+            let s = solve_3d(expanded.clone(), options.clone()).expect("expanded carton order");
+            assert!(s.unplaced.is_empty() && s.bin_count == optimum);
+            assert!(s.lower_bound.is_none_or(|b| b <= optimum as f64));
+            cases.push(certificate("optimal_3d", format!("3D expanded {i}"), &expanded, &s));
+        }
+        let s = solve_3d(problem.clone(), options).expect("evaluation bin");
+        assert!(s.unplaced.is_empty() && s.bin_count >= optimum);
+        assert!(s.lower_bound.is_none_or(|b| b <= optimum as f64));
+        assert!(!s.exact || s.bin_count == optimum);
+        let kind = if negative {
+            "exact_count_3d"
+        } else if s.bin_count == optimum {
+            "optimal_3d"
+        } else {
+            let stock = &problem.bins[0];
+            let placements: Vec<_> = holdout::partition::<3>(i, holdout::SEED)
+                .1
+                .into_iter()
+                .zip(&problem.demands)
+                .map(|(([x, y, z], _), d)| bin_packing::three_d::Placement3D {
+                    name: d.name.clone(),
+                    x,
+                    y,
+                    z,
+                    width: d.width,
+                    height: d.height,
+                    depth: d.depth,
+                    rotation: Rotation3D::Xyz,
+                })
+                .collect();
+            let layout = json!({
+                "bin_name": stock.name, "width": stock.width, "height": stock.height,
+                "depth": stock.depth, "placements": placements,
+            });
+            let witness = json!({
+                "bin_count": optimum, "layouts": vec![layout; optimum], "unplaced": [],
+            });
+            cases.push(certificate("optimal_3d", format!("3D witness {i}"), &problem, &witness));
+            "3d"
+        };
+        cases.push(certificate(kind, format!("3D evaluation {i}"), &problem, &s));
+    }
+    // Real orders have no supplied count certificates. Check every
+    // physical placement, quantity, rotation and stock against the input.
+    if let Some(dir) = std::env::var_os("BIN_PACKING_GLASS_DIR") {
+        for (i, (p, options)) in holdout::industrial_sheets(Path::new(&dir)).into_iter().enumerate()
+        {
+            let s = solve_2d(p.clone(), options).expect("glass order");
+            assert!(s.unplaced.is_empty());
+            cases.push(certificate("2d", format!("glass order {i}"), &p, &s));
+        }
+    }
+    if let Some(dir) = std::env::var_os("BIN_PACKING_SHELF_DIR") {
+        for (i, (p, options)) in holdout::industrial_boxes(Path::new(&dir)).into_iter().enumerate()
+        {
+            let s = solve_3d(p.clone(), options).expect("shelf order");
+            assert!(s.unplaced.is_empty());
+            cases.push(certificate("3d", format!("shelf order {i}"), &p, &s));
+        }
+    }
 }
 
 fn box_cases(cases: &mut Vec<Value>) {
@@ -1972,6 +2135,36 @@ fn accounting_and_specialized_cases(cases: &mut Vec<Value>) {
 }
 
 fn bound_cases(cases: &mut Vec<Value>) {
+    // Full-height strips isolate each improvement over the old scale set.
+    // FS k=4 gives (7 + 4×14)/28. At threshold 5 the two eights
+    // each cost the full width, giving (5 + 2×12)/12. With kerf 1,
+    // the two fives require 12 padded units in a width of 11.
+    for (label, width, kerf, first, rest, quantity, expected) in [
+        ("FS", 7, 0, 2, 3, 4, 3),
+        ("demand breakpoint", 12, 0, 5, 8, 2, 3),
+        ("kerf padding", 10, 1, 5, 5, 1, 2),
+    ] {
+        let mut order = sheet_problem((width, 4), (first, 4), 1);
+        order.sheets[0].kerf = kerf;
+        order.sheets[0].quantity = None;
+        order.demands.push(RectDemand2D {
+            name: "strip".into(),
+            width: rest,
+            quantity,
+            ..order.demands[0].clone()
+        });
+        let bound = lower_bound_2d(&order).expect("strip order");
+        assert_eq!(bound, expected);
+        let valid = certificate("lower_bound_2d", format!("2D {label}"), &order, &bound);
+        reject(cases, &valid, &format!("2D {label} omitted"), |case| {
+            case["solution"] = json!(bound - 1);
+        });
+        reject(cases, &valid, &format!("2D {label} inflated"), |case| {
+            case["solution"] = json!(bound + 1);
+        });
+        cases.push(valid);
+    }
+
     // Check the public bound independently at each arithmetic width. Full
     // sheets keep the expected count exact without expanding any copies.
     for (side, copies) in [(1, u32::MAX / 36), (1, u32::MAX), (1 << 30, u32::MAX)] {
@@ -2952,6 +3145,8 @@ fn lean_checks_solver_certificates() {
     linear_cases(&mut cases);
     sheet_cases(&mut cases);
     box_cases(&mut cases);
+    holdout_cases(&mut cases);
+    control_cases(&mut cases);
     constrained_cases(&mut cases);
     staged_cases(&mut cases);
     loading_cases(&mut cases);
