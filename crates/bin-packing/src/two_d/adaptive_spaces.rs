@@ -1816,7 +1816,7 @@ mod tests {
             &problem,
             &opts,
             Some(&inc),
-            &best_dff_guide(&problem).expect("single stock"),
+            &best_dff_guide(&problem, None).expect("single stock"),
         )
         .expect("slicing-tree R&R must strictly beat NFDH shelf baseline");
         assert!(sol.guillotine && sol.unplaced.is_empty());
@@ -1826,7 +1826,7 @@ mod tests {
         crate::two_d::geometry::assert_slicing(&sol);
 
         let mut work = SolverMetrics2D { iterations: 0, explored_states: 0, notes: Vec::new() };
-        let guide = best_dff_guide(&problem).expect("single stock");
+        let guide = best_dff_guide(&problem, None).expect("single stock");
         let repaired = refine(&problem, &opts, &inc, &guide, &mut work).expect("group repair");
         assert_eq!(repaired.sheet_count, 2);
         validate_solution(&problem, &repaired).expect("all pieces retained");
@@ -1954,7 +1954,7 @@ mod tests {
             let opts =
                 TwoDOptions { seed: Some(seed), guillotine_required: true, ..Default::default() };
             let inc = solve_guillotine(&problem, &opts).expect("complete baseline");
-            let guide = best_dff_guide(&problem).expect("single stock");
+            let guide = best_dff_guide(&problem, None).expect("single stock");
             let mut work = inc.metrics.clone();
             let free = TwoDOptions { guillotine_required: false, ..opts };
             let trial = refine(&problem, &opts, &inc, &guide, &mut work);
@@ -2075,7 +2075,7 @@ mod tests {
             &problem,
             &options,
             &incumbent,
-            &best_dff_guide(&problem).expect("single stock"),
+            &best_dff_guide(&problem, None).expect("single stock"),
             &mut work,
         )
         .expect("single sheet");
@@ -2187,7 +2187,7 @@ mod tests {
             &problem,
             &opts,
             Some(&inc),
-            &best_dff_guide(&problem).expect("single stock"),
+            &best_dff_guide(&problem, None).expect("single stock"),
         )
         .expect("1-sheet pinwheel");
         assert_eq!(better.sheet_count, 1);

@@ -200,18 +200,34 @@ fn start_auto(
         return AutoStart { alternative, initial: Ok(solution), guide: None };
     }
     let fast_single = is_fast_single_stock(problem);
-    let guide = cached_guide.or_else(|| bounds::best_dff_guide(problem));
-    let lower = guide.as_ref().map_or(0, |g| g.0);
-    let mut ensemble = if options.guillotine_required {
-        if fast_single {
-            solve_auto_guillotine_fast(problem, options, lower)
-        } else {
-            solve_auto_guillotine(problem, options)
+    // Only the fast guillotine portfolio needs a bound from the outset.
+    // The other portfolios can settle the count before we compute prices.
+    let seed = match (fast_single, options.guillotine_required) {
+        (true, true) => None,
+        (true, false) => Some(maxrects::solve_fast_maxrects_ensemble(problem, options)),
+        (false, true) => Some(solve_auto_guillotine(problem, options)),
+        (false, false) => Some(solve_auto_unrestricted(problem, options)),
+    };
+    let guide = cached_guide.or_else(|| {
+        // The small portfolios compare offcuts without consulting the bound.
+        // A structural witness also rules out the later repair search.
+        if !fast_single && shortcut.is_some() {
+            return None;
         }
-    } else if fast_single {
-        solve_auto_unrestricted_fast(problem, options, lower)
-    } else {
-        solve_auto_unrestricted(problem, options)
+        let complete = seed
+            .as_ref()
+            .and_then(|s| s.as_ref().ok())
+            .filter(|s| s.unplaced.is_empty())
+            .map(|s| s.sheet_count);
+        bounds::best_dff_guide(problem, complete)
+    });
+    let lower = guide.as_ref().map_or(0, |g| g.0);
+    let mut ensemble = match seed {
+        None => solve_auto_guillotine_fast(problem, options, lower),
+        Some(seed) if fast_single => {
+            seed.map(|best| finish_unrestricted_fast(problem, options, lower, best))
+        }
+        Some(seed) => seed,
     };
     let already_optimal = fast_single
         && ensemble.as_ref().is_ok_and(|s| s.unplaced.is_empty() && s.sheet_count <= lower);
@@ -250,6 +266,17 @@ fn solve_auto_finalists(
     let start = start_auto(&problem, &options, None);
     let mut ensemble = start.challenger(&problem, &options).map_or(start.initial, Ok);
     let lower = start.guide.as_ref().map_or(0, |g| g.0);
+    // Only retry dense, small orders when all standard constructors and
+    // repairs missed a possible one-sheet fit. Never replace a one-sheet
+    // incumbent or use a failed retry to infer a stronger bound.
+    if lower == 1
+        && !options.guillotine_required
+        && !is_fast_single_stock(&problem)
+        && ensemble.as_ref().is_ok_and(|s| s.sheet_count > 1 || !s.unplaced.is_empty())
+        && let Some(fit) = contour::aligned_candidate(&problem, &options)
+    {
+        ensemble = Ok(fit);
+    }
     // A slicing layout is legal even when through-cuts are optional. For
     // small, still-open orders let that neighborhood compete on its own
     // seed. Never discard a better unrestricted result.
@@ -279,17 +306,16 @@ fn solve_auto_finalists(
     ensemble.map(|solution| (solution, start.alternative))
 }
 
-/// Fast single-stock unrestricted cascade: runs the 4 SWAR MaxRects strategies
-/// with deferred drop evaluation, fast BFDH + multi-order constructive slicing
-/// tree, and (only when still above `lower`) incumbent-pruned rotation search.
-fn solve_auto_unrestricted_fast(
+/// Continue from the fast MaxRects seed with constructive slicing, BFDH,
+/// and (only when still above `lower`) multistart and rotation search.
+fn finish_unrestricted_fast(
     problem: &TwoDProblem,
     options: &TwoDOptions,
     lower: usize,
-) -> Result<TwoDSolution> {
-    let mut best = maxrects::solve_fast_maxrects_ensemble(problem, options)?;
+    mut best: TwoDSolution,
+) -> TwoDSolution {
     if best.unplaced.is_empty() && best.sheet_count <= lower {
-        return Ok(best);
+        return best;
     }
     let count: usize = problem.demands.iter().map(|d| d.quantity).sum();
     if count <= 256 {
@@ -299,7 +325,7 @@ fn solve_auto_unrestricted_fast(
             best = s;
             // `fast_slicing_seed` returns only complete packings (`unplaced.is_empty()`).
             if best.sheet_count <= lower {
-                return Ok(best);
+                return best;
             }
         }
         if let Ok(s) = shelf::solve_bfdh(problem, options)
@@ -311,7 +337,7 @@ fn solve_auto_unrestricted_fast(
     // Both remaining passes accept only complete layouts using strictly
     // fewer sheets. A partial incumbent has no meaningful sheet cap.
     if !best.unplaced.is_empty() || best.sheet_count <= lower {
-        return Ok(best);
+        return best;
     }
     if maxrects::has_multistart_geometric_ties(problem)
         && let Some(s) =
@@ -320,7 +346,7 @@ fn solve_auto_unrestricted_fast(
         debug_assert!(s.is_better_than(&best));
         best = s;
         if best.sheet_count <= lower {
-            return Ok(best);
+            return best;
         }
     }
     if let Some(s) =
@@ -329,7 +355,7 @@ fn solve_auto_unrestricted_fast(
         debug_assert!(s.is_better_than(&best));
         best = s;
     }
-    Ok(best)
+    best
 }
 
 /// Fast single-stock guillotine cascade: replaces the 7 beam-width-8 legacy
@@ -538,6 +564,15 @@ pub(crate) fn place_into_sheet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn solve_auto_unrestricted_fast(
+        problem: &TwoDProblem,
+        options: &TwoDOptions,
+        lower: usize,
+    ) -> Result<TwoDSolution> {
+        let seed = maxrects::solve_fast_maxrects_ensemble(problem, options)?;
+        Ok(finish_unrestricted_fast(problem, options, lower, seed))
+    }
 
     fn fixed_order(width: u32, height: u32, sizes: &[(u32, u32, usize)]) -> TwoDProblem {
         TwoDProblem {

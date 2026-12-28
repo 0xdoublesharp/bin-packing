@@ -130,8 +130,8 @@ fn auto_one_sheet_timing() {
 }
 
 #[test]
-fn auto_recovers_one_sheet_fits_in_all_four_families() {
-    for id in [1, 2, 40, 41, 82, 120] {
+fn auto_recovers_every_one_sheet_optimum() {
+    for id in 0..PER_FAMILY * FAMILIES.len() as u32 {
         assert_eq!(solve_challenge(id), 1, "case {id}");
     }
 }

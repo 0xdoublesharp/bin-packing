@@ -38,14 +38,16 @@ use bin_packing::two_d::staged::{
     StagedCutType2D, StagedOptions2D, StagedProblem2D, StagedRules2D, solve_2d_staged,
 };
 use bin_packing::two_d::{
-    RectDemand2D, Sheet2D, TwoDAlgorithm, TwoDOptions, TwoDProblem, lower_bound_2d, solve_2d,
-    solve_2d_demand_aware, solve_2d_mixed_rotations, solve_2d_recombined,
+    Placement2D, RectDemand2D, Sheet2D, TwoDAlgorithm, TwoDOptions, TwoDProblem, lower_bound_2d,
+    solve_2d, solve_2d_demand_aware, solve_2d_mixed_rotations, solve_2d_recombined,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 
 #[path = "support/bar_benchmark.rs"]
 mod bar_benchmark;
+#[path = "support/packing_inputs.rs"]
+mod packing_inputs;
 #[path = "support/sheet_benchmark.rs"]
 mod sheet_benchmark;
 
@@ -536,6 +538,21 @@ fn linear_cases(cases: &mut Vec<Value>) {
 }
 
 fn sheet_cases(cases: &mut Vec<Value>) {
+    // Certify Auto's placements independently of the constructive witness.
+    for id in 0..packing_inputs::PER_FAMILY * packing_inputs::FAMILIES.len() as u32 {
+        let problem = packing_inputs::verified_problem(id);
+        let options = TwoDOptions { seed: Some(13), ..Default::default() };
+        let solution = solve_2d(problem.clone(), options).expect("one-sheet challenge");
+        assert!(solution.unplaced.is_empty(), "case {id}");
+        assert_eq!(solution.sheet_count, 1, "case {id}");
+        cases.push(certificate(
+            "optimal_2d",
+            format!("2D Auto one-sheet challenge {id}"),
+            &problem,
+            &solution,
+        ));
+    }
+
     for (rows, area_bound) in [(16, 1), (32, 2), (64, 4)] {
         for kerf in [0, 2] {
             let problem = sheet_benchmark::sheet_order(rows, kerf);

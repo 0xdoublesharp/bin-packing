@@ -149,6 +149,25 @@ theorem sheet_scale_bounds {x C k q t : Nat} (hx : x ≤ C) (hk : k ≤ 6) :
     · split <;> omega
   · exact Nat.le_trans (by simpa using fs) (Nat.mul_le_mul_right C hk)
 
+/-- The unrestricted fast portfolio returns its first complete layout at
+the lower bound. Otherwise both the bound and the prices remain observable. -/
+def finishSeed (seed : α) (improve : Nat → List Nat → α) (missing count lower : Nat)
+    (prices : List Nat) : α :=
+  if missing = 0 ∧ count ≤ lower then seed else improve lower prices
+
+/-- If the first layout already meets the area bound, omitting the scale
+table preserves the entire result for any subsequent search and tie-breaks. -/
+theorem defer_sheet_prices (seed : α) (improve : Nat → List Nat → α)
+    (missing count area geometric : Nat) (prices : List Nat) :
+    let done := missing = 0 ∧ count ≤ area
+    finishSeed seed improve missing count (if done then area else max area geometric)
+      (if done then [] else prices) =
+    finishSeed seed improve missing count (max area geometric) prices := by
+  by_cases done : missing = 0 ∧ count ≤ area
+  · have stronger := Nat.le_trans done.2 (Nat.le_max_left area geometric)
+    simp [finishSeed, done.1, done.2, stronger]
+  · simp only [ite_eq_right done]
+
 private def slots : List Nat := List.range' 1 8
 
 private def fsScales : List AxisScale := (0 :: slots).map AxisScale.feketeSchepers

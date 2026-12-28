@@ -303,8 +303,12 @@ fn geometric_bound(problem: &TwoDProblem) -> usize {
 
 /// Compute the strongest single-stock DFF lower bound together with per-demand
 /// dual shadow weights `v*(i) = f_x*(w_i) * f_y*(h_i)` for bottleneck-first packing.
-/// Skip the weights if even the padded area cannot fit in available stock.
-pub(super) fn best_dff_guide(problem: &TwoDProblem) -> Option<(usize, Vec<u64>)> {
+/// Skip the weights if the padded area exceeds available stock or already
+/// certifies a complete seed (Bounds.defer_sheet_prices).
+pub(super) fn best_dff_guide(
+    problem: &TwoDProblem,
+    complete: Option<usize>,
+) -> Option<(usize, Vec<u64>)> {
     if problem.sheets.len() != 1 || problem.sheets[0].edge_kerf_relief {
         return None;
     }
@@ -324,7 +328,9 @@ pub(super) fn best_dff_guide(problem: &TwoDProblem) -> Option<(usize, Vec<u64>)>
     let area_lb = area_total.div_ceil(cap_w * cap_h) as usize;
     // Layer construction in 3D often requests just one sheet from an
     // oversized pool of parts. Prices only guide complete-layout searches.
-    if sheet.quantity.is_some_and(|limit| limit < area_lb) {
+    if sheet.quantity.is_some_and(|limit| limit < area_lb)
+        || complete.is_some_and(|count| count <= area_lb)
+    {
         return Some((area_lb, Vec::new()));
     }
     let (geo_lb, weights, _) = geometric_bound_with_guide(problem);
@@ -448,7 +454,7 @@ mod tests {
             // The public limits reject this stock. The internal guide
             // must also avoid wrapping a padded dimension into a price.
             assert!(p.validate().is_err());
-            assert_eq!(best_dff_guide(&p), Some((1, Vec::new())));
+            assert_eq!(best_dff_guide(&p, None), Some((1, Vec::new())));
         }
     }
 
@@ -509,12 +515,21 @@ mod tests {
     }
 
     #[test]
+    fn only_a_complete_seed_at_the_area_bound_can_omit_prices() {
+        let input = problem(10, 10, &[(5, 10, false), (5, 10, false)]);
+        let full = best_dff_guide(&input, None).expect("guide");
+        assert_eq!(full.1.len(), 2);
+        assert_eq!(best_dff_guide(&input, Some(2)), Some(full));
+        assert_eq!(best_dff_guide(&input, Some(1)), Some((1, Vec::new())));
+    }
+
+    #[test]
     fn insufficient_inventory_needs_no_prices_but_still_has_a_count_bound() {
         let mut input = problem(10, 10, &[(5, 10, false), (5, 10, false)]);
         input.sheets[0].quantity = Some(1);
-        assert_eq!(best_dff_guide(&input).expect("guide").1.len(), 2);
+        assert_eq!(best_dff_guide(&input, None).expect("guide").1.len(), 2);
         input.sheets[0].kerf = 1;
-        assert_eq!(best_dff_guide(&input), Some((2, Vec::new())));
+        assert_eq!(best_dff_guide(&input, None), Some((2, Vec::new())));
         assert_eq!(lower_bound_2d(&input).expect("public bound"), 2);
     }
 

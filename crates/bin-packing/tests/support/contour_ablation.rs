@@ -194,7 +194,7 @@ fn control(
             vertical: 0,
         },
         limit: 4 * builder.pieces.len(),
-        prefer_low_loss: false,
+        order: Order::Contact,
     };
     builder.fill::<false>(&[root], (1 << builder.pieces.len()) - 1, slack, sweep)
 }
@@ -288,7 +288,7 @@ fn primary_retains_witnesses_and_perpendicular_sweep_finds_more() {
             let (full, exact_count) =
                 if wide { attempt(&p, exact::<2>) } else { attempt(&p, exact::<1>) };
             let (selected, visits) = measured(&p, prior);
-            let (primary, steps) = measured(&p, |b, w, s| b.sweep(w, s, false));
+            let (primary, steps) = measured(&p, |b, w, s| b.sweep(w, s, Order::Contact));
             let (both, total) = measured(&p, Builder::search);
             assert!(steps <= visits && total <= 6 * p.demands.len());
             if let Some(ref old) = selected {
@@ -318,6 +318,45 @@ fn primary_retains_witnesses_and_perpendicular_sweep_finds_more() {
         }
     }
     assert!(recovered.into_iter().all(|n| n > 0));
+}
+
+#[test]
+fn a_gap_on_both_axes_cannot_disqualify_an_ordinary_fit() {
+    let mut p = verified_problem(0);
+    (p.sheets[0].width, p.sheets[0].height) = (100, 100);
+    p.demands.truncate(2);
+    // Leave a strip of empty space on both axes. Neither side has a
+    // subset summing to 100, even though both pieces fit side by side.
+    (p.demands[0].width, p.demands[0].height) = (49, 98);
+    (p.demands[1].width, p.demands[1].height) = (50, 99);
+    assert!(measured(&p, Builder::aligned).0.is_none());
+    let fit = solve_auto(p.clone(), TwoDOptions::default()).expect("ordinary witness");
+    assert_eq!(fit.sheet_count, 1);
+    verify(&p, fit.layouts.iter().map(|l| l.placements.as_slice()), false);
+}
+
+#[test]
+fn aligned_retry_respects_its_budget_on_both_axes_and_scaled_stock() {
+    for id in [86, 107, 123, 132, 138, 150, 154] {
+        let mut p = verified_problem(id);
+        p.sheets[0].quantity = Some(1);
+        for transposed in [false, true] {
+            if transposed {
+                let sheet = &mut p.sheets[0];
+                let scale = |side| (side + sheet.kerf) * 3 - sheet.kerf;
+                (sheet.width, sheet.height) = (scale(sheet.height), scale(sheet.width));
+                for d in &mut p.demands {
+                    (d.width, d.height) = (scale(d.height), scale(d.width));
+                }
+            }
+            let (solution, probes) = measured(&p, Builder::aligned);
+            let fit = solution.expect("one sheet after aligning remaining widths");
+            assert!(probes <= 2 * 3 * 256, "case {id}, transposed={transposed}");
+            assert!(fit.unplaced.is_empty());
+            assert_eq!(fit.sheet_count, 1);
+            verify(&p, fit.layouts.iter().map(|l| l.placements.as_slice()), false);
+        }
+    }
 }
 
 // One unmeasured warm-up, then rotate the first method for each job and
@@ -363,7 +402,7 @@ fn contour_ablation() {
                         3 if wide => attempt(&input, exact::<2>),
                         3 => attempt(&input, exact::<1>),
                         4 => measured(&input, prior),
-                        5 => measured(&input, |b, w, s| b.sweep(w, s, false)),
+                        5 => measured(&input, |b, w, s| b.sweep(w, s, Order::Contact)),
                         6 => measured(&input, Builder::search),
                         7 => (
                             Some(maxrects::solve_maxrects(&input, &settings).expect("MaxRects")),

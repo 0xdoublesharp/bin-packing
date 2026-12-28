@@ -177,10 +177,35 @@ fn project<const EXACT: bool>(pieces: &[Piece], mut remaining: u32, runs: &[Run]
 }
 
 #[derive(Clone, Copy)]
+enum Preference {
+    Shallow,
+    Large,
+    Small,
+}
+
+#[derive(Clone, Copy)]
+enum Order {
+    Contact,
+    LowLoss,
+    // A separate witness search. Try to close this span with the unused
+    // pieces, allowing empty space between levels instead of within a row.
+    Aligned(u32, Preference),
+}
+
+impl Order {
+    fn next(self, span: u32) -> Self {
+        match self {
+            Self::Aligned(_, preference) => Self::Aligned(span, preference),
+            other => other,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Sweep<F> {
     project: F,
     limit: usize,
-    prefer_low_loss: bool,
+    order: Order,
 }
 
 struct Builder {
@@ -196,20 +221,41 @@ impl Builder {
         // Slack can force a gap along the middle of a run, which this
         // constructor cannot skip. From the perpendicular direction the
         // same gap may be a whole short step, removable in one operation.
-        if self.sweep(width, slack, false) {
+        if self.sweep(width, slack, Order::Contact) {
             return true;
         }
         if slack == 0 || self.probes == 1 {
             return false;
         }
-        let old_height = self.height;
-        self.height = width;
+        self.perpendicular(width, slack, Order::LowLoss)
+    }
+
+    fn aligned(&mut self, width: u32, slack: u64) -> bool {
+        // With zero slack the ordinary search already requires exact fills.
+        if slack == 0 {
+            return false;
+        }
+        // Try a shallow step first to leave headroom. Restart with the
+        // largest or smallest piece instead of exploring one deep subtree.
+        let orders = [Preference::Shallow, Preference::Large, Preference::Small];
+        orders.into_iter().any(|p| self.perpendicular(width, slack, Order::Aligned(self.height, p)))
+            || orders.into_iter().any(|p| self.sweep(width, slack, Order::Aligned(width, p)))
+    }
+
+    fn transpose(&mut self, width: &mut u32) {
+        std::mem::swap(width, &mut self.height);
         for p in &mut self.pieces {
             for tile in &mut p.tiles {
                 std::mem::swap(&mut tile.w, &mut tile.h);
             }
         }
-        if !self.sweep(old_height, slack, true) {
+    }
+
+    fn perpendicular(&mut self, mut width: u32, slack: u64, order: Order) -> bool {
+        self.transpose(&mut width);
+        let found = self.sweep(width, slack, order);
+        self.transpose(&mut width);
+        if !found {
             return false;
         }
         for (_, x, y, tile) in &mut self.path {
@@ -219,25 +265,25 @@ impl Builder {
         true
     }
 
-    fn sweep(&mut self, width: u32, slack: u64, perpendicular: bool) -> bool {
-        let limit = self.probes + (if perpendicular { 2 } else { 4 }) * self.pieces.len();
+    fn sweep(&mut self, width: u32, slack: u64, order: Order) -> bool {
+        let limit = self.probes
+            + match order {
+                Order::Contact => 4 * self.pieces.len(),
+                Order::LowLoss => 2 * self.pieces.len(),
+                Order::Aligned(..) => 256,
+            };
         let root = Run { x: 0, w: width, h: self.height };
         let all = (1 << self.pieces.len()) - 1;
         // Every allowed tile fits within these axes. For targets below
         // 128, larger sums can never contribute to any predecessor.
         if width < u128::BITS && self.height < u128::BITS {
-            self.fill::<true>(
-                &[root],
-                all,
-                slack,
-                Sweep { project: project::<true>, limit, prefer_low_loss: perpendicular },
-            )
+            self.fill::<true>(&[root], all, slack, Sweep { project: project::<true>, limit, order })
         } else {
             self.fill::<true>(
                 &[root],
                 all,
                 slack,
-                Sweep { project: project::<false>, limit, prefer_low_loss: perpendicular },
+                Sweep { project: project::<false>, limit, order },
             )
         }
     }
@@ -245,7 +291,7 @@ impl Builder {
     // The highest headroom is the topmost unfilled row. In a tiling, the
     // leftmost cell in this run forces its tile's top-left corner. No
     // coordinate choices remain. Bound *all* visits, including failures,
-    // linearly in n. O(n² log n) time including sorting, O(n²) stack data.
+    // by the sweep limit. Each visit costs O(n log n) including sorting.
     fn fill<const SPLIT: bool>(
         &mut self,
         runs: &[Run],
@@ -264,6 +310,14 @@ impl Builder {
         self.probes += 1;
         let projection = (sweep.project)(&self.pieces, remaining, runs);
         if projection.minimum > slack {
+            return false;
+        }
+        // The child mask excludes the tile just placed. On a short axis
+        // this tests exact subset reachability (Contour.aligned_exact).
+        // A residue collision only admits more branches on wide sheets.
+        if let Order::Aligned(span, _) = sweep.order
+            && deficit(projection.rays.x, span) != 0
+        {
             return false;
         }
         let Some((at, &run)) = runs.iter().enumerate().min_by_key(|(_, r)| (Reverse(r.h), r.w))
@@ -287,16 +341,18 @@ impl Builder {
                 if estimate > slack {
                     continue;
                 }
-                let penalty = if sweep.prefer_low_loss { estimate } else { 0 };
+                let area = area_u64(tile.w, tile.h);
+                let penalty = match sweep.order {
+                    Order::Contact | Order::Aligned(_, Preference::Large) => 0,
+                    Order::LowLoss => estimate,
+                    Order::Aligned(_, Preference::Shallow) => u64::from(tile.h),
+                    Order::Aligned(_, Preference::Small) => area,
+                };
                 let edge = run.h - tile.h;
                 let contacts = u8::from(tile.w == run.w)
                     + u8::from(edge == left)
                     + u8::from(tile.w == run.w && edge == right);
-                choices.push((
-                    Reverse((contacts, Reverse(penalty), area_u64(tile.w, tile.h))),
-                    i,
-                    tile,
-                ));
+                choices.push((Reverse((contacts, Reverse(penalty), area)), i, tile));
             }
         }
         choices.sort_unstable_by_key(|&(score, i, tile)| (score, i, tile.rotated));
@@ -308,7 +364,13 @@ impl Builder {
             }
             let next = Profile::cover(runs, at, tile.w, tile.h);
             self.path.push((i, run.x, self.height - run.h, tile));
-            if self.fill::<SPLIT>(next.as_slice(), remaining ^ (1 << i), slack, sweep) {
+            let order = sweep.order.next(run.w - tile.w);
+            if self.fill::<SPLIT>(
+                next.as_slice(),
+                remaining ^ (1 << i),
+                slack,
+                Sweep { order, ..sweep },
+            ) {
                 return true;
             }
             self.path.pop();
@@ -323,7 +385,7 @@ impl Builder {
                 Profile::cover(runs, at, run.w, h).as_slice(),
                 remaining,
                 slack - void,
-                sweep,
+                Sweep { order: sweep.order.next(0), ..sweep },
             )
     }
 }
@@ -335,6 +397,15 @@ pub(super) fn candidate(
     options: &TwoDOptions,
 ) -> Option<(TwoDSolution, bool)> {
     candidate_with(problem, options, Builder::search)
+}
+
+/// Only used when Auto has no one-sheet incumbent. Failure leaves the
+/// previous result intact, including when a feasible row needs a gap.
+pub(super) fn aligned_candidate(
+    problem: &TwoDProblem,
+    options: &TwoDOptions,
+) -> Option<TwoDSolution> {
+    candidate_with(problem, options, Builder::aligned).map(|(layout, _)| layout)
 }
 
 // Static dispatch lets tests vary only the pruning rule, including on failed searches.
@@ -670,7 +741,7 @@ mod tests {
             probes: 0,
         };
         for runs in [&[][..], &[Run { x: 0, w: 1, h: 0 }][..]] {
-            let sweep = Sweep { project: project::<true>, limit: 5, prefer_low_loss: false };
+            let sweep = Sweep { project: project::<true>, limit: 5, order: Order::Contact };
             assert!(!builder.fill::<true>(runs, 1, 0, sweep));
             assert!(builder.path.is_empty());
         }

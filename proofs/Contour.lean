@@ -826,6 +826,49 @@ theorem exact_gap (ps : List (Nat × Nat)) {t : Nat} (lt : t < 128) :
     change n ≤ t - gap
     omega
 
+/-! ## Aligning a contour run
+
+The retry looks for a continuation that fills the open span beside a
+proposed tile. Its mask contains only the remaining pieces. A packing
+with gaps need not have such a continuation, so failure of this search
+cannot establish infeasibility. -/
+
+private theorem reaches_offset (ps : List (Nat × Nat)) (offset start target : Nat) :
+    Reaches (offset + start) ps (offset + target) ↔ Reaches start ps target := by
+  induction ps generalizing start with
+  | nil => simp [Reaches]
+  | cons p ps ih =>
+    simp only [Reaches, Nat.add_assoc, ih]
+
+/-- On a short axis the new filter exactly tests whether the remaining
+widths can extend the chosen tile all the way to the end of the run. -/
+theorem aligned_exact (ps : List (Nat × Nat)) {width chosen : Nat}
+    (fits : chosen ≤ width) (short : width < 128) :
+    deficit (mask .exact ps) (width - chosen) = 0 ↔ Reaches chosen ps width := by
+  have offset := reaches_offset ps chosen 0 (width - chosen)
+  rw [Nat.add_zero, Nat.add_sub_of_le fits] at offset
+  rw [offset]
+  obtain ⟨reach, _, best⟩ := exact_gap ps (by omega : width - chosen < 128)
+  constructor
+  · intro h
+    simpa only [h, Nat.sub_zero] using reach
+  · intro h
+    have := best _ h (Nat.le_refl _)
+    omega
+
+/-- The cyclic mask may accept extra continuations on large sheets, but
+an actual exact fill by the other pieces passes in either mask mode. -/
+theorem aligned_fill {mode : Mode} {width chosen : Nat}
+    (sides : α → Nat × Nat) (use : α → Nat) (rest : List α)
+    (allowed : ∀ p ∈ rest, Allowed (sides p) (use p))
+    (full : chosen + (rest.map use).sum = width)
+    (limit : mode = .cyclic ∨ width < 128) :
+    deficit (mask mode (rest.map sides)) (width - chosen) = 0 := by
+  have bit := mask_covers sides use rest allowed (mode := mode) (limit.imp_right (by omega))
+  rw [show width - chosen = (rest.map use).sum by omega]
+  exact Nat.eq_zero_of_le_zero (by
+    simpa only [Nat.sub_self] using deficit_le bit (Nat.le_refl _))
+
 private def Included (a b : Mask) : Prop :=
   ∀ i, a.getLsbD i = true → b.getLsbD i = true
 
