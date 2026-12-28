@@ -524,7 +524,11 @@ def check(bindings):
             cargo = ['-p', 'bin-packing', '--no-default-features', '--features', 'one-d,two-d,three-d']
             processes = []
             for profile, suffix in (('dev', 'checked'), ('release', 'optimized')):
-                specs = [('GeneratedRustAxis', suffix, 'end_with_gap_at_most', ('u32',) * 4, 'bool')]
+                specs = [
+                    ('GeneratedRustAxis', suffix, 'end_with_gap_at_most', ('u32',) * 4, 'bool'),
+                    ('GeneratedRustAxis', f'waste_{suffix}', 'open_bar_waste',
+                     ('u32',) * 3, 'Option<u32>'),
+                ]
                 for source, parameters, result in (
                     ('effective_axis_bound', ('u32', 'u32', 'bool'), 'u32'),
                     ('fits_trimmed_axis', ('u32',) * 5, 'bool'),
@@ -547,8 +551,9 @@ def check(bindings):
                 modules[module].append(translate_mir(mir, name, source, parameters, result))
             mir_path.unlink()
         if not bindings:
-            subprocess.run([*lean, '-o', str(work / 'Packing.olean'), 'Packing.lean'],
-                           cwd=PROOFS, env=env, check=True)
+            for module in ('Packing', 'BarScan'):
+                subprocess.run([*lean, '-o', str(work / f'{module}.olean'), f'{module}.lean'],
+                               cwd=PROOFS, env=env, check=True)
         for module, definitions in modules.items():
             build_generated(work, lean, env, module, definitions)
         for proof in proofs:
@@ -572,7 +577,7 @@ def main():
     if args.bindings:
         print('Lean checked Node and wasm32 safe integers and both payload-addition MIR profiles.')
     else:
-        print('Lean checked six production Rust arithmetic predicates in dev and release MIR.')
+        print('Lean checked seven production Rust arithmetic predicates in dev and release MIR.')
     return 0
 
 

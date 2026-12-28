@@ -1,4 +1,5 @@
 import Packing
+import BarScan
 import GeneratedRustAxis
 
 set_option warningAsError true
@@ -52,6 +53,27 @@ theorem append_fits (cuts : List Nat) (kerf : Nat) (used length gap capacity : B
     GeneratedRustAxis.optimized used length gap capacity = some true ↔
       linearLength kerf (cuts ++ [length.toNat]) ≤ capacity.toNat := by
   rw [optimized_accepts, oldLength, spacing, linearLength_append]
+
+/-- Both builds of the cached scan return exactly the modeled score. Even an
+    oversized cut plus kerf cannot overflow or wrap into a false fit. -/
+theorem open_bar_waste_refines (remaining length kerf : BitVec 32) :
+    let score := some (BarScan.cachedWaste length.toNat kerf.toNat remaining.toNat)
+    GeneratedRustAxis.waste_checked remaining length kerf = score ∧
+      GeneratedRustAxis.waste_optimized remaining length kerf = score := by
+  have wide := (sums_fit_u64 length kerf 0).1
+  by_cases fits : length.toNat + kerf.toNat ≤ remaining.toNat
+  · have narrow := Nat.lt_of_le_of_lt fits remaining.isLt
+    simp [GeneratedRustAxis.waste_checked, GeneratedRustAxis.waste_optimized, BarScan.cachedWaste,
+      Nat.not_le_of_lt wide, Nat.mod_eq_of_lt wide, fits, Nat.mod_eq_of_lt narrow,
+      Nat.not_lt_of_ge fits]
+  · simp [GeneratedRustAxis.waste_checked, GeneratedRustAxis.waste_optimized, BarScan.cachedWaste,
+      Nat.not_le_of_lt wide, Nat.mod_eq_of_lt wide, fits]
+
+theorem open_bar_agrees_with_scan (remaining used length kerf capacity : BitVec 32)
+    (room : remaining.toNat = capacity.toNat - used.toNat) (positive : 0 < length.toNat) :
+    GeneratedRustAxis.waste_optimized remaining length kerf =
+      some (BarScan.scannedWaste capacity.toNat length.toNat kerf.toNat used.toNat) := by
+  rw [(open_bar_waste_refines remaining length kerf).2, room, BarScan.same_waste _ _ _ _ positive]
 
 /-- Two directional comparisons implement the existing one-axis kerf specification. -/
 theorem pairwise_gap (a sizeA b sizeB gap : BitVec 32) :

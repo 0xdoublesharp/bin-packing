@@ -1,6 +1,7 @@
 import Staged
 import Optimality
 import ExactLinear
+import BarScan
 import ExactGrid
 import Loading
 import Circles
@@ -43,6 +44,7 @@ run_cmd do
     `Packing.Insertion.push_le_iff, `Packing.Insertion.fits_iff,
     `Packing.Insertion.insert_width, `Packing.Insertion.minimum_inserted,
     `Packing.Optimality.lattice_capacity, `Packing.Optimality.checkOptimalLinear_sound,
+    `Packing.BarScan.same_moves,
     `Packing.Optimality.two_bar_interval, `Packing.Optimality.sheet_lift_valid,
     `Packing.Optimality.Shortfall.bar, `Packing.Optimality.Shortfall.packing,
     `Packing.Optimality.Shortfall.check_sound,

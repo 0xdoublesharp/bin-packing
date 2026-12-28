@@ -8,6 +8,9 @@ use bin_packing::two_d::{
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
 
+#[path = "../tests/support/bar_benchmark.rs"]
+mod bar_benchmark;
+
 fn benchmark_one_d(c: &mut Criterion) {
     let mut group = c.benchmark_group("solve_1d");
 
@@ -166,23 +169,7 @@ fn benchmark_one_d(c: &mut Criterion) {
     });
 
     for pieces in [20_usize, 50, 100] {
-        let problem = OneDProblem {
-            stock: vec![Stock1D {
-                name: "bar".to_string(),
-                length: 144,
-                kerf: 1,
-                trim: 2,
-                cost: 1.0,
-                available: None,
-            }],
-            demands: (0..pieces)
-                .map(|index| CutDemand1D {
-                    name: format!("piece_{index}"),
-                    length: 12 + ((index * 7) % 36) as u32,
-                    quantity: 1 + (index % 3),
-                })
-                .collect(),
-        };
+        let problem = bar_benchmark::bar_order(pieces);
 
         let total_pieces = problem.demands.iter().map(|demand| demand.quantity).sum::<usize>();
         group.throughput(Throughput::Elements(total_pieces as u64));

@@ -44,6 +44,9 @@ use bin_packing::two_d::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
+#[path = "support/bar_benchmark.rs"]
+mod bar_benchmark;
+
 fn certificate(
     dimension: &str,
     label: impl Into<String>,
@@ -68,6 +71,26 @@ fn reject(cases: &mut Vec<Value>, source: &Value, label: &str, mutate: impl FnOn
 }
 
 fn linear_cases(cases: &mut Vec<Value>) {
+    for (rows, bars) in [(20, 9), (50, 22)] {
+        let problem = bar_benchmark::bar_order(rows);
+        for algorithm in [
+            OneDAlgorithm::FirstFitDecreasing,
+            OneDAlgorithm::BestFitDecreasing,
+            OneDAlgorithm::LocalSearch,
+            OneDAlgorithm::Auto,
+        ] {
+            let options = OneDOptions { algorithm, seed: Some(13), ..Default::default() };
+            let solution = solve_1d(problem.clone(), options).expect("benchmark order");
+            assert_eq!(solution.stock_count, bars);
+            cases.push(certificate(
+                "optimal_1d",
+                format!("1D {algorithm:?} benchmark with {rows} rows"),
+                &problem,
+                &solution,
+            ));
+        }
+    }
+
     let mut varied = bar_problem(20, 1, 1);
     varied.stock[0].kerf = 1;
     varied.stock[0].trim = 2;

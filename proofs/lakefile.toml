@@ -8,6 +8,7 @@ roots = [
   "Staged",
   "Optimality",
   "ExactLinear",
+  "BarScan",
   "ExactGrid",
   "Loading",
   "Circles",

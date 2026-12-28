@@ -329,12 +329,61 @@ fn pack_ordered_capped(
     strategy: PlacementStrategy,
     bin_cap: Option<usize>,
 ) -> Result<(Vec<PackedBin>, Vec<PieceInstance>)> {
-    if let [stock] = problem.stock.as_slice()
-        && ordered_pieces.len() >= 128
-    {
+    if let [stock] = problem.stock.as_slice() {
+        if ordered_pieces.len() < INDEX_THRESHOLD {
+            return pack_short_order(stock, ordered_pieces, strategy);
+        }
         return pack_indexed(stock, ordered_pieces, strategy, bin_cap);
     }
     pack_scanned(problem, ordered_pieces, strategy)
+}
+
+const INDEX_THRESHOLD: usize = 128;
+
+// Every open bar pays a gap. Narrow only after the sum fits the remaining
+// length. RustAxis.lean checks both compiler profiles against BarScan.lean.
+fn open_bar_waste(remaining: u32, length: u32, kerf: u32) -> Option<u32> {
+    let needed = length as u64 + kerf as u64;
+    if needed <= remaining as u64 { Some(remaining - needed as u32) } else { None }
+}
+
+// With one stock the cost tie-break is constant. Scan just the remaining
+// lengths in opening order, then move the cut into the winning bar.
+fn pack_short_order(
+    stock: &Stock1D,
+    pieces: Vec<PieceInstance>,
+    strategy: PlacementStrategy,
+) -> Result<Packing> {
+    let mut remaining = [0u32; INDEX_THRESHOLD];
+    let mut bins = Vec::new();
+    let mut unplaced = Vec::new();
+    let capacity = stock.usable_length();
+    for piece in pieces {
+        let mut fits = remaining[..bins.len()].iter().enumerate().filter_map(|(i, &room)| {
+            open_bar_waste(room, piece.length, stock.kerf).map(|waste| (i, waste))
+        });
+        let existing = match strategy {
+            PlacementStrategy::FirstFit => fits.next(),
+            PlacementStrategy::BestFit => fits.min_by_key(|&(_, waste)| waste),
+        };
+        let (i, waste) = if let Some(hit) = existing {
+            hit
+        } else {
+            if piece.length > capacity || stock.available.is_some_and(|max| bins.len() >= max) {
+                unplaced.push(piece);
+                continue;
+            }
+            // The first cut on a new bar pays no gap.
+            bins.push(PackedBin::new(0));
+            (bins.len() - 1, capacity - piece.length)
+        };
+        if !bins[i].add_piece(piece, stock) {
+            return Err(BinPackingError::Unsupported("bar rejected a fitting cut".into()));
+        }
+        remaining[i] = waste;
+        debug_assert_eq!(waste, bins[i].remaining_length(stock));
+    }
+    Ok((bins, unplaced))
 }
 
 /// Open bars pay kerf on their next cut. Index their usable residuals,
@@ -994,7 +1043,7 @@ mod tests {
     }
 
     #[test]
-    fn indexed_bars_keep_scan_order_and_shortages() {
+    fn single_stock_paths_keep_scan_order_and_shortages() {
         let mut p = problem();
         p.stock[0].trim = 4;
         p.demands = (1..=27)
@@ -1011,10 +1060,59 @@ mod tests {
             for available in [Some(0), Some(40), None] {
                 p.stock[0].available = available;
                 pieces.shuffle(&mut rng);
+                for n in [1, 39, 99, 127, 128, pieces.len()] {
+                    for strategy in [PlacementStrategy::FirstFit, PlacementStrategy::BestFit] {
+                        let order = pieces[..n].to_vec();
+                        let actual = pack_ordered(&p, order.clone(), strategy).expect("single");
+                        let reference = pack_scanned(&p, order, strategy).expect("reference");
+                        assert_eq!(actual, reference, "{n} cuts, kerf {kerf}, {strategy:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn open_bar_waste_never_wraps_an_oversized_gap_into_a_fit() {
+        assert_eq!(open_bar_waste(u32::MAX, u32::MAX, 0), Some(0));
+        assert_eq!(open_bar_waste(u32::MAX, 1, u32::MAX), None);
+        assert_eq!(open_bar_waste(0, u32::MAX, u32::MAX), None);
+    }
+
+    #[test]
+    fn single_stock_preserves_ties_and_exact_fits_after_shortages() {
+        // Trim leaves ten. Two equal bars each have room for a three and its gap.
+        let mut p = order(12, Some(2), &[(6, 2), (4, 1), (3, 1), (3, 1)]);
+        p.stock[0].trim = 2;
+        p.stock[0].kerf = 1;
+        for strategy in [PlacementStrategy::FirstFit, PlacementStrategy::BestFit] {
+            let (bars, missing) = pack_ordered(&p, p.expanded_pieces(), strategy).expect("order");
+            assert_eq!(bars.len(), 2);
+            assert_eq!(missing.len(), 1);
+            assert_eq!(missing[0].demand_index, 1);
+            assert_eq!(bars[0].pieces[1].demand_index, 2);
+            assert_eq!(bars[1].pieces[1].demand_index, 3);
+            assert!(bars.iter().all(|bar| bar.used_length() == 10));
+        }
+    }
+
+    #[test]
+    fn short_orders_match_the_full_scan_for_every_cut_sequence() {
+        let mut p = order(6, None, &[(1, 1); 6]);
+        p.stock[0].trim = 1;
+        // Every ordered sequence of six cuts of lengths 1..=4, with repeated labels.
+        for code in 0u32..4096 {
+            for (i, demand) in p.demands.iter_mut().enumerate() {
+                demand.length = 1 + ((code >> (2 * i)) & 3);
+            }
+            let pieces = p.expanded_pieces();
+            for (kerf, available) in [(0, None), (1, Some(2)), (2, Some(3))] {
+                p.stock[0].kerf = kerf;
+                p.stock[0].available = available;
                 for strategy in [PlacementStrategy::FirstFit, PlacementStrategy::BestFit] {
-                    let indexed = pack_ordered(&p, pieces.clone(), strategy).expect("indexed");
+                    let actual = pack_ordered(&p, pieces.clone(), strategy).expect("single");
                     let reference = pack_scanned(&p, pieces.clone(), strategy).expect("reference");
-                    assert_eq!(indexed, reference);
+                    assert_eq!(actual, reference, "{pieces:?}, kerf {kerf}, {strategy:?}");
                 }
             }
         }
