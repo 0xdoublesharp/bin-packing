@@ -1204,6 +1204,111 @@ theorem checkJoint3D_sound {problem output : Json} {decoded : ThreeDProblem} {re
     exact Nat.le_trans hcheck.2 (ceilDiv_le bound)
   · simp at hcheck
 
+/-! Three boxes with fixed orientations. To handle rotations, a proposed
+bound must hold for every triple of permitted fitting orientations. -/
+
+/-- No coordinate can separate this pair inside one bin. -/
+def Incompatible3D (capacity a b : Axes) : Prop :=
+  capacity.x < a.x + b.x ∧ capacity.y < a.y + b.y ∧ capacity.z < a.z + b.z
+
+/-- Every coordinate other than the named axis is too short for this pair. -/
+def ForcedAxis3D (axis : Axes → Nat) (capacity a b : Axes) : Prop :=
+  (axis = Axes.x ∨ capacity.x < a.x + b.x) ∧
+  (axis = Axes.y ∨ capacity.y < a.y + b.y) ∧
+  (axis = Axes.z ∨ capacity.z < a.z + b.z)
+
+/-- A coordinate-wise minimum may combine different fitting rotations.
+If even those minima conflict, so do the actual orientations. -/
+theorem incompatible_of_minima {s a b u v : Axes}
+    (ha : u.x ≤ a.x ∧ u.y ≤ a.y ∧ u.z ≤ a.z)
+    (hb : v.x ≤ b.x ∧ v.y ≤ b.y ∧ v.z ≤ b.z)
+    (h : Incompatible3D s u v) : Incompatible3D s a b := by
+  unfold Incompatible3D at *
+  omega
+
+theorem incompatible_bins {s : Stock} {a b : Piece} {i j : Nat}
+    (ha : Fits s a) (hb : Fits s b) (sep : i = j → Separated 0 a b)
+    (h : Incompatible3D s.bounds a.extent b.extent) : i ≠ j := by
+  intro eq
+  have apart := sep eq
+  unfold Fits AxisFits at ha hb
+  unfold Separated AxisSeparated at apart
+  unfold Incompatible3D at h
+  omega
+
+private theorem forced_axis_separated {s : Stock} {a b : Piece} {axis : Axes → Nat}
+    (ha : Fits s a) (hb : Fits s b) (sep : Separated 0 a b)
+    (h : ForcedAxis3D axis s.bounds a.extent b.extent) :
+    AxisSeparated 0 (axis a.origin) (axis a.extent) (axis b.origin) (axis b.extent) := by
+  unfold Fits AxisFits at ha hb
+  rcases sep with x | y | z
+  · rcases h.1 with rfl | short
+    · exact x
+    · unfold AxisSeparated at x
+      omega
+  · rcases h.2.1 with rfl | short
+    · exact y
+    · unfold AxisSeparated at y
+      omega
+  · rcases h.2.2 with rfl | short
+    · exact z
+    · unfold AxisSeparated at z
+      omega
+
+/-- Three disjoint intervals occupy at most the length of their container. -/
+theorem three_intervals_fit {p q r x y z cap : Nat}
+    (hp : p + x ≤ cap) (hq : q + y ≤ cap) (hr : r + z ≤ cap)
+    (pq : AxisSeparated 0 p x q y) (pr : AxisSeparated 0 p x r z)
+    (qr : AxisSeparated 0 q y r z) : x + y + z ≤ cap := by
+  unfold AxisSeparated at pq pr qr
+  omega
+
+/-- Bin numbers are zero-based. Only pairs assigned to the same bin must
+be separated. This also applies to three copies within a larger order. -/
+theorem three_box_count {s : Stock} {a b c : Piece} {i j k n : Nat}
+    (ha : Fits s a) (hb : Fits s b) (hc : Fits s c)
+    (hi : i < n) (hj : j < n) (hk : k < n)
+    (ab : i = j → Separated 0 a b) (ac : i = k → Separated 0 a c)
+    (bc : j = k → Separated 0 b c) :
+    let u := Incompatible3D s.bounds a.extent b.extent
+    let v := Incompatible3D s.bounds a.extent c.extent
+    let w := Incompatible3D s.bounds b.extent c.extent
+    (u ∧ v ∧ w → 3 ≤ n) ∧ (u ∨ v ∨ w → 2 ≤ n) ∧
+    ∀ axis : Axes → Nat, (axis = Axes.x ∨ axis = Axes.y ∨ axis = Axes.z) →
+      ForcedAxis3D axis s.bounds a.extent b.extent →
+      ForcedAxis3D axis s.bounds a.extent c.extent →
+      ForcedAxis3D axis s.bounds b.extent c.extent →
+      axis s.bounds < axis a.extent + axis b.extent + axis c.extent → 2 ≤ n := by
+  have u := incompatible_bins ha hb ab
+  have v := incompatible_bins ha hc ac
+  have w := incompatible_bins hb hc bc
+  refine ⟨?_, ?_, ?_⟩
+  · rintro ⟨x, y, z⟩
+    have ij := u x
+    have ik := v y
+    have jk := w z
+    omega
+  · rintro (x | y | z)
+    · have := u x
+      omega
+    · have := v y
+      omega
+    · have := w z
+      omega
+  · intro axis haxis fab fac fbc overflow
+    apply Nat.le_of_not_lt
+    intro small
+    have fits : ∀ p : Piece, Fits s p → axis p.origin + axis p.extent ≤ axis s.bounds := by
+      intro p hp
+      rcases haxis with rfl | rfl | rfl
+      · exact hp.1.2.2
+      · exact hp.2.1.2.2
+      · exact hp.2.2.2.2
+    exact Nat.not_lt_of_ge (three_intervals_fit (fits a ha) (fits b hb) (fits c hc)
+      (forced_axis_separated ha hb (ab (by omega)) fab)
+      (forced_axis_separated ha hc (ac (by omega)) fac)
+      (forced_axis_separated hb hc (bc (by omega)) fbc)) overflow
+
 end Packing.Bounds
 
 open Lean

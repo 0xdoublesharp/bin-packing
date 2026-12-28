@@ -49,6 +49,74 @@ theorem lower_bound_for_load {capacity total count : Nat}
   have hsum := total_load_le capacity loads fits
   omega
 
+/-- A complete packing into identical bins with less than one bin of total
+waste is already minimal. No subtraction of one from an unsigned count is
+needed in the solver. The accounting premise uses the full demand load. -/
+theorem waste_below_capacity {capacity total count waste : Nat}
+    (accounted : total + waste = capacity * count) (small : waste < capacity)
+    (loads : List Nat) (same : loads.sum = total) (fits : ∀ v ∈ loads, v ≤ capacity) :
+    count ≤ loads.length := by
+  cases count with
+  | zero => exact Nat.zero_le _
+  | succ n =>
+    rw [Nat.mul_succ] at accounted
+    exact lower_bound_for_load (by omega : capacity * n < total) loads same fits
+
+/-- A corner search can reserve more space than a box actually occupies.
+The first component is the oriented physical box, including its origin. -/
+def reserved (entry : Piece × Axes) : Piece := { entry.1 with extent := entry.2 }
+
+def encloses (entry : Piece × Axes) : Prop :=
+  (0 < entry.1.extent.x ∧ entry.1.extent.x ≤ entry.2.x) ∧
+  (0 < entry.1.extent.y ∧ entry.1.extent.y ≤ entry.2.y) ∧
+  (0 < entry.1.extent.z ∧ entry.1.extent.z ≤ entry.2.z)
+
+/-- Removing the reserved gaps preserves the physical placements, their
+orientations, and their order, even for a non-slicing arrangement. -/
+theorem release_reservations {bin : Stock} {entries : List (Piece × Axes)}
+    (covers : ∀ e ∈ entries, encloses e)
+    (fits : ∀ e ∈ entries, Fits bin (reserved e))
+    (apart : entries.Pairwise (fun a b => Separated bin.gap (reserved a) (reserved b))) :
+    Layout.Valid ⟨bin.name, bin.extent, entries.map Prod.fst, none⟩ bin := by
+  refine ⟨rfl, rfl, ?_, List.pairwise_map.mpr ?_, by simp⟩
+  · intro p hp
+    obtain ⟨e, he, rfl⟩ := List.mem_map.mp hp
+    have h := fits e he
+    have bounds := covers e he
+    simp only [encloses, reserved, Fits, AxisFits] at bounds h ⊢
+    omega
+  · refine apart.imp_of_mem ?_
+    intro a b ha hb sep
+    have left := covers a ha
+    have right := covers b hb
+    simp only [encloses, reserved, Separated, AxisSeparated] at left right sep ⊢
+    omega
+
+/-- During a sweep, a box leaves the active section only after its
+far face. A new box at the section must avoid all active footprints,
+including boxes retained past their physical end. -/
+theorem section_step {past active : List Piece} {p : Piece}
+    (placed : (past ++ active).Pairwise (Separated 0))
+    (ended : ∀ b ∈ past, b.origin.x + b.extent.x ≤ p.origin.x)
+    (clear : ∀ b ∈ active,
+      AxisSeparated 0 b.origin.y b.extent.y p.origin.y p.extent.y ∨
+      AxisSeparated 0 b.origin.z b.extent.z p.origin.z p.extent.z) :
+    (past ++ active ++ [p]).Pairwise (Separated 0) := by
+  refine List.pairwise_append.mpr ⟨placed, by simp, ?_⟩
+  intro b hb q hq
+  obtain rfl := List.mem_singleton.mp hq
+  rcases List.mem_append.mp hb with h | h
+  · exact .inl (.inl (by simpa using ended b h))
+  · exact .inr (clear b h)
+
+/-- A cut has to reach the last physical face being released. Charging
+the other faces only up to that plane cannot overcharge the empty gap. -/
+theorem section_loss {start width cut boundary area : Nat}
+    (ended : start + width ≤ cut) (inside : cut ≤ boundary) :
+    (cut - (start + width)) * area + width * area ≤ (boundary - start) * area := by
+  rw [← Nat.add_mul]
+  exact Nat.mul_le_mul_right _ (by omega)
+
 def paddedTotal (kerf : Nat) (bins : List (List Nat)) : Nat :=
   (bins.map (paddedLoad kerf)).sum
 

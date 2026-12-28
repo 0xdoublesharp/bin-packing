@@ -26,8 +26,8 @@ use bin_packing::three_d::loading::{
 };
 use bin_packing::three_d::optimization::{solve_3d_optimized, solve_loading_3d_optimized};
 use bin_packing::three_d::{
-    Bin3D, BoxDemand3D, RotationMask3D, ThreeDAlgorithm, ThreeDOptions, ThreeDProblem, solve_3d,
-    solve_3d_repaired,
+    Bin3D, BoxDemand3D, Rotation3D, RotationMask3D, ThreeDAlgorithm, ThreeDOptions, ThreeDProblem,
+    solve_3d, solve_3d_repaired,
 };
 use bin_packing::two_d::adaptive::{AdaptiveOptions2D, solve_2d_adaptive};
 use bin_packing::two_d::constrained::{
@@ -46,6 +46,12 @@ use serde_json::{Value, json};
 
 #[path = "support/bar_benchmark.rs"]
 mod bar_benchmark;
+#[path = "support/box_inputs.rs"]
+mod box_inputs;
+#[path = "support/box_partitions.rs"]
+mod box_partitions;
+#[path = "support/box_triples.rs"]
+mod box_triples;
 #[path = "support/packing_inputs.rs"]
 mod packing_inputs;
 #[path = "support/sheet_benchmark.rs"]
@@ -870,6 +876,34 @@ fn sheet_cases(cases: &mut Vec<Value>) {
 }
 
 fn box_cases(cases: &mut Vec<Value>) {
+    // Independently enumerate all feasible placements into fewer bins.
+    // At most 36 origins per box in the two candidate bins, so even the
+    // largest triple stays within the Lean checker's exhaustive limit.
+    for (sizes, problem) in box_triples::instances() {
+        let solution = solve_3d(problem.clone(), Default::default()).expect("tiny triple");
+        assert!(solution.exact && solution.unplaced.is_empty(), "{sizes:?}");
+        cases.push(certificate(
+            "exact_count_3d",
+            format!("3D Auto {sizes:?}"),
+            &problem,
+            &solution,
+        ));
+    }
+
+    let single = (0..box_inputs::PER_FAMILY * box_inputs::FAMILIES.len() as u32).map(|id| {
+        let options = ThreeDOptions { seed: Some(13), ..Default::default() };
+        (format!("3D Auto one-bin challenge {id}"), box_inputs::verified_problem(id), options, 1)
+    });
+    let partitions = box_partitions::planted().enumerate().map(|(id, (p, options, bins))| {
+        (format!("3D Auto planted partition {id}"), p, options, bins)
+    });
+    for (label, problem, options, bins) in single.chain(partitions) {
+        let solution = solve_3d(problem.clone(), options).expect("Auto partition");
+        assert!(solution.exact && solution.unplaced.is_empty(), "{label}");
+        assert_eq!(solution.bin_count, bins, "{label}");
+        cases.push(certificate("optimal_3d", label, &problem, &solution));
+    }
+
     let mut tiled = box_problem((30, 23, 17), (1, 1, 1), 1);
     tiled.bins[0].quantity = Some(2);
     tiled.demands = [

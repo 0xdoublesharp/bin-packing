@@ -39,6 +39,11 @@ pub(super) fn solve_auto(
     problem: &ThreeDProblem,
     options: &ThreeDOptions,
 ) -> Result<ThreeDSolution> {
+    // Both structural constructors require a single demand row. For other
+    // single-stock orders the initial layout may already prove the count.
+    if problem.bins.len() == 1 && problem.demands.len() > 1 {
+        return solve_portfolio::<true>(problem, options, None);
+    }
     let (grid, grid_bound) = regular_grid(problem)?;
     if let Some(grid) = grid {
         return Ok(grid);
@@ -47,7 +52,7 @@ pub(super) fn solve_auto(
     if let Some(mixed) = super::slabs::mixed_slabs(problem, lower)? {
         return Ok(mixed);
     }
-    solve_portfolio::<true>(problem, options, lower)
+    solve_portfolio::<true>(problem, options, Some(lower))
 }
 
 type SolverFn = fn(&ThreeDProblem, &ThreeDOptions) -> Result<ThreeDSolution>;
@@ -77,16 +82,16 @@ impl Constructor {
 fn solve_portfolio<const HYBRID: bool>(
     problem: &ThreeDProblem,
     options: &ThreeDOptions,
-    lower: u64,
+    lower: Option<u64>,
 ) -> Result<ThreeDSolution> {
     let sequential_early = {
         #[cfg(feature = "parallel")]
         {
-            lower > 0 && !crate::parallel::use_parallel()
+            lower != Some(0) && !crate::parallel::use_parallel()
         }
         #[cfg(not(feature = "parallel"))]
         {
-            lower > 0
+            lower != Some(0)
         }
     };
     run_portfolio::<HYBRID>(problem, options, lower, sequential_early)
@@ -95,7 +100,7 @@ fn solve_portfolio<const HYBRID: bool>(
 fn run_portfolio<const HYBRID: bool>(
     problem: &ThreeDProblem,
     options: &ThreeDOptions,
-    lower: u64,
+    lower: Option<u64>,
     sequential_early: bool,
 ) -> Result<ThreeDSolution> {
     use Constructor::{Layers, Ordinary};
@@ -123,12 +128,35 @@ fn run_portfolio<const HYBRID: bool>(
         ];
         if options.multistart_runs > 0 { all } else { &all[..6] }
     };
+    // None defers the single-stock bound. Some(0) requests the full
+    // portfolio, including for mixed stock where volumes differ.
+    let first = (lower != Some(0)).then(|| candidates[0].run(problem, options, None));
+    let lower = lower.unwrap_or_else(|| {
+        let bin = &problem.bins[0];
+        let complete = match &first {
+            Some(Ok(Some(s))) if s.unplaced.is_empty() => Some(s),
+            _ => None,
+        };
+        if let Some(s) = complete
+            && s.total_waste_volume < volume_u64(bin.width, bin.height, bin.depth)
+        {
+            // Optimality.waste_below_capacity. Equality would allow one
+            // fewer bin. A partial packing cannot certify the full order.
+            return s.bin_count as u64;
+        }
+        let lower = super::conditional::lower_bound(problem);
+        if lower >= 3 || complete.is_some_and(|s| s.bin_count as u64 == lower) {
+            lower
+        } else {
+            lower.max(super::bounds::separation_bound(problem))
+        }
+    });
     // With one stock type, a complete packing at the bound also settles
     // waste and cost. Keep the original first winner even on exact ties.
     // Compute the stronger bound at most once. If the first constructor
     // leaves items behind, defer it until we have a complete packing.
-    let mut stronger = None;
-    let mut certify = |s: &mut ThreeDSolution| {
+    let stronger = std::cell::OnceCell::new();
+    let certify = |s: &mut ThreeDSolution| {
         // The portfolio can certify only a complete packing against
         // an independent, positive count bound.
         if lower == 0 || !s.unplaced.is_empty() {
@@ -137,8 +165,7 @@ fn run_portfolio<const HYBRID: bool>(
         }
         let count = s.bin_count as u64;
         let bound = if HYBRID && count > lower {
-            *stronger
-                .get_or_insert_with(|| super::hybrid::strengthen::<true>(problem, lower, count))
+            *stronger.get_or_init(|| super::hybrid::strengthen::<true>(problem, lower, count))
         } else {
             lower
         };
@@ -149,9 +176,9 @@ fn run_portfolio<const HYBRID: bool>(
     let mut best = None;
     let mut last_error = None;
     let mut remaining = candidates;
-    if lower > 0 {
+    if let Some(first) = first {
         remaining = &candidates[1..];
-        match candidates[0].run(problem, options, None) {
+        match first {
             Ok(Some(mut s)) => {
                 certify(&mut s);
                 if s.exact {
@@ -197,6 +224,19 @@ fn run_portfolio<const HYBRID: bool>(
             return Ok(s);
         }
         best = Some(s);
+    }
+    // Only a complete one-bin witness can win this pass. Sections need
+    // not admit through-cuts, and an exhausted search changes no bound.
+    if stronger.get().copied().unwrap_or(lower) == 1
+        && !options.guillotine_required
+        && let Some(mut s) = super::sections::candidate(problem)
+    {
+        certify(&mut s);
+        s.metrics.notes.push(format!(
+            "auto: tried {} algorithms, section_sweep reached the bin count bound 1",
+            tried - remaining.len() + 1
+        ));
+        return Ok(s);
     }
     // When running sequentially on a single-stock order (`lower > 0`), any complete
     // packing that hits the proven bound also fixes total_waste_volume and total_cost,
@@ -427,8 +467,8 @@ mod tests {
                         ThreeDOptions { guillotine_required, seed: Some(42), ..Default::default() };
                     let lower = super::super::conditional::lower_bound(&p);
                     assert!(lower > 0);
-                    let serial = run_portfolio::<true>(&p, &opts, lower, true).expect("early exit");
-                    let full = run_portfolio::<true>(&p, &opts, lower, false).expect("full");
+                    let serial = run_portfolio::<true>(&p, &opts, None, true).expect("early exit");
+                    let full = run_portfolio::<true>(&p, &opts, None, false).expect("full");
                     assert_eq!(serial.bin_count, full.bin_count);
                     assert_eq!(serial.total_waste_volume, full.total_waste_volume);
                     assert_eq!(serial.exact, full.exact);
@@ -627,7 +667,7 @@ mod tests {
         p.demands[0].quantity = 9;
         let options = ThreeDOptions { multistart_runs: 2, ..Default::default() };
         for serial in [true, false] {
-            let err = run_portfolio::<true>(&p, &options, 2, serial)
+            let err = run_portfolio::<true>(&p, &options, Some(2), serial)
                 .expect_err("every construction must open two bins");
             assert!(err.to_string().contains("total 3D bin cost"), "{err}");
         }
@@ -661,7 +701,7 @@ mod tests {
             })
             .collect();
         let opts = ThreeDOptions { multistart_runs: 0, ..Default::default() };
-        let s = run_portfolio::<false>(&p, &opts, 0, false).expect("unbounded portfolio");
+        let s = run_portfolio::<false>(&p, &opts, Some(0), false).expect("unbounded portfolio");
         assert_eq!(s.algorithm, "face_blocks");
         assert_eq!((s.bin_count, s.total_waste_volume), (2, 0));
         assert!(!s.exact);

@@ -27,6 +27,7 @@ mod model;
 mod multi_start;
 pub mod optimization;
 pub(crate) mod patterns;
+mod sections;
 mod slabs;
 mod sorted;
 mod spaces;

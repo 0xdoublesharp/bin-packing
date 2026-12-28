@@ -1,16 +1,153 @@
-//! A fixed, constructive set of one-sheet optima. No solver selects the instances.
-//! Quality: `cargo test -p bin-packing --test packing_challenges auto_one_sheet_challenges -- --ignored --nocapture`.
-//! Timing: `RAYON_NUM_THREADS=1 cargo test --release -p bin-packing --test packing_challenges auto_one_sheet_timing -- --ignored --nocapture`.
+//! Fixed, constructive one-sheet and one-bin optima. No solver selects the instances.
+//! For the quality and timing reports, use
+//! `RAYON_NUM_THREADS=1 cargo test --release -p bin-packing --test packing_challenges auto_one_ -- --ignored --test-threads=1 --nocapture`.
 #![cfg(feature = "two-d")]
 
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "three-d")]
+use bin_packing::three_d::{ThreeDOptions, ThreeDProblem, solve_3d};
 use bin_packing::two_d::adaptive::{AdaptiveOptions2D, solve_2d_adaptive};
 use bin_packing::two_d::{Placement2D, RectDemand2D, Sheet2D, TwoDOptions, TwoDProblem, solve_2d};
 
 #[path = "support/packing_inputs.rs"]
 mod packing_inputs;
 use packing_inputs::{FAMILIES, PER_FAMILY, verified_problem, verify};
+
+#[cfg(feature = "three-d")]
+#[path = "support/box_inputs.rs"]
+mod box_inputs;
+
+#[cfg(feature = "three-d")]
+fn checked_boxes(problem: &ThreeDProblem) -> (usize, Duration) {
+    let input = problem.clone();
+    let options = ThreeDOptions { seed: Some(13), ..Default::default() };
+    let start = Instant::now();
+    let output = solve_3d(input, options);
+    let elapsed = start.elapsed();
+    let solution = output.expect("valid challenge");
+    assert!(solution.unplaced.is_empty());
+    assert_eq!(solution.bin_count, solution.layouts.len());
+    assert_eq!(solution.exact, solution.bin_count == 1);
+    assert_eq!(solution.lower_bound, Some(1.0));
+    box_inputs::verify(problem, solution.layouts.iter().map(|l| l.placements.as_slice()), false);
+    let b = &problem.bins[0];
+    let mut waste = 0;
+    for l in &solution.layouts {
+        assert_eq!(l.bin_name, b.name);
+        assert_eq!((l.width, l.height, l.depth), (b.width, b.height, b.depth));
+        assert_eq!(l.cost, b.cost);
+        let used: u64 = l
+            .placements
+            .iter()
+            .map(|p| u64::from(p.width) * u64::from(p.height) * u64::from(p.depth))
+            .sum();
+        assert_eq!(l.used_volume, used);
+        assert_eq!(l.waste_volume, u64::from(b.width * b.height * b.depth) - used);
+        waste += l.waste_volume;
+    }
+    assert_eq!(solution.total_waste_volume, waste);
+    assert_eq!(solution.total_cost, solution.bin_count as f64 * b.cost);
+    (solution.bin_count, elapsed)
+}
+
+#[cfg(feature = "three-d")]
+#[test]
+fn auto_recovers_every_one_bin_optimum() {
+    for id in 0..box_inputs::PER_FAMILY * box_inputs::FAMILIES.len() as u32 {
+        assert_eq!(checked_boxes(&box_inputs::verified_problem(id)).0, 1, "case {id}");
+    }
+}
+
+#[cfg(feature = "three-d")]
+#[test]
+fn one_bin_recovery_handles_rotated_axes_and_exact_inventory() {
+    use bin_packing::three_d::RotationMask3D;
+
+    for id in [42, 99, 106, 126, 147, 159] {
+        let mut p = box_inputs::verified_problem(id);
+        p.bins[0].quantity = Some(1);
+        for _ in 0..2 {
+            let b = &mut p.bins[0];
+            (b.width, b.height, b.depth) = (b.height, b.depth, b.width);
+            // Rotate the physical stock and every permitted orientation
+            // together. The source dimensions and labels stay fixed.
+            for d in &mut p.demands {
+                let mut rotated = RotationMask3D::NONE;
+                for r in d.allowed_rotations.iter() {
+                    let (x, y, z) = r.apply(1, 2, 3);
+                    let next = RotationMask3D::ALL
+                        .iter()
+                        .find(|s| s.apply(1, 2, 3) == (y, z, x))
+                        .expect("cyclic permutation");
+                    rotated = rotated.union(RotationMask3D::from_rotation(next));
+                }
+                d.allowed_rotations = rotated;
+            }
+            let result = solve_3d(p.clone(), Default::default()).expect("rotated packing");
+            assert!(result.exact && result.unplaced.is_empty(), "case {id}");
+            assert_eq!(result.bin_count, 1);
+            assert_eq!(result.bin_requirements[0].required_quantity, 1);
+            if result.algorithm == "section_sweep" {
+                assert!(result.metrics.explored_states <= 3 * 2048);
+            }
+            box_inputs::verify(&p, result.layouts.iter().map(|l| l.placements.as_slice()), false);
+        }
+    }
+}
+
+#[cfg(feature = "three-d")]
+#[test]
+#[ignore = "run explicitly to compare Auto packing quality across revisions"]
+fn auto_one_bin_challenges() {
+    use box_inputs::{FAMILIES, PER_FAMILY, verified_problem};
+    for (family, label) in FAMILIES.iter().enumerate() {
+        let mut misses = Vec::new();
+        let mut bins = 0;
+        for seed in 0..PER_FAMILY {
+            let id = family as u32 * PER_FAMILY + seed;
+            let count = checked_boxes(&verified_problem(id)).0;
+            bins += count;
+            if count > 1 {
+                misses.push(id);
+            }
+        }
+        let hits = PER_FAMILY as usize - misses.len();
+        eprintln!("{label}: {hits}/{PER_FAMILY} optima, {bins} bins, misses {misses:?}");
+    }
+}
+
+#[cfg(feature = "three-d")]
+#[test]
+#[ignore = "run explicitly in release mode with RAYON_NUM_THREADS=1 on an idle host"]
+fn auto_one_bin_timing() {
+    use box_inputs::{FAMILIES, PER_FAMILY, verified_problem};
+    assert_eq!(std::env::var("RAYON_NUM_THREADS").as_deref(), Ok("1"));
+    let inputs = (0..PER_FAMILY * FAMILIES.len() as u32).map(verified_problem).collect::<Vec<_>>();
+    const RUNS: usize = 5;
+    let mut samples = [[Duration::ZERO; RUNS]; FAMILIES.len() + 1];
+    let mut reference = vec![0; inputs.len()];
+    for pass in 0..=RUNS {
+        for seed in 0..PER_FAMILY as usize {
+            for offset in 0..FAMILIES.len() {
+                let family = (seed + pass + offset) % FAMILIES.len();
+                let index = family * PER_FAMILY as usize + seed;
+                let (count, elapsed) = checked_boxes(&inputs[index]);
+                if pass == 0 {
+                    reference[index] = count;
+                } else {
+                    assert_eq!(count, reference[index], "bin count changed for {index}");
+                    samples[family][pass - 1] += elapsed;
+                    samples[FAMILIES.len()][pass - 1] += elapsed;
+                }
+            }
+        }
+    }
+    for (mut series, label) in samples.into_iter().zip(FAMILIES.into_iter().chain(["all 160"])) {
+        series.sort_unstable();
+        eprintln!("{label}: median {:?} ({RUNS} passes)", series[RUNS / 2]);
+    }
+}
 
 #[test]
 fn every_challenge_has_a_one_sheet_witness() {

@@ -87,7 +87,7 @@ fn check(p: &ThreeDProblem, s: &ThreeDSolution) {
 fn original(p: &ThreeDProblem, opts: &ThreeDOptions) -> Result<ThreeDSolution> {
     match regular_grid(p)?.0 {
         Some(s) => Ok(s),
-        None => solve_portfolio::<false>(p, opts, 0),
+        None => solve_portfolio::<false>(p, opts, Some(0)),
     }
 }
 
@@ -104,7 +104,7 @@ fn volume_only(p: &ThreeDProblem, opts: &ThreeDOptions) -> Result<ThreeDSolution
     if let Some(s) = crate::three_d::slabs::mixed_slabs(p, lower)? {
         return Ok(s);
     }
-    solve_portfolio::<false>(p, opts, lower)
+    solve_portfolio::<false>(p, opts, Some(lower))
 }
 
 // Auto immediately before adding the product family. The candidate list,
@@ -118,7 +118,7 @@ fn conditional_only(p: &ThreeDProblem, opts: &ThreeDOptions) -> Result<ThreeDSol
     if let Some(s) = crate::three_d::slabs::mixed_slabs(p, lower)? {
         return Ok(s);
     }
-    solve_portfolio::<false>(p, opts, lower)
+    solve_portfolio::<false>(p, opts, Some(lower))
 }
 
 // Independent denominators k*C. Recompute every triple and rotation,
@@ -473,6 +473,45 @@ fn hybrid_comparison() {
         samples.sort_unstable();
     }
     eprintln!("identical layouts bins={bins} proofs={total:?} medians={:?}", batch.map(|t| t[3]));
+}
+
+#[test]
+#[ignore = "measure Auto with one Rayon worker"]
+fn auto_volume_timing() {
+    assert_eq!(std::env::var("RAYON_NUM_THREADS").as_deref(), Ok("1"));
+    let opts =
+        ThreeDOptions { seed: Some(13), branch_and_bound_node_limit: 2000, ..Default::default() };
+    let mut total = [Duration::ZERO; 5];
+    for (label, inputs, _) in batches() {
+        let mut results = Vec::new();
+        let mut times = [Duration::ZERO; 5];
+        for pass in 0..=5 {
+            for (i, p) in inputs.iter().enumerate() {
+                let start = Instant::now();
+                let s = solve_auto(p, &opts).expect("Auto");
+                let time = start.elapsed();
+                check(p, &s);
+                let result = (s.bin_count, s.exact);
+                if pass == 0 {
+                    results.push(result);
+                } else {
+                    assert_eq!(result, results[i]);
+                    times[pass - 1] += time;
+                    total[pass - 1] += time;
+                }
+            }
+        }
+        times.sort_unstable();
+        let bins = results.iter().map(|r| r.0).sum::<usize>();
+        let proofs = results.iter().filter(|r| r.1).count();
+        eprintln!(
+            "{label}: {bins} bins, {proofs}/{} certified, median {:?}",
+            inputs.len(),
+            times[2]
+        );
+    }
+    total.sort_unstable();
+    eprintln!("all 270: median {:?}", total[2]);
 }
 
 #[test]

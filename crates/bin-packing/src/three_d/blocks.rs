@@ -1849,37 +1849,18 @@ pub(super) fn candidate(
 }
 
 #[cfg(test)]
+use super::{Bin3D, BoxDemand3D};
+#[cfg(test)]
+#[path = "../../tests/support/box_partitions.rs"]
+mod box_partitions;
+
+#[cfg(test)]
 mod tests {
+    use super::box_partitions::problem;
     use super::*;
     use crate::three_d::{
-        Bin3D, BoxDemand3D, auto::solve_auto, common::placements_overlap,
-        extreme_points::solve_extreme_points,
+        auto::solve_auto, common::placements_overlap, extreme_points::solve_extreme_points,
     };
-
-    fn problem(sizes: &[[u32; 3]]) -> ThreeDProblem {
-        ThreeDProblem {
-            bins: vec![Bin3D {
-                name: "stock".into(),
-                width: 10,
-                height: 10,
-                depth: 9,
-                quantity: None,
-                cost: 1.0,
-            }],
-            demands: sizes
-                .iter()
-                .enumerate()
-                .map(|(i, &[width, height, depth])| BoxDemand3D {
-                    name: i.to_string(),
-                    width,
-                    height,
-                    depth,
-                    allowed_rotations: RotationMask3D::XYZ,
-                    quantity: 1,
-                })
-                .collect(),
-        }
-    }
 
     fn verify_layout(p: &ThreeDProblem, s: &ThreeDSolution) {
         assert!(s.unplaced.is_empty());
@@ -1974,44 +1955,25 @@ mod tests {
 
     #[test]
     fn recovery_preserves_planted_partitions_and_rotation_masks() {
-        use crate::three_d::spaces;
-        use rand::{Rng, SeedableRng, rngs::SmallRng};
+        use crate::three_d::{solve_3d, spaces};
 
-        let mut rng = SmallRng::seed_from_u64(0x534c_4142);
         let mut recovered = 0;
-        for case in 0..32 {
-            // Split one or two bins, permute the source axes, and sometimes
-            // remove a leaf. The original partition witnesses feasibility.
-            let bins = 1 + case % 2;
-            let mut leaves = vec![[10, 10, 9]; bins];
-            while leaves.len() < 9 + case % 9 {
-                let i = rng.next_u32() as usize % leaves.len();
-                let axis = rng.next_u32() as usize % 3;
-                let span = leaves[i][axis];
-                if span < 2 {
-                    continue;
-                }
-                let mut right = leaves[i];
-                leaves[i][axis] = 1 + rng.next_u32() % (span - 1);
-                right[axis] -= leaves[i][axis];
-                leaves.push(right);
-            }
-            if case % 3 == 0 {
-                leaves.swap_remove(0);
-            }
-            let mut p = problem(&leaves);
-            p.bins[0].quantity = Some(bins);
-            for d in &mut p.demands {
-                let rot = ALL_ROTATIONS[rng.next_u32() as usize % 6];
-                (d.width, d.height, d.depth) = inv(rot).apply(d.width, d.height, d.depth);
-                d.allowed_rotations = if case % 4 < 2 {
-                    RotationMask3D::ALL
-                } else {
-                    RotationMask3D::from_bits((1 << rot.bit()) | 1)
-                };
-            }
-            let options =
-                ThreeDOptions { guillotine_required: case % 3 == 1, ..Default::default() };
+        for (case, (mut p, options, bins)) in box_partitions::planted().enumerate() {
+            let stock = &p.bins[0];
+            let capacity = volume_u64(stock.width, stock.height, stock.depth);
+            let required: u64 = p
+                .demands
+                .iter()
+                .map(|d| volume_u64(d.width, d.height, d.depth) * d.quantity as u64)
+                .sum();
+            assert_eq!(required.div_ceil(capacity), bins as u64, "case {case}");
+            let result = solve_3d(p.clone(), options.clone()).expect("Auto partition");
+            verify_layout(&p, &result);
+            assert_eq!(result.bin_count, bins, "case {case}");
+            assert!(result.exact, "case {case}");
+            assert_eq!(result.lower_bound, Some(bins as f64), "case {case}");
+            assert!(!options.guillotine_required || result.guillotine, "case {case}");
+
             if let Some(s) = candidate(&p, &options, None) {
                 verify_layout(&p, &s);
                 assert!(s.bin_count <= bins && s.unplaced.is_empty());

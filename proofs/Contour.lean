@@ -122,6 +122,57 @@ theorem mask_covers (sides : α → Nat × Nat) (use : α → Nat) (xs : List α
     extend_mask sides use xs ok (m := 1#128) (start := 0) (by decide)
       (mode := mode) (by simpa only [Nat.zero_add] using limit)
 
+/-! The 3D section sweep may have more than two choices per box.
+Use the same old mask for every rotation, including when projecting
+the footprint area instead of an edge. -/
+def sectionStep (m : Mask) (sizes : List Nat) : Mask :=
+  sizes.foldr (fun size acc => acc ||| m.rotateLeft size) m
+
+private theorem section_bit {m : Mask} {total n : Nat} {sizes : List Nat}
+    (bit : m.getLsbD (total % 128) = true) (ok : n = 0 ∨ n ∈ sizes) :
+    (sectionStep m sizes).getLsbD ((total + n) % 128) = true := by
+  induction sizes with
+  | nil =>
+    have : n = 0 := by simpa using ok
+    simpa [sectionStep, this] using bit
+  | cons a sizes ih =>
+    simp only [sectionStep, List.foldr_cons, BitVec.getLsbD_or, Bool.or_eq_true]
+    rcases ok with h | h
+    · exact Or.inl (ih (Or.inl h))
+    · rcases List.mem_cons.mp h with rfl | h
+      · exact Or.inr ((shifted m total n).trans bit)
+      · exact Or.inl (ih (Or.inr h))
+
+theorem section_projection (sizes : α → List Nat) (use : α → Nat) (rows : List α)
+    (allowed : ∀ p ∈ rows, use p = 0 ∨ use p ∈ sizes p) :
+    ((rows.map sizes).foldl sectionStep 1#128).getLsbD ((rows.map use).sum % 128) = true := by
+  suffices general : ∀ (xs : List α) (m : Mask) (start : Nat),
+      (∀ p ∈ xs, use p = 0 ∨ use p ∈ sizes p) → m.getLsbD (start % 128) = true →
+      ((xs.map sizes).foldl sectionStep m).getLsbD ((start + (xs.map use).sum) % 128) = true by
+    simpa using general rows 1#128 0 allowed (by decide)
+  intro xs
+  induction xs with
+  | nil => exact fun _ _ _ bit => bit
+  | cons p xs ih =>
+    intro m start ok bit
+    simp only [List.map_cons, List.sum_cons, List.foldl_cons, ← Nat.add_assoc]
+    exact ih _ _ (fun q h => ok q (List.mem_cons_of_mem _ h))
+      (section_bit bit (ok p (List.mem_cons_self ..)))
+
+/-- For a section of equal-length free rays, each with an attainable
+occupied length, the minimum total unused volume scales with its area. -/
+theorem section_waste {mask : Mask} {length : Nat} (rays : List Nat)
+    (ok : ∀ n ∈ rays, n ≤ length ∧ mask.getLsbD (n % 128) = true) :
+    rays.length * deficit mask length ≤ (rays.map (length - ·)).sum := by
+  induction rays with
+  | nil => simp
+  | cons n rays ih =>
+    obtain ⟨fit, bit⟩ := ok n (List.mem_cons_self ..)
+    have one := deficit_le bit fit
+    have tail := ih (fun m h => ok m (List.mem_cons_of_mem _ h))
+    rw [List.length_cons, Nat.succ_mul, List.map_cons, List.sum_cons]
+    omega
+
 /-- Half-open integer rectangle, used both for placed tiles and for bands
 of consecutive equal-length free segments in a scan. -/
 structure Rect where

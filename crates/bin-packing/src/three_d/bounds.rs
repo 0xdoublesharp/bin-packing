@@ -16,6 +16,66 @@
 
 use super::model::ThreeDProblem;
 
+/// Incompatible pairs require distinct bins, and three mutually
+/// incompatible copies require three bins. Coordinate-wise minima cover
+/// *all* fitting rotations, even when no one rotation realizes all three
+/// minima (Bounds.incompatible_of_minima and Bounds.three_box_count).
+pub(super) fn separation_bound(problem: &ThreeDProblem) -> u64 {
+    const MAX: usize = 16;
+    let [bin] = problem.bins.as_slice() else { return 0 };
+    if problem.demands.len() > MAX {
+        return 0;
+    }
+    let cap = [bin.width, bin.height, bin.depth];
+    let mut sizes = [[0; 3]; MAX];
+    let mut n = 0;
+    let mut fixed = true;
+    for d in &problem.demands {
+        if d.quantity > MAX - n {
+            return 0;
+        }
+        let mut choices = super::conditional::fitting(bin, d);
+        let Some(mut size) = choices.next() else { return 0 };
+        for other in choices {
+            fixed &= other == size;
+            for i in 0..3 {
+                size[i] = size[i].min(other[i]);
+            }
+        }
+        sizes[n..n + d.quantity].fill(size);
+        n += d.quantity;
+    }
+    let mut prior = [0u16; MAX];
+    let mut bound = 0;
+    let mut axes = 0u8;
+    for i in 0..n {
+        let mut mask = 0;
+        for j in 0..i {
+            let pair = (0..3)
+                .fold(0u8, |bits, k| bits | (u8::from(sizes[i][k] + sizes[j][k] <= cap[k]) << k));
+            if pair == 0 {
+                // An earlier common neighbor closes an incompatible triple.
+                if prior[j] & mask != 0 {
+                    return 3;
+                }
+                mask |= 1 << j;
+                bound = 2;
+            }
+            axes |= pair;
+        }
+        prior[i] = mask;
+    }
+    // If every pair can separate only on the same axis, the three
+    // intervals must fit together. Use the actual forced extents here.
+    if bound == 0 && n == 3 && fixed && axes.is_power_of_two() {
+        let k = axes.trailing_zeros() as usize;
+        if sizes[0][k] + sizes[1][k] + sizes[2][k] > cap[k] {
+            return 2;
+        }
+    }
+    bound
+}
+
 /// Maximum of the conditional bound and at most 9^3 floor-scale bounds.
 /// O(9^3 * demand types)
 /// work, independent of demand quantity. Caller must have checked the exact
@@ -72,34 +132,16 @@ fn axis_scales(extent: u32) -> Vec<u32> {
 }
 
 #[cfg(test)]
+use crate::three_d::{Bin3D, BoxDemand3D, RotationMask3D};
+#[cfg(test)]
+#[path = "../../tests/support/box_triples.rs"]
+mod box_triples;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::three_d::{Bin3D, BoxDemand3D, RotationMask3D};
 
-    fn problem(shapes: &[(u32, u32, u32)]) -> ThreeDProblem {
-        ThreeDProblem {
-            bins: vec![Bin3D {
-                name: "B".into(),
-                width: 3,
-                height: 3,
-                depth: 2,
-                cost: 1.0,
-                quantity: None,
-            }],
-            demands: shapes
-                .iter()
-                .enumerate()
-                .map(|(i, &(width, height, depth))| BoxDemand3D {
-                    name: i.to_string(),
-                    width,
-                    height,
-                    depth,
-                    quantity: 1,
-                    allowed_rotations: RotationMask3D::XYZ,
-                })
-                .collect(),
-        }
-    }
+    use super::box_triples::problem;
 
     /// Independent unit-cell occupancy oracle. Enumerates every integer
     /// placement and bin assignment. Integral box sizes admit integral
@@ -161,19 +203,39 @@ mod tests {
     }
 
     #[test]
-    fn bounds_never_exceed_brute_force_optima_for_all_tiny_triples() {
-        let shapes: Vec<_> = (1..=3)
-            .flat_map(|w| (1..=3).flat_map(move |h| (1..=2).map(move |d| (w, h, d))))
-            .collect();
-        for (i, &a) in shapes.iter().enumerate() {
-            for (j, &b) in shapes.iter().enumerate().skip(i) {
-                for &c in shapes.iter().skip(j) {
-                    let instance = [a, b, c];
-                    let bound = geometric_lower_bound(&problem(&instance));
-                    assert!(bound <= brute_force_count(&instance) as u64, "{instance:?}: {bound}");
-                }
+    fn auto_certifies_the_brute_force_optimum_for_all_tiny_triples() {
+        for (instance, input) in box_triples::instances() {
+            let optimum = brute_force_count(&instance);
+            for bound in [geometric_lower_bound(&input), separation_bound(&input)] {
+                assert!(bound <= optimum as u64, "{instance:?}: {bound}");
             }
+            let s = crate::three_d::solve_3d(input, Default::default()).expect("tiny triple");
+            assert!(s.exact && s.unplaced.is_empty(), "{instance:?}");
+            assert_eq!(s.bin_count, optimum, "{instance:?}");
+            assert_eq!(s.lower_bound, Some(optimum as f64), "{instance:?}");
         }
+    }
+
+    #[test]
+    fn incompatible_rotatable_copies_can_be_part_of_a_larger_order() {
+        let mut input = problem(&[(1, 1, 1), (3, 2, 2), (2, 2, 2)]);
+        input.demands[1].allowed_rotations = RotationMask3D::ALL;
+        input.demands[1].quantity = 2;
+        assert_eq!(separation_bound(&input), 3);
+        input.demands[1].quantity = 1;
+        assert_eq!(separation_bound(&input), 2);
+        input.demands[1].quantity = 16;
+        assert_eq!(separation_bound(&input), 0);
+    }
+
+    #[test]
+    fn a_choice_of_extents_cannot_be_treated_as_a_forced_axis() {
+        let mut input = problem(&[(2, 2, 1), (2, 2, 1), (2, 2, 1)]);
+        assert_eq!(separation_bound(&input), 2);
+        input.demands[2].allowed_rotations = RotationMask3D::ALL;
+        assert_eq!(separation_bound(&input), 0);
+        let result = crate::three_d::solve_3d(input, Default::default()).expect("rotated");
+        assert!(result.exact && result.bin_count == 1);
     }
 
     #[test]
