@@ -1007,6 +1007,33 @@ mod tests {
     }
 
     #[test]
+    fn first_fit_matches_a_scan_after_each_room_update() {
+        // Cross power-of-two boundaries, including an empty inventory.
+        for capacity in 0..=33 {
+            let mut rooms = vec![0; capacity];
+            let mut index = RoomIndex::new(PlacementStrategy::FirstFit, capacity);
+            assert_eq!(index.take(1, ()), None);
+
+            // Lower tied leaves in opening order. The leftmost fit moves
+            // even when a sibling keeps the parent's maximum unchanged.
+            for free in [u32::MAX, 5, 1, 0] {
+                for slot in 0..capacity {
+                    rooms[slot] = free;
+                    index.update(slot, free, (), 1);
+                    for length in [1, 2, 5, 6, u32::MAX] {
+                        let expected = rooms.iter().position(|&room| room >= length);
+                        assert_eq!(
+                            index.clone().take(length, ()),
+                            expected,
+                            "{capacity} bars, bar {slot} has {free} left, cut {length}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn single_stock_paths_keep_scan_order_and_shortages() {
         let mut p = problem();
         p.stock[0].trim = 4;
