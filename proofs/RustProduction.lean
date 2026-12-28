@@ -1,4 +1,5 @@
 import GeneratedRustProduction
+import ScaleLoad
 
 set_option warningAsError true
 
@@ -73,6 +74,47 @@ theorem area_u64_checked_refines (width height : BitVec 32) :
 theorem area_u64_optimized_refines (width height : BitVec 32) :
     area_u64_optimized width height = some (width.toNat * height.toNat) := by
   simp [area_u64_optimized, Nat.mod_eq_of_lt (widened_product width height)]
+
+theorem scale_load_limit_refines (w h copies : BitVec 32) :
+    scale_load_limit_checked w h copies = some (ScaleLoad.limit w.toNat h.toNat copies.toNat) ∧
+    scale_load_limit_optimized w h copies = some (ScaleLoad.limit w.toNat h.toNat copies.toNat) := by
+  have side (x : BitVec 32) := Nat.mul_le_mul_left 6 (Nat.le_of_lt x.isLt)
+  have axis (x : BitVec 32) : 6 * x.toNat < 2^128 :=
+    Nat.lt_of_le_of_lt (side x) (by decide)
+  have area : 6 * w.toNat * (6 * h.toNat) < 2^128 :=
+    Nat.lt_of_le_of_lt (Nat.mul_le_mul (side w) (side h)) (by decide)
+  have total := ScaleLoad.limit_fits w h copies
+  unfold ScaleLoad.limit at total ⊢
+  simp [scale_load_limit_checked, scale_load_limit_optimized,
+    Nat.not_le_of_lt (axis w), Nat.not_le_of_lt (axis h), Nat.not_le_of_lt area,
+    Nat.not_le_of_lt total, Nat.mod_eq_of_lt (axis w), Nat.mod_eq_of_lt (axis h),
+    Nat.mod_eq_of_lt area, Nat.mod_eq_of_lt total]
+
+theorem add_charge_u32_refines (n x y u v : BitVec 32)
+    (first : x.toNat * y.toNat < 2^32) (second : u.toNat * v.toNat < 2^32)
+    (total : n.toNat + ScaleLoad.charge x.toNat y.toNat u.toNat v.toNat < 2^32) :
+    add_charge_u32_checked n x y u v =
+      some (n.toNat + ScaleLoad.charge x.toNat y.toNat u.toNat v.toNat) ∧
+    add_charge_u32_optimized n x y u v =
+      some (n.toNat + ScaleLoad.charge x.toNat y.toNat u.toNat v.toNat) := by
+  by_cases le : x.toNat * y.toNat ≤ u.toNat * v.toNat <;>
+    simp only [ScaleLoad.charge, Nat.min_def, le, ite_true, ite_false] at total ⊢ <;>
+    simp [add_charge_u32_checked, add_charge_u32_optimized, le, Nat.not_le_of_lt first,
+      Nat.not_le_of_lt second, Nat.mod_eq_of_lt first, Nat.mod_eq_of_lt second,
+      Nat.mod_eq_of_lt total, Nat.not_le_of_lt total]
+
+theorem add_charge_u64_refines (n x y u v : BitVec 64)
+    (first : x.toNat * y.toNat < 2^64) (second : u.toNat * v.toNat < 2^64)
+    (total : n.toNat + ScaleLoad.charge x.toNat y.toNat u.toNat v.toNat < 2^64) :
+    add_charge_u64_checked n x y u v =
+      some (n.toNat + ScaleLoad.charge x.toNat y.toNat u.toNat v.toNat) ∧
+    add_charge_u64_optimized n x y u v =
+      some (n.toNat + ScaleLoad.charge x.toNat y.toNat u.toNat v.toNat) := by
+  by_cases le : x.toNat * y.toNat ≤ u.toNat * v.toNat <;>
+    simp only [ScaleLoad.charge, Nat.min_def, le, ite_true, ite_false] at total ⊢ <;>
+    simp [add_charge_u64_checked, add_charge_u64_optimized, le, Nat.not_le_of_lt first,
+      Nat.not_le_of_lt second, Nat.mod_eq_of_lt first, Nat.mod_eq_of_lt second,
+      Nat.mod_eq_of_lt total, Nat.not_le_of_lt total]
 
 theorem scale_threshold_checked_refines (length threshold capacity : BitVec 32)
     (h : threshold.toNat ≤ capacity.toNat) :

@@ -8,6 +8,7 @@ use super::{ItemInstance2D, TwoDProblem, model::effective_bounds};
 use crate::Result;
 
 mod lift;
+mod loads;
 mod pricing;
 
 /// Return a lower bound on the number of sheets needed to place every part.
@@ -213,71 +214,13 @@ fn geometric_bound_with_guide(problem: &TwoDProblem) -> (usize, Vec<u64>, (AxisS
         .collect();
     let x_scales = enhanced_axis_scales(cap_w, &x_dims);
     let y_scales = enhanced_axis_scales(cap_h, &y_dims);
-    let nx = x_scales.len();
     let ny = y_scales.len();
     // All generated scales have positive capacity. Identity and threshold
     // preserve C, floor divisors are at most C, and FS gives k*C for k >= 1.
     let x_caps: Vec<u64> = x_scales.iter().map(|s| s.apply(cap_w, cap_w)).collect();
     let y_caps: Vec<u64> = y_scales.iter().map(|s| s.apply(cap_h, cap_h)).collect();
 
-    // Chunking bounds the scale-evaluation buffers independently of the
-    // demand count. The orientations and guide weights still use O(D) space.
-    const CHUNK: usize = 256;
-    let mut loads = vec![0u128; nx * ny];
-    let mut x_buf = vec![[0u64; 2]; nx * CHUNK];
-    let mut y_buf = vec![[0u64; 2]; ny * CHUNK];
-    for chunk in demands.chunks(CHUNK) {
-        let m = chunk.len();
-        let single = chunk.iter().all(|d| d.count == 1 && d.quantity == 1);
-        for (xi, &s) in x_scales.iter().enumerate() {
-            let row = &mut x_buf[xi * CHUNK..xi * CHUNK + m];
-            for (slot, d) in row.iter_mut().zip(chunk) {
-                let mut arr = [0u64; 2];
-                for (a, &(w, _)) in arr.iter_mut().zip(&d.dimensions[..d.count]) {
-                    *a = s.apply(w, cap_w);
-                }
-                *slot = arr;
-            }
-        }
-        for (yi, &s) in y_scales.iter().enumerate() {
-            let row = &mut y_buf[yi * CHUNK..yi * CHUNK + m];
-            for (slot, d) in row.iter_mut().zip(chunk) {
-                let mut arr = [0u64; 2];
-                for (a, &(_, h)) in arr.iter_mut().zip(&d.dimensions[..d.count]) {
-                    *a = s.apply(h, cap_h);
-                }
-                *slot = arr;
-            }
-        }
-        for xi in 0..nx {
-            let vx = &x_buf[xi * CHUNK..xi * CHUNK + m];
-            for yi in 0..ny {
-                let vy = &y_buf[yi * CHUNK..yi * CHUNK + m];
-                let slot = &mut loads[xi * ny + yi];
-                // A scaled axis is at most 6 times a padded side (< 2^34).
-                // At most u32::MAX copies contribute, so every accumulated
-                // load fits in 100 bits. The fixed-orientation, one-copy
-                // case reduces to a dot product without per-item branches.
-                if single {
-                    *slot += vx
-                        .iter()
-                        .zip(vy)
-                        .map(|(x, y)| u128::from(x[0]) * u128::from(y[0]))
-                        .sum::<u128>();
-                } else {
-                    for ((x, y), d) in vx.iter().zip(vy).zip(chunk) {
-                        let first = u128::from(x[0]) * u128::from(y[0]);
-                        let weight = if d.count == 2 {
-                            first.min(u128::from(x[1]) * u128::from(y[1]))
-                        } else {
-                            first
-                        };
-                        *slot += weight * d.quantity as u128;
-                    }
-                }
-            }
-        }
-    }
+    let loads = loads::table(&demands, (cap_w, &x_scales), (cap_h, &y_scales));
 
     let mut best_lb = 0usize;
     let mut best_ratio_num = 0u128;

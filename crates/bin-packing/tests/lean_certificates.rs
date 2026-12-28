@@ -46,6 +46,8 @@ use serde_json::{Value, json};
 
 #[path = "support/bar_benchmark.rs"]
 mod bar_benchmark;
+#[path = "support/sheet_benchmark.rs"]
+mod sheet_benchmark;
 
 fn certificate(
     dimension: &str,
@@ -534,6 +536,34 @@ fn linear_cases(cases: &mut Vec<Value>) {
 }
 
 fn sheet_cases(cases: &mut Vec<Value>) {
+    for (rows, area_bound) in [(16, 1), (32, 2), (64, 4)] {
+        for kerf in [0, 2] {
+            let problem = sheet_benchmark::sheet_order(rows, kerf);
+            for min_usable_side in [0, 4] {
+                let options = TwoDOptions {
+                    algorithm: TwoDAlgorithm::Auto,
+                    seed: Some(17),
+                    min_usable_side,
+                    ..Default::default()
+                };
+                let solution = solve_2d(problem.clone(), options).expect("benchmark panel order");
+                assert!(solution.unplaced.is_empty());
+                let tag = if kerf == 0 {
+                    assert_eq!(solution.sheet_count, area_bound);
+                    "optimal_2d"
+                } else {
+                    "2d"
+                };
+                cases.push(certificate(
+                    tag,
+                    format!("2D Auto benchmark, {rows} rows, kerf {kerf}, side {min_usable_side}"),
+                    &problem,
+                    &solution,
+                ));
+            }
+        }
+    }
+
     let mut panels = sheet_problem((29, 22), (1, 1), 1);
     panels.sheets[0].kerf = 1;
     panels.sheets[0].quantity = Some(3);
@@ -1891,6 +1921,21 @@ fn accounting_and_specialized_cases(cases: &mut Vec<Value>) {
 }
 
 fn bound_cases(cases: &mut Vec<Value>) {
+    // Check the public bound independently at each arithmetic width. Full
+    // sheets keep the expected count exact without expanding any copies.
+    for (side, copies) in [(1, u32::MAX / 36), (1, u32::MAX), (1 << 30, u32::MAX)] {
+        let mut order = sheet_problem((side, side), (side, side), copies as usize);
+        order.sheets[0].quantity = None;
+        let bound = lower_bound_2d(&order).expect("full sheets");
+        assert_eq!(bound, copies as usize);
+        cases.push(certificate(
+            "lower_bound_2d",
+            format!("2D full sheets, side {side}, copies {copies}"),
+            &order,
+            &bound,
+        ));
+    }
+
     let mut sheets = sheet_problem((10, 6), (6, 4), 2);
     for (name, width, height) in [("upright", 4, 6), ("short", 4, 3)] {
         sheets.demands.push(RectDemand2D {

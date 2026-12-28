@@ -10,6 +10,8 @@ use std::hint::black_box;
 
 #[path = "../tests/support/bar_benchmark.rs"]
 mod bar_benchmark;
+#[path = "../tests/support/sheet_benchmark.rs"]
+mod sheet_benchmark;
 
 fn benchmark_one_d(c: &mut Criterion) {
     let mut group = c.benchmark_group("solve_1d");
@@ -271,30 +273,10 @@ fn benchmark_two_d(c: &mut Criterion) {
         // (table-saw-scale) so regressions introduced by kerf enforcement
         // are visible against the historical record.
         for kerf in [0_u32, 2] {
+            let problem = sheet_benchmark::sheet_order(count, kerf);
             // Benchmark with min_usable_side = 0 (baseline) and min_usable_side = 4
             // so regressions introduced by drop-filtering are visible separately.
             for min_usable_side in [0_u32, 4] {
-                let problem = TwoDProblem {
-                    sheets: vec![Sheet2D {
-                        name: "sheet".to_string(),
-                        width: 120,
-                        height: 96,
-                        cost: 1.0,
-                        quantity: None,
-                        kerf,
-                        edge_kerf_relief: false,
-                    }],
-                    demands: (0..count)
-                        .map(|index| RectDemand2D {
-                            name: format!("panel_{index}"),
-                            width: 10 + ((index * 5) % 28) as u32,
-                            height: 8 + ((index * 11) % 20) as u32,
-                            quantity: 1 + (index % 2),
-                            can_rotate: index % 3 != 0,
-                        })
-                        .collect(),
-                };
-
                 let item_count = problem.demands.iter().map(|item| item.quantity).sum::<usize>();
                 group.throughput(Throughput::Elements(item_count as u64));
                 for algorithm in [

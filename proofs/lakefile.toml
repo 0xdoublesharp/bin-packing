@@ -9,6 +9,7 @@ roots = [
   "Optimality",
   "ExactLinear",
   "BarScan",
+  "ScaleLoad",
   "ExactGrid",
   "Loading",
   "Circles",

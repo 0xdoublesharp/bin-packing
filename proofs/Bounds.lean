@@ -137,6 +137,18 @@ theorem fs_preserves_chain (k C : Nat) : ChainPreserving C (applyFS k C) := by
     have exactDiv : (k + 1) * x % C = 0 := zero _ (List.mem_map_of_mem hx)
     simp [applyFS, exactDiv]
 
+/-- The 2D table uses the unnormalized FS scale with k at most six. -/
+theorem sheet_scale_bounds {x C k q t : Nat} (hx : x ≤ C) (hk : k ≤ 6) :
+    x ≤ 6 * C ∧ x / q ≤ 6 * C ∧ applyThreshold t C x ≤ 6 * C ∧ applyFS k C x ≤ 6 * C := by
+  have fs := fs_preserves_chain k C [x] (by simpa using hx)
+  rw [show applyFS k C C = k * C by simp [applyFS]] at fs
+  refine ⟨by omega, Nat.le_trans (Nat.div_le_self _ _) (by omega), ?_, ?_⟩
+  · unfold applyThreshold
+    split
+    · exact Nat.zero_le _
+    · split <;> omega
+  · exact Nat.le_trans (by simpa using fs) (Nat.mul_le_mul_right C hk)
+
 private def slots : List Nat := List.range' 1 8
 
 private def fsScales : List AxisScale := (0 :: slots).map AxisScale.feketeSchepers

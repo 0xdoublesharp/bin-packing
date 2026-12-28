@@ -535,6 +535,9 @@ def check(bindings):
                     ('area_u64', ('u32', 'u32'), 'u64'),
                     ('scale_threshold', ('u32',) * 3, 'u32'),
                     ('scale_floor', ('u32', 'u32'), 'u32'),
+                    ('scale_load_limit', ('u32',) * 3, 'u128'),
+                    ('add_charge_u32', ('u32',) * 5, 'u32'),
+                    ('add_charge_u64', ('u64',) * 5, 'u64'),
                 ):
                     specs.append(('GeneratedRustProduction', f'{source}_{suffix}', source,
                                   parameters, result))
@@ -551,7 +554,7 @@ def check(bindings):
                 modules[module].append(translate_mir(mir, name, source, parameters, result))
             mir_path.unlink()
         if not bindings:
-            for module in ('Packing', 'BarScan'):
+            for module in ('Packing', 'BarScan', 'ScaleLoad'):
                 subprocess.run([*lean, '-o', str(work / f'{module}.olean'), f'{module}.lean'],
                                cwd=PROOFS, env=env, check=True)
         for module, definitions in modules.items():
@@ -577,7 +580,7 @@ def main():
     if args.bindings:
         print('Lean checked Node and wasm32 safe integers and both payload-addition MIR profiles.')
     else:
-        print('Lean checked seven production Rust arithmetic predicates in dev and release MIR.')
+        print('Lean checked ten production Rust arithmetic predicates in dev and release MIR.')
     return 0
 
 
