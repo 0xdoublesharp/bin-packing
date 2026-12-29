@@ -6,8 +6,7 @@
 //! shared edge), so the accounting scans gaps between adjacent placements
 //! and measures the union of their cut bands on unused sheet material.
 
-use std::collections::BTreeMap;
-
+use super::geometry::CutAxis;
 use super::model::{Placement2D, Rect, Sheet2D, union_area};
 
 /// Total area lost to kerf lines on a single sheet.
@@ -24,44 +23,18 @@ use super::model::{Placement2D, Rect, Sheet2D, union_area};
 /// placements on the sheet. O(n log n) time and O(n) space to collect
 /// at most 2n cut bands and measure their union with the parts.
 pub(crate) fn kerf_area_for_layout(sheet: &Sheet2D, placements: &[Placement2D]) -> u64 {
-    let kerf = sheet.kerf;
-    if kerf == 0 || placements.len() < 2 {
+    if sheet.kerf == 0 || placements.len() < 2 {
         return 0;
     }
 
-    // For each edge coordinate, track the convex hull of spans on the
-    // perpendicular axis. A vertical band at x = gap_start..gap_start+kerf
-    // exists when some placement has its right edge at gap_start and some
-    // placement has its left edge at gap_start + kerf. Horizontal bands use
-    // bottom/top edges analogously.
-    let mut left_edges: BTreeMap<u32, SpanHull> = BTreeMap::new();
-    let mut right_edges: BTreeMap<u32, SpanHull> = BTreeMap::new();
-    let mut top_edges: BTreeMap<u32, SpanHull> = BTreeMap::new();
-    let mut bottom_edges: BTreeMap<u32, SpanHull> = BTreeMap::new();
-
-    for placement in placements {
-        let right = placement.x.saturating_add(placement.width).min(sheet.width);
-        let bottom = placement.y.saturating_add(placement.height).min(sheet.height);
-
-        include_span(&mut left_edges, placement.x, placement.y, bottom);
-        include_span(&mut right_edges, right, placement.y, bottom);
-        include_span(&mut top_edges, placement.y, placement.x, right);
-        include_span(&mut bottom_edges, bottom, placement.x, right);
-    }
-
-    let mut regions = Vec::new();
-    for (x, y, height) in bands(&right_edges, &left_edges, kerf) {
-        regions.push(Rect { x, y, width: kerf.min(sheet.width.saturating_sub(x)), height });
-    }
-    for (y, x, width) in bands(&bottom_edges, &top_edges, kerf) {
-        regions.push(Rect { x, y, width, height: kerf.min(sheet.height.saturating_sub(y)) });
-    }
+    let mut regions = cut_bands(sheet, placements);
     if regions.is_empty() {
         return 0;
     }
 
     // A convex hull can bridge a different part. Measuring |cuts ∪ parts|
     // minus the disjoint parts excludes these bridges as well as crossings.
+    regions.reserve(placements.len());
     let mut used = 0;
     for part in placements {
         let rect = Rect {
@@ -76,40 +49,80 @@ pub(crate) fn kerf_area_for_layout(sheet: &Sheet2D, placements: &[Placement2D]) 
     union_area(&regions).saturating_sub(used)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 struct SpanHull {
     lo: u32,
     hi: u32,
 }
 
-impl SpanHull {
-    fn include(&mut self, lo: u32, hi: u32) {
-        self.lo = self.lo.min(lo);
-        self.hi = self.hi.max(hi);
-    }
+struct Edge {
+    start: u32,
+    span: SpanHull,
+    after: bool,
 }
 
-fn include_span(edges: &mut BTreeMap<u32, SpanHull>, edge: u32, lo: u32, hi: u32) {
-    // Edge relief can put the entire part past one boundary. Ignore its
-    // empty clipped span on this axis. Its other span can still mark a
-    // cut that starts inside the sheet and runs out through that edge.
-    if lo >= hi {
-        return;
-    }
-    edges.entry(edge).and_modify(|span| span.include(lo, hi)).or_insert(SpanHull { lo, hi });
-}
+fn cut_bands(sheet: &Sheet2D, placements: &[Placement2D]) -> Vec<Rect> {
+    let mut edges = Vec::with_capacity(2 * placements.len());
+    let mut bands = Vec::new();
+    for axis in [CutAxis::Vertical, CutAxis::Horizontal] {
+        edges.clear();
+        for p in placements {
+            let right = p.x.saturating_add(p.width).min(sheet.width);
+            let bottom = p.y.saturating_add(p.height).min(sheet.height);
+            let (near, far, span) = match axis {
+                CutAxis::Vertical => (p.x, right, SpanHull { lo: p.y, hi: bottom }),
+                CutAxis::Horizontal => (p.y, bottom, SpanHull { lo: p.x, hi: right }),
+            };
+            // A part beyond a relieved edge can have an empty projection on
+            // one axis and still mark a cut on the other.
+            if span.lo >= span.hi {
+                continue;
+            }
+            // Key both sides by the start of the gap. Checked subtraction
+            // matches exactly the pairs where far + kerf fits and equals near.
+            edges.push(Edge { start: far, span, after: false });
+            if let Some(start) = near.checked_sub(sheet.kerf) {
+                edges.push(Edge { start, span, after: true });
+            }
+        }
 
-fn bands<'a>(
-    earlier_edges: &'a BTreeMap<u32, SpanHull>,
-    later_edges: &'a BTreeMap<u32, SpanHull>,
-    kerf: u32,
-) -> impl Iterator<Item = (u32, u32, u32)> + 'a {
-    earlier_edges.iter().filter_map(move |(&start, earlier)| {
-        let later = later_edges.get(&start.checked_add(kerf)?)?;
-        let lo = earlier.lo.max(later.lo);
-        let length = earlier.hi.min(later.hi).saturating_sub(lo);
-        (length > 0).then_some((start, lo, length))
-    })
+        edges.sort_unstable_by_key(|e| e.start);
+        for group in edges.chunk_by(|a, b| a.start == b.start) {
+            if group.len() < 2 {
+                continue;
+            }
+            // An absent side leaves its upper endpoint at zero, so the
+            // intersection is empty even for several edges on the same side.
+            let mut hulls = [SpanHull { lo: u32::MAX, hi: 0 }; 2];
+            for edge in group {
+                let hull = &mut hulls[usize::from(edge.after)];
+                hull.lo = hull.lo.min(edge.span.lo);
+                hull.hi = hull.hi.max(edge.span.hi);
+            }
+            let [before, after] = hulls;
+            let lo = before.lo.max(after.lo);
+            let length = before.hi.min(after.hi).saturating_sub(lo);
+            if length == 0 {
+                continue;
+            }
+            let start = group[0].start;
+            bands.push(match axis {
+                CutAxis::Vertical => Rect {
+                    x: start,
+                    y: lo,
+                    width: sheet.kerf.min(sheet.width.saturating_sub(start)),
+                    height: length,
+                },
+                CutAxis::Horizontal => Rect {
+                    x: lo,
+                    y: start,
+                    width: length,
+                    height: sheet.kerf.min(sheet.height.saturating_sub(start)),
+                },
+            });
+        }
+    }
+    bands
 }
 
 #[cfg(test)]
@@ -213,6 +226,48 @@ mod tests {
         let mut relieved = sheet(9, 9, 2);
         relieved.edge_kerf_relief = true;
         assert_eq!(kerf_area_for_layout(&relieved, &placements), 32);
+    }
+
+    #[test]
+    fn repeated_edges_keep_band_order_and_exclude_bridged_parts() {
+        let stock = sheet(12, 14, 2);
+        let mut parts = [
+            place(0, 0, 2, 2),
+            place(4, 0, 3, 2),
+            place(9, 0, 3, 2),
+            place(0, 4, 12, 4),
+            place(0, 12, 2, 2),
+            place(4, 12, 3, 2),
+            place(9, 12, 3, 2),
+        ];
+        let expected = [
+            Rect { x: 2, y: 0, width: 2, height: 14 },
+            Rect { x: 7, y: 0, width: 2, height: 14 },
+            Rect { x: 0, y: 2, width: 12, height: 2 },
+        ];
+        for _ in 0..parts.len() {
+            assert_eq!(cut_bands(&stock, &parts), expected);
+            // The two vertical hulls bridge four occupied rows each.
+            // The horizontal strip adds 24 minus two 2x2 crossings.
+            assert_eq!(kerf_area_for_layout(&stock, &parts), 2 * 2 * (14 - 4) + 24 - 8);
+            parts.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn checked_gap_keys_do_not_wrap_at_coordinate_limits() {
+        let max = u32::MAX;
+        let stock = sheet(max, 10, 3);
+        // The final right edge at MAX-1 must not match the left edge at 1.
+        let parts = [place(1, 0, 2, 10), place(max - 12, 1, 4, 8), place(max - 5, 2, 4, 5)];
+        assert_eq!(cut_bands(&stock, &parts), [Rect { x: max - 8, y: 2, width: 3, height: 5 }]);
+        assert_eq!(kerf_area_for_layout(&stock, &parts), 15);
+
+        // A gap ending exactly at MAX still matches a relieved trailing part.
+        let mut relieved = stock;
+        relieved.edge_kerf_relief = true;
+        let parts = [place(max - 7, 1, 4, 4), place(max, 2, 2, 3)];
+        assert_eq!(kerf_area_for_layout(&relieved, &parts), 9);
     }
 
     #[test]

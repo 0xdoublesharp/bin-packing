@@ -641,6 +641,52 @@ private theorem ceilDiv_le {load capacity count : Nat} (h : load ≤ capacity * 
   · apply (Nat.div_le_iff_le_mul_add_pred (Nat.pos_of_ne_zero hcap)).mpr
     exact Nat.add_le_add_right h _
 
+/-- In a rotation branch, any area that cannot use an open sheet must
+fit into the unopened sheets allowed by the incumbent. -/
+theorem rotation_capacity {active best load free capacity : Nat}
+    (under : active ≤ best) (positive : 0 < capacity) :
+    active + ceilDiv (load - free) capacity ≤ best ↔
+      load - free ≤ capacity * (best - active) := by
+  rw [Nat.add_comm, ← Nat.le_sub_iff_add_le under, ceilDiv,
+    Nat.div_le_iff_le_mul_add_pred positive]
+  omega
+
+/-- The heap picks a minimum of the original keys (fit, sheet index).
+For a singleton run, a linear minimum over the same keys is sufficient. -/
+theorem rotation_singleton {α : Type} [Min α] [LE α] [Std.IsLinearOrder α]
+    [Std.LawfulOrderMin α] {scores rest : List α} {winner : α}
+    (heap : scores.Perm (winner :: rest)) (top : ∀ other ∈ rest, winner ≤ other) :
+    scores.min? = some winner := by
+  apply List.min?_eq_some_iff.mpr
+  refine ⟨heap.mem_iff.mpr (.head _), ?_⟩
+  intro x hx
+  rcases List.mem_cons.mp (heap.mem_iff.mp hx) with rfl | h
+  · exact Std.le_refl _
+  · exact top x h
+
+/-- Compare the high halves before the low halves, as in the guide's
+exact cross-products. The two operands need not fit in a single word. -/
+theorem density_words (x y : Nat) :
+    x > y ↔ x / 2^128 > y / 2^128 ∨
+      (x / 2^128 = y / 2^128 ∧ x % 2^128 > y % 2^128) := by
+  omega
+
+/-- A minimum sheet count computed from any scale pair is at most the
+one computed from a pair of maximum density. Only that pair needs division. -/
+theorem density_ceiling {load capacity bestLoad bestCapacity : Nat}
+    (positive : 0 < bestCapacity) (cross : load * bestCapacity ≤ bestLoad * capacity) :
+    ceilDiv load capacity ≤ ceilDiv bestLoad bestCapacity := by
+  have bound : bestLoad ≤ bestCapacity * ceilDiv bestLoad bestCapacity := by
+    have h := (Nat.div_le_iff_le_mul_add_pred positive).mp
+      (Nat.le_refl ((bestLoad + (bestCapacity - 1)) / bestCapacity))
+    unfold ceilDiv
+    omega
+  apply ceilDiv_le
+  apply Nat.le_of_mul_le_mul_right _ positive
+  refine Nat.le_trans cross ?_
+  rw [Nat.mul_comm bestLoad, Nat.mul_assoc, Nat.mul_comm _ bestCapacity]
+  exact Nat.mul_le_mul_left capacity bound
+
 private def maxLoad (loads : List Nat) : Nat := loads.max?.getD 0
 
 /-- A scale pair that cannot improve the sheet count needs no division.

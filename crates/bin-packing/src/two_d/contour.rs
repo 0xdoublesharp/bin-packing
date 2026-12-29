@@ -235,9 +235,21 @@ struct Sweep<F> {
     order: Order,
 }
 
+// The piece index fits in the remaining-piece bit mask. Keep the sort key
+// alone on the search stack, since the tile is fixed throughout a sweep.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Choice {
+    contacts: Reverse<u8>,
+    penalty: u64,
+    area: Reverse<u64>,
+    piece: u8,
+    rotated: bool,
+}
+
 struct Builder {
     pieces: Vec<Piece>,
     path: Vec<(usize, u32, u32, Tile)>,
+    choices: Vec<Choice>,
     height: u32,
     probes: usize,
     require_slicing: bool,
@@ -556,7 +568,9 @@ impl Builder {
         };
         let left = at.checked_sub(1).map_or(0, |i| runs[i].h);
         let right = runs.get(at + 1).map_or(0, |r| r.h);
-        let mut choices = Vec::with_capacity(2 * remaining.count_ones() as usize);
+        // Each call owns a suffix. Descending can grow the vector but
+        // cannot change the caller's order (Contour.choice_frame).
+        let base = self.choices.len();
         let mut previous = None;
         for i in bits(remaining) {
             let piece = &self.pieces[i];
@@ -592,17 +606,26 @@ impl Builder {
                 let contacts = u8::from(tile.w == run.w)
                     + u8::from(edge == left)
                     + u8::from(tile.w == run.w && edge == right);
-                choices.push((Reverse((contacts, Reverse(penalty), area)), i, tile));
+                self.choices.push(Choice {
+                    contacts: Reverse(contacts),
+                    penalty,
+                    area: Reverse(area),
+                    piece: i as u8,
+                    rotated: tile.rotated,
+                });
             }
         }
-        choices.sort_unstable_by_key(|&(score, i, tile)| (score, i, tile.rotated));
-        let count = choices.len();
-        for (rank, (_, i, tile)) in choices.into_iter().enumerate() {
+        self.choices[base..].sort_unstable();
+        let count = self.choices.len() - base;
+        for rank in 0..count {
             if (SPLIT && self.probes + reserve > sweep.limit)
                 || (!SPLIT && self.probes >= sweep.limit)
             {
                 break;
             }
+            let choice = self.choices[base + rank];
+            let i = usize::from(choice.piece);
+            let tile = self.pieces[i].tiles[usize::from(choice.rotated)];
             let rest = remaining ^ (1 << i);
             // Keep enough probes for a complete suffix, but avoid spending
             // all the spare probes at the first corner. On the shorter
@@ -638,6 +661,7 @@ impl Builder {
                         Some(rays),
                     )
                 {
+                    self.choices.truncate(base);
                     return true;
                 }
             }
@@ -650,10 +674,12 @@ impl Builder {
                 Sweep { order, ..sweep },
                 child.as_ref(),
             ) {
+                self.choices.truncate(base);
                 return true;
             }
             self.path.pop();
         }
+        self.choices.truncate(base);
         // If the gap is narrower than the remaining pieces, advance it to
         // the first neighbor. Charge every discarded cell to the slack.
         let h = run.h - left.max(right);
@@ -860,6 +886,7 @@ fn fit_padded(
     let mut builder = Builder {
         pieces,
         path: Vec::with_capacity(n),
+        choices: Vec::new(),
         height: h,
         probes: 0,
         require_slicing: false,
@@ -1111,6 +1138,7 @@ mod tests {
         let mut builder = Builder {
             pieces: vec![Piece { demand: 0, tiles: [Tile { w: 1, h: 1, rotated: false }; 2] }],
             path: vec![],
+            choices: vec![],
             height: 1,
             probes: 0,
             require_slicing: false,

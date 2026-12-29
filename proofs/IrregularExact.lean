@@ -1399,6 +1399,57 @@ private theorem circle_hull_fits_sound {stock : Disc} {hull : HullEnvelope} {gap
   have eq : hull.error + spare = stock.radius - gap := by dsimp [spare]; omega
   rwa [eq] at result
 
+/-- The stable insertion point is the first strictly worse entry. A tie with
+the last retained move therefore puts the new move after the entire beam. -/
+theorem beam_partition_at_end {α : Type} (le : α → α → Bool)
+    (transitive : ∀ {x y z}, le x y = true → le y z = true → le x z = true)
+    (front : List α) (last candidate : α)
+    (sorted : (front ++ [last]).Pairwise fun x y => le x y = true)
+    (behind : le last candidate = true) :
+    (front ++ [last]).findIdx (fun x => !(le x candidate)) = (front ++ [last]).length := by
+  apply List.findIdx_eq_length_of_false
+  intro x hx
+  have before : le x candidate = true := by
+    rcases List.mem_append.mp hx with h | h
+    · exact transitive ((List.pairwise_append.mp sorted).2.2 x h last (by simp)) behind
+    · rwa [List.mem_singleton.mp h]
+  simp [before]
+
+/-- After charging the probe, feasibility cannot affect the retained moves
+or the truncation flag if this full beam has already recorded an omission. -/
+theorem beam_skip_validation {α : Type} (retained : List α) (candidate : α)
+    (feasible omitted : Bool) {width insertion : Nat} (full : retained.length = width)
+    (atEnd : insertion = width) (already : omitted = true) :
+    (if feasible then
+       let moves := retained.insertIdx insertion candidate
+       if moves.length > width then (moves.take width, true) else (moves, omitted)
+     else (retained, omitted)) = (retained, omitted) := by
+  rw [atEnd, ← full, already]
+  cases feasible
+  · rfl
+  · simp
+
+/-- Exact circle pairs are tested before checking the sampled outline.
+Rechecking them in the polygon pass cannot change feasibility. -/
+theorem circle_pair_once {α : Type} (pairs : List α) (circle clear : α → Bool)
+    (valid : Bool) :
+    (pairs.all (fun p => !circle p || clear p) && valid && pairs.all clear) =
+    (pairs.all (fun p => !circle p || clear p) && valid &&
+      pairs.all (fun p => circle p || clear p)) := by
+  cases h : pairs.all (fun p => !circle p || clear p) with
+  | false => rfl
+  | true =>
+    have same : pairs.all clear = pairs.all (fun p => circle p || clear p) := by
+      apply Bool.eq_iff_iff.mpr
+      simp only [List.all_eq_true]
+      constructor
+      · intro hc p hp
+        simp [hc p hp]
+      · intro hc p hp
+        have pre := List.all_eq_true.mp h p hp
+        have post := hc p hp
+        cases e : circle p <;> simp [e] at pre post <;> assumption
+    rw [same]
 
 end Packing.IrregularExact
 

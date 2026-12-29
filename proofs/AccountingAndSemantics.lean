@@ -433,6 +433,54 @@ def usedSheetArea (sheet : Axes) (layout : Layout) : Nat :=
     let clipped := clippedSheetPiece sheet piece
     clipped.extent.x * clipped.extent.y)).sum
 
+/-- Indexing a later edge by checked subtraction finds exactly the matches
+    obtained by adding the kerf to the earlier edge with a checked u32 sum. -/
+theorem kerf_key_match {start later kerf : Nat} (bounded : later < 2^32) :
+    (start + kerf < 2^32 ∧ start + kerf = later) ↔
+      (kerf ≤ later ∧ later - kerf = start) := by
+  omega
+
+def kerfExtend (hull span : Nat × Nat) : Nat × Nat :=
+  (min hull.1 span.1, max hull.2 span.2)
+
+def kerfHull (spans : List (Nat × Nat)) : Nat × Nat :=
+  spans.foldl kerfExtend (2^32 - 1, 0)
+
+def kerfOverlap (a b : Nat × Nat) : Nat := min a.2 b.2 - max a.1 b.1
+
+private theorem kerfHull_perm {a b : List (Nat × Nat)} (perm : a.Perm b) :
+    kerfHull a = kerfHull b := by
+  unfold kerfHull
+  refine perm.foldl_eq' ?_ _
+  intro x _ y _ z
+  exact Prod.ext (Nat.min_right_comm z.1 x.1 y.1) (Nat.max_right_comm z.2 x.2 y.2)
+
+private theorem kerfHull_cons (x : Nat × Nat) (xs : List (Nat × Nat)) (bound : x.1 < 2^32) :
+    kerfHull (x :: xs) = xs.foldl kerfExtend x := by
+  have init : kerfExtend (2^32 - 1, 0) x = x :=
+    Prod.ext (Nat.min_eq_right (by omega : x.1 ≤ 2^32 - 1)) (Nat.zero_max x.2)
+  unfold kerfHull
+  rw [List.foldl_cons, init]
+
+/-- For the clipped spans on either side of one cut, an unstable sort and
+    empty hulls give the same length as two lookups initialized by their
+    first span. A missing side contributes zero. -/
+theorem kerf_sorted_band {a b sortedA sortedB : List (Nat × Nat)}
+    (left : a.Perm sortedA) (right : b.Perm sortedB)
+    (boundA : ∀ x ∈ a, x.1 < 2^32) (boundB : ∀ y ∈ b, y.1 < 2^32) :
+    kerfOverlap (kerfHull sortedA) (kerfHull sortedB) =
+      match a, b with
+      | x :: xs, y :: ys => kerfOverlap (xs.foldl kerfExtend x) (ys.foldl kerfExtend y)
+      | _, _ => 0 := by
+  rw [← kerfHull_perm left, ← kerfHull_perm right]
+  cases a with
+  | nil => simp [kerfOverlap, kerfHull]
+  | cons x xs =>
+    cases b with
+    | nil => simp [kerfOverlap, kerfHull]
+    | cons y ys =>
+      rw [kerfHull_cons x xs (boundA x (.head _)), kerfHull_cons y ys (boundB y (.head _))]
+
 private theorem clippedLength_le_size (bound start size : Nat) :
     clippedLength bound start size ≤ size := by
   unfold clippedLength

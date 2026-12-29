@@ -1,5 +1,6 @@
 //! Validated source geometry, conservative circular envelopes and rigid transforms.
 
+use std::cell::OnceCell;
 use std::f64::consts::TAU;
 
 use geo::algorithm::buffer::{BufferStyle, LineJoin};
@@ -20,6 +21,36 @@ mod intersection_tests {
 
     fn point(x: f64, y: f64) -> Point2D {
         Point2D { x, y }
+    }
+
+    #[test]
+    fn only_nonrectangular_stock_with_clearance_needs_a_boundary_copy() {
+        use crate::irregular::Polygon2D;
+        use crate::irregular::tests::rectangle;
+
+        let stock = Shape2D {
+            components: vec![Polygon2D {
+                exterior: Contour2D::Polygon {
+                    vertices: vec![point(0., 0.), point(10., 0.), point(0., 10.)],
+                },
+                holes: vec![],
+            }],
+        };
+        let options = IrregularOptions::default();
+        let bin = prepare_shape(&stock, &options, Role::Bin).expect("triangle");
+        let square = prepare_shape(&rectangle(1., 1.), &options, Role::Item).expect("square");
+        let item = transform(&square, 0., false, 1., 1.);
+        assert!(covered_by(&item, &bin, 0.));
+        assert!(bin.boundary.get().is_none());
+        assert!(covered_by(&item, &bin, 1.));
+        assert!(bin.boundary.get().is_some());
+        assert!(!covered_by(&item, &bin, 1.01));
+        assert!(item.boundary.get().is_none());
+
+        let shifted = transform(&bin, 0., false, 0.5, 0.);
+        assert!(shifted.boundary.get().is_none());
+        assert!(!covered_by(&item, &shifted, 1.));
+        assert!(covered_by(&item, &shifted, 0.5));
     }
 
     fn assert_constraint<T>(result: Result<T>, expected_field: &str, expected_reason: &str) {
@@ -575,7 +606,8 @@ pub(super) struct Circle {
 #[derive(Debug, Clone)]
 pub(super) struct PreparedShape {
     pub geometry: MultiPolygon<f64>,
-    pub boundary: MultiLineString<f64>,
+    // Only positive clearance against nonrectangular stock needs the rings.
+    boundary: OnceCell<MultiLineString<f64>>,
     pub bounds: Rect<f64>,
     pub material_area: f64,
     pub circle: Option<Circle>,
@@ -1307,7 +1339,7 @@ pub(super) fn prepare_shape(
         None
     };
     Ok(PreparedShape {
-        boundary: boundary(&geometry),
+        boundary: OnceCell::new(),
         geometry,
         bounds,
         material_area,
@@ -1344,7 +1376,7 @@ pub(super) fn transform(
         Circle { center: Point2D { x: center.x, y: center.y }, radius: circle.radius }
     });
     PreparedShape {
-        boundary: boundary(&geometry),
+        boundary: OnceCell::new(),
         geometry,
         bounds,
         material_area: shape.material_area,
@@ -1531,7 +1563,10 @@ pub(super) fn covered_by(item: &PreparedShape, bin: &PreparedShape, spacing: f64
             && clears(b.max().y, a.max().y, spacing);
     }
     bin.geometry.relate(&item.geometry).is_covers()
-        && (spacing == 0.0 || Euclidean.distance(&bin.boundary, &item.geometry) >= spacing)
+        && (spacing == 0.0
+            || Euclidean
+                .distance(bin.boundary.get_or_init(|| boundary(&bin.geometry)), &item.geometry)
+                >= spacing)
 }
 
 pub(super) fn anchor_vertices(shape: &PreparedShape) -> (Vec<Point2D>, bool) {

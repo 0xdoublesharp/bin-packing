@@ -56,6 +56,14 @@ fn exceeds_sheet_count(load: u128, best: u128, capacity: u128) -> bool {
     best * capacity < load
 }
 
+// Compare the full cross-products as (high, low). Large padded sheets
+// can exceed u128 here, even when both loads and both capacities fit.
+fn denser(load: u128, capacity: u128, best_load: u128, best_capacity: u128) -> bool {
+    let (lo, hi) = load.carrying_mul(best_capacity, 0);
+    let (best_lo, best_hi) = best_load.carrying_mul(capacity, 0);
+    (hi, lo) > (best_hi, best_lo)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AxisScale {
     Identity,
@@ -242,32 +250,19 @@ fn geometric_bound(problem: &TwoDProblem, with_guide: bool) -> RefinementGuide {
         return count_only(best as usize);
     }
 
-    let mut best_lb = 0usize;
-    let mut best_ratio_num = 0u128;
-    let mut best_ratio_den = 1u128;
+    // The densest scale pair also maximizes the ceiling of the density
+    // (Bounds.density_ceiling). Divide only once and keep the first tie.
+    let mut best_load = 0;
+    let mut best_capacity = 1;
     let mut best_pair = (0usize, 0usize);
     for ((pair, capacity), load) in cells {
-        let lb = load.div_ceil(capacity) as usize;
-        // Break ties by higher fractional dual density `load / capacity` (compared via
-        // scaled cross-multiplication or f64 fallback to avoid u128 overflow).
-        let better = if lb != best_lb {
-            lb > best_lb
-        } else {
-            match (load.checked_mul(best_ratio_den), best_ratio_num.checked_mul(capacity)) {
-                (Some(lhs), Some(rhs)) => lhs > rhs,
-                _ => {
-                    (load as f64 / capacity as f64)
-                        > (best_ratio_num as f64 / best_ratio_den as f64)
-                }
-            }
-        };
-        if better {
-            best_lb = lb;
-            best_ratio_num = load;
-            best_ratio_den = capacity;
+        if denser(load, capacity, best_load, best_capacity) {
+            best_load = load;
+            best_capacity = capacity;
             best_pair = pair;
         }
     }
+    let best_lb = best_load.div_ceil(best_capacity) as usize;
     let (bxi, byi) = best_pair;
     let sx = x_scales[bxi];
     let sy = y_scales[byi];
@@ -465,6 +460,17 @@ mod tests {
         // reach full density wins over all subsequent equally dense pairs.
         assert_eq!(guide.pair, (AxisScale::Floor(3), AxisScale::Floor(3)));
         assert_eq!(guide.weights, [1]);
+    }
+
+    #[test]
+    fn guide_density_keeps_low_bits_even_when_cross_products_overflow() {
+        let cap = 36 * u128::from(u32::MAX).pow(2);
+        let load = cap * 3 - 1;
+        assert!(load.checked_mul(cap).is_none());
+        assert!(denser(load + 1, cap, load, cap));
+        assert!(!denser(load, cap, load + 1, cap));
+        assert!(!denser(2 * load, 2 * cap, load, cap));
+        assert!(denser(load, cap - 1, load, cap));
     }
 
     #[test]

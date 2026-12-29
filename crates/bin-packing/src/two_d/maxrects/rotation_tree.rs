@@ -316,8 +316,10 @@ impl<'a> Tree<'a> {
                 live_empty += u128::from(node.waste);
             }
         }
-        let extra = rem.area.saturating_sub(live_empty).div_ceil(u128::from(self.sheet_area));
-        (sheets.len() as u128) + extra <= best_cnt as u128
+        // Compare the uncovered load directly with the remaining capacity
+        // (Bounds.rotation_capacity). Both factors fit in 64 bits.
+        rem.area.saturating_sub(live_empty)
+            <= (best_cnt - sheets.len()) as u128 * u128::from(self.sheet_area)
     }
 
     fn visit(
@@ -393,6 +395,7 @@ impl<'a> Tree<'a> {
         };
         let row = &self.problem.demands[i];
         let stock = &self.problem.sheets[0];
+        let mut ids = Vec::new();
         for rotated in [false, true] {
             // Only a completed child can stop the search. Check once before
             // processing another orientation on the way back up the tree.
@@ -410,23 +413,32 @@ impl<'a> Tree<'a> {
             let item = Oriented { width, height, rotated };
             let col = 2 * i + usize::from(rotated);
             let start = self.nodes.len();
-            let mut ids = sheets.to_vec();
-            // During this run of identical copies, only the winning sheet
-            // changes. Heap order includes sheet index, exactly as MaxRects.
-            let mut queue: BinaryHeap<_> = sheets
+            ids.clear();
+            ids.extend_from_slice(sheets);
+            // A singleton needs just the first heap maximum. Use the same
+            // key, including sheet index, so ties go to the same sheet.
+            let scores = sheets
                 .iter()
                 .enumerate()
-                .filter_map(|(j, &id)| self.score(id, col, item).map(|score| Reverse((score, j))))
-                .collect();
+                .filter_map(|(j, &id)| self.score(id, col, item).map(|score| Reverse((score, j))));
             let mut copies = row.quantity;
-            while copies > 0 {
-                let Some(Reverse((_, j))) = queue.pop() else { break };
-                ids[j] = self.advance(ids[j], col)?;
-                copies -= 1;
-                if copies > 0
-                    && let Some(score) = self.score(ids[j], col, item)
-                {
-                    queue.push(Reverse((score, j)));
+            if copies == 1 {
+                if let Some(Reverse((_, j))) = scores.max() {
+                    ids[j] = self.advance(ids[j], col)?;
+                    copies = 0;
+                }
+            } else {
+                // For repeated copies only the winning sheet changes.
+                let mut queue: BinaryHeap<_> = scores.collect();
+                while copies > 0 {
+                    let Some(Reverse((_, j))) = queue.pop() else { break };
+                    ids[j] = self.advance(ids[j], col)?;
+                    copies -= 1;
+                    if copies > 0
+                        && let Some(score) = self.score(ids[j], col, item)
+                    {
+                        queue.push(Reverse((score, j)));
+                    }
                 }
             }
             if (copies == 0 || self.fresh(&mut ids, copies, col, item)?)

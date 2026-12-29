@@ -1605,4 +1605,14 @@ theorem periodic_waste_3d {x y z X Y Z a b c d waste : Nat}
   · exact block_charge d (size := X*Y*z) (by omega)
       (by simp [Nat.mul_comm, Nat.mul_left_comm])
 
+/-- The recursive search appends the current sorted choices after the
+caller's choices. A child can add any suffix without disturbing the
+caller's ranks, and each truncation restores the previous frame. -/
+theorem choice_frame {α : Type} (outer choices child : List α) (rank : Nat) :
+    ((outer ++ choices) ++ child).take (outer ++ choices).length = outer ++ choices ∧
+    (outer ++ choices)[outer.length + rank]? = choices[rank]? ∧
+    (outer ++ choices).take outer.length = outer := by
+  refine ⟨List.take_left, ?_, List.take_left⟩
+  rw [List.getElem?_append_right (Nat.le_add_right _ _), Nat.add_sub_cancel_left]
+
 end Contour

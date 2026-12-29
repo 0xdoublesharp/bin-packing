@@ -5,7 +5,6 @@
 
 pub(super) const MAX_BANDS: usize = 32;
 pub(super) const MAX_FRONTS: usize = 8192;
-const SAMPLES: usize = 2 * MAX_BANDS + 1;
 
 /// Horizontal coordinates are measured in powers of two. Each piece spans
 /// at most 2^16 ticks, so even the sum of 64 pieces over 64 samples, with
@@ -126,6 +125,7 @@ impl Profile {
 /// this needs no table of combinations of remaining quantities.
 pub(super) struct Sweep {
     edge: Vec<Tick>,
+    prefix: Vec<Tick>,
     profiles: Vec<Vec<Profile>>,
     pitch: f64,
     unit: f64,
@@ -142,6 +142,7 @@ impl Sweep {
         }
         Some(Self {
             edge: vec![0; bands * 2],
+            prefix: Vec::with_capacity(bands + 1),
             profiles: (0..rows).map(|_| Vec::new()).collect(),
             pitch,
             unit: super::strip_tick(widest + gap, 16)?,
@@ -175,23 +176,13 @@ impl Sweep {
     /// length penalty trades a tighter local fit against a shorter strip.
     pub fn place(&mut self, row: usize, penalty: i64) -> Option<(usize, f64, f64)> {
         let edge = &mut self.edge;
+        prefix_costs(edge, &mut self.prefix);
         let mut best = None;
         for (id, p) in self.profiles[row].iter().enumerate() {
-            let len = p.left.len();
-            for start in (0..=edge.len() - len).step_by(2) {
-                let end = start + len;
-                let old = &edge[start..end];
-                let x = old.iter().zip(&p.left).map(|(e, l)| e - l).fold(0, Tick::max);
-                let mut score = p.cost + len as Tick * x - cost(old) + penalty * (x + p.width);
-                if start > 0 {
-                    let v = edge[start - 1];
-                    score += (v - x - p.right[0]).abs() - (v - old[0]).abs();
-                }
-                if end < edge.len() {
-                    let v = edge[end];
-                    score += (v - x - p.right[len - 1]).abs() - (v - old[len - 1]).abs();
-                }
-                let choice = (score, x + p.width, start, id, x);
+            // The old edge cost is constant across this entire comparison.
+            for (band, x, score) in positions(edge, &self.prefix, p) {
+                let length = x + p.width;
+                let choice = (score + penalty * length, length, 2 * band, id, x);
                 if best.is_none_or(|b| choice < b) {
                     best = Some(choice);
                 }
@@ -215,6 +206,7 @@ pub(super) struct Step {
 
 struct Front {
     edge: Vec<Tick>,
+    prefix: Vec<Tick>,
     path: Vec<Step>,
 }
 
@@ -234,37 +226,43 @@ fn cost(edge: &[Tick]) -> Tick {
     edge.iter().sum::<Tick>() + edge.windows(2).map(|w| (w[1] - w[0]).abs()).sum::<Tick>()
 }
 
-/// Prefix and suffix costs let each translation reuse unchanged bands.
-fn scores(edge: &[Tick]) -> ([Tick; SAMPLES], [Tick; SAMPLES]) {
-    let mut pre = [0; SAMPLES];
-    let mut post = [0; SAMPLES];
-    for (i, &x) in edge.iter().enumerate() {
-        pre[i + 1] = pre[i] + x + if i > 0 { (x - edge[i - 1]).abs() } else { 0 };
+/// Only band boundaries can be cut. Cache one running cost per boundary
+/// and reuse it for every remaining row and orientation of this front.
+fn prefix_costs(edge: &[Tick], prefix: &mut Vec<Tick>) {
+    prefix.clear();
+    prefix.push(0);
+    let mut sum = 0;
+    let mut previous = edge.first().copied().unwrap_or(0);
+    for &[a, b] in edge.as_chunks::<2>().0 {
+        sum += a + b + (a - previous).abs() + (b - a).abs();
+        prefix.push(sum);
+        previous = b;
     }
-    for (i, &x) in edge.iter().enumerate().rev() {
-        post[i] = post[i + 1] + x + edge.get(i + 1).map_or(0, |v| (x - v).abs());
-    }
-    (pre, post)
 }
 
-/// With a fixed row, the first non-overlapping horizontal position is
-/// the maximum of the differences at the ends of the affine segments.
-fn choices_for(out: &mut Vec<Choice>, parent: usize, edge: &[Tick], p: &Profile, variant: usize) {
-    let (pre, post) = scores(edge);
+/// Return the first non-overlapping offset and the whole new edge cost
+/// at each band. Subtracting two prefix costs also removes the old left
+/// junction. The old right junction needs a separate correction (Strip.splice_cost).
+fn positions<'a>(
+    edge: &'a [Tick],
+    prefix: &'a [Tick],
+    p: &'a Profile,
+) -> impl Iterator<Item = (usize, Tick, Tick)> + 'a {
     let len = p.left.len();
-    for band in 0..=(edge.len() - len) / 2 {
+    let total = prefix[edge.len() / 2];
+    (0..=(edge.len() - len) / 2).map(move |band| {
         let l = 2 * band;
         let r = l + len;
         let x = edge[l..r].iter().zip(&p.left).map(|(e, l)| e - l).fold(0, Tick::max);
-        let mut score = pre[l] + post[r] + p.cost + len as Tick * x;
+        let mut score = total - prefix[r / 2] + prefix[band] + p.cost + len as Tick * x;
         if l > 0 {
             score += (edge[l - 1] - x - p.right[0]).abs();
         }
         if r < edge.len() {
-            score += (edge[r] - x - p.right[len - 1]).abs();
+            score += (edge[r] - x - p.right[len - 1]).abs() - (edge[r] - edge[r - 1]).abs();
         }
-        out.push(Choice { score, band, variant, parent, offset: x });
-    }
+        (band, x, score)
+    })
 }
 
 /// Mixed radix represents the remaining quantities. Consuming one copy
@@ -319,7 +317,11 @@ fn extend(
 ) -> Vec<Vec<Front>> {
     let slots = inv.depths.len();
     let mut groups: Vec<Vec<Front>> = (0..slots).map(|_| Vec::new()).collect();
-    groups[slots - 1].push(Front { edge: vec![0; 2 * height], path: Vec::new() });
+    groups[slots - 1].push(Front {
+        edge: vec![0; 2 * height],
+        prefix: vec![0; height + 1],
+        path: Vec::new(),
+    });
     let mut choices = vec![];
     for d in 1..=depth {
         for (key, _) in inv.depths.iter().enumerate().filter(|&(_, v)| *v == d) {
@@ -327,7 +329,15 @@ fn extend(
             for (variant, p) in profiles.iter().enumerate() {
                 if let Some(parent) = inv.parent(key, p.row) {
                     for (i, source) in groups[parent].iter().enumerate() {
-                        choices_for(&mut choices, i, &source.edge, p, variant);
+                        choices.extend(positions(&source.edge, &source.prefix, p).map(
+                            |(band, offset, score)| Choice {
+                                score,
+                                band,
+                                variant,
+                                parent: i,
+                                offset,
+                            },
+                        ));
                     }
                 }
             }
@@ -350,9 +360,15 @@ fn extend(
                 if bucket.iter().any(|s| s.edge == edge) {
                     continue;
                 }
-                let mut path = source.path.clone();
+                let mut prefix = Vec::new();
+                if d < depth {
+                    prefix.reserve_exact(height + 1);
+                    prefix_costs(&edge, &mut prefix);
+                }
+                let mut path = Vec::with_capacity(d);
+                path.extend_from_slice(&source.path);
                 path.push(Step { variant: c.variant, band: c.band, x: c.offset });
-                bucket.push(Front { edge, path });
+                bucket.push(Front { edge, prefix, path });
                 if bucket.len() == inv.cap {
                     break;
                 }
@@ -429,18 +445,40 @@ mod tests {
         assert_eq!(p.right, [4, 4, 1, 1]);
         assert_eq!(p.reverse().left, [0, 0, 3, 3]);
         assert_eq!(p.reverse().reverse().right, p.right);
-        let mut moves = Vec::new();
+        let mut prefix = Vec::new();
         let edge = [5, 4, 7, 6, 2, 0];
-        choices_for(&mut moves, 0, &edge, &p.reverse(), 0);
+        prefix_costs(&edge, &mut prefix);
+        let moves: Vec<_> = positions(&edge, &prefix, &p.reverse()).collect();
         assert_eq!(moves.len(), 2);
-        for m in moves {
-            let start = 2 * m.band;
+        for (band, offset, score) in moves {
+            let start = 2 * band;
             let mut extended = edge;
             for (v, value) in extended[start..].iter_mut().zip(p.reverse().right) {
-                *v = m.offset + value;
+                *v = offset + value;
             }
-            assert_eq!(m.score, cost(&extended));
-            assert_eq!(m.offset, if start == 0 { 5 } else { 7 });
+            assert_eq!(score, cost(&extended));
+            assert_eq!(offset, if start == 0 { 5 } else { 7 });
+        }
+    }
+
+    #[test]
+    fn cached_band_scores_match_rebuilding_the_whole_front() {
+        let mut prefix = Vec::new();
+        for bands in [1, 2, 3, 7, MAX_BANDS, 256] {
+            let edge: Vec<_> = (0..2 * bands).map(|i| ((i * 73 + 11) % 41) as Tick).collect();
+            prefix_costs(&edge, &mut prefix);
+            for size in 1..=bands {
+                let left: Vec<_> = (0..2 * size).map(|i| (i % 13) as Tick).collect();
+                let right: Vec<_> = left.iter().map(|v| 30 - v).collect();
+                let p = Profile { row: 0, angle: 0, width: 30, cost: cost(&right), left, right };
+                for (band, x, score) in positions(&edge, &prefix, &p) {
+                    let mut full = edge.clone();
+                    for (v, r) in full[2 * band..].iter_mut().zip(&p.right) {
+                        *v = x + r;
+                    }
+                    assert_eq!(score, cost(&full));
+                }
+            }
         }
     }
 

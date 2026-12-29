@@ -84,4 +84,57 @@ theorem advance_iff (bands : List Band) (offset : Int) :
   rw [required_le_iff]
   simp only [shift]
 
+/-- The step between two consecutive samples, zero at an outer edge. -/
+def junction : Option Int → Option Int → Int
+  | some a, some b => (a - b).natAbs
+  | _, _ => 0
+
+/-- Area behind the front plus the variation along it. -/
+def edgeCost : List Int → Int
+  | [] => 0
+  | x :: xs => x + junction (some x) xs.head? + edgeCost xs
+
+private theorem cost_append (xs ys : List Int) :
+    edgeCost (xs ++ ys) = edgeCost xs + edgeCost ys + junction xs.getLast? ys.head? := by
+  induction xs with
+  | nil => simp [edgeCost, junction]
+  | cons x xs ih =>
+    cases xs with
+    | nil => simp [edgeCost, junction] <;> omega
+    | cons y ys =>
+      conv => rhs; rw [edgeCost]
+      rw [List.cons_append, edgeCost, ih]
+      simp only [List.cons_append, List.head?_cons, List.getLast?_cons_cons]
+      omega
+
+private theorem cost_translate (xs : List Int) (t : Int) :
+    edgeCost (xs.map (t + ·)) = edgeCost xs + (xs.length : Int) * t := by
+  induction xs with
+  | nil => simp [edgeCost]
+  | cons x xs ih =>
+    have fixed : junction (some (t + x)) (xs.map (t + ·)).head? =
+        junction (some x) xs.head? := by
+      cases xs with
+      | nil => rfl
+      | cons y ys => simp [junction, show t + x - (t + y) = x - y by omega]
+    conv => rhs; rw [edgeCost]
+    rw [List.map_cons, edgeCost, fixed, ih, List.length_cons,
+      Int.natCast_add, Int.natCast_one, Int.add_mul, Int.one_mul]
+    omega
+
+/-- Replacing an interval of samples by a translated profile. Subtracting
+the old prefix through the interval already accounts for its left step.
+The old right step must be removed explicitly. This includes both walls. -/
+theorem splice_cost (left old right profile : List Int) (t : Int) :
+    let moved := profile.map (t + ·)
+    edgeCost ((left ++ moved) ++ right) =
+      edgeCost ((left ++ old) ++ right) - edgeCost (left ++ old) + edgeCost left +
+      edgeCost profile + (profile.length : Int) * t +
+      junction left.getLast? moved.head? + junction (left ++ moved).getLast? right.head? -
+      junction (left ++ old).getLast? right.head? := by
+  dsimp only
+  rw [cost_append (left ++ _) right, cost_append (left ++ old) right,
+    cost_append left (profile.map _), cost_translate]
+  omega
+
 end Packing.Strip

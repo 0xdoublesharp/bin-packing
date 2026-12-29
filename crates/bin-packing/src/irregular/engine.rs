@@ -447,11 +447,11 @@ fn compare_states(
     }
 }
 
-#[derive(Clone)]
 struct Candidate {
     target: usize,
     source: usize,
-    placed: Placed,
+    placement: IrregularPlacement,
+    geometry: PreparedShape,
     capacity: f64,
 }
 
@@ -462,27 +462,22 @@ fn feasible(
     options: &IrregularOptions,
     boundary_spacing: f64,
 ) -> bool {
-    // Reject exact circle conflicts cheaply before validating the sampled
-    // polygon. Invalid transformed polygons never reach topology predicates.
-    if candidate.circle.is_some()
-        && ((bin.geometry.circle.is_some()
-            && !covered_by(candidate, &bin.geometry, boundary_spacing))
-            || bin
+    // Test each pair once. Exact circle pairs can reject before validation,
+    // while every polygon predicate requires a valid transformed outline.
+    let clear = |analytic: bool| {
+        let applies = |other: &PreparedShape| {
+            (candidate.circle.is_some() && other.circle.is_some()) == analytic
+        };
+        (!applies(&bin.geometry) || covered_by(candidate, &bin.geometry, boundary_spacing))
+            && !bin
                 .defects
                 .iter()
-                .filter(|d| d.circle.is_some())
-                .any(|d| overlaps(candidate, d, options.defect_spacing))
-            || placed
-                .iter()
-                .filter(|p| p.geometry.circle.is_some())
-                .any(|p| overlaps(candidate, &p.geometry, options.item_spacing)))
-    {
-        return false;
-    }
-    candidate.geometry.is_valid()
-        && covered_by(candidate, &bin.geometry, boundary_spacing)
-        && !bin.defects.iter().any(|defect| overlaps(candidate, defect, options.defect_spacing))
-        && !placed.iter().any(|other| overlaps(candidate, &other.geometry, options.item_spacing))
+                .any(|d| applies(d) && overlaps(candidate, d, options.defect_spacing))
+            && !placed.iter().any(|p| {
+                applies(&p.geometry) && overlaps(candidate, &p.geometry, options.item_spacing)
+            })
+    };
+    (candidate.circle.is_none() || clear(true)) && candidate.geometry.is_valid() && clear(false)
 }
 
 fn push_anchor(anchors: &mut Vec<Point2D>, point: Point2D) {
@@ -673,8 +668,8 @@ fn compare_candidates(
     let cost = |candidate: &Candidate, fresh: bool| {
         if fresh { problem.bins[candidate.source].cost } else { 0.0 }
     };
-    let bounds_first = actual_bounds(&first.placed.geometry);
-    let bounds_second = actual_bounds(&second.placed.geometry);
+    let bounds_first = actual_bounds(&first.geometry);
+    let bounds_second = actual_bounds(&second.geometry);
     let position = match objective {
         IrregularObjective::OpenDimensionX => bounds_first
             .max()
@@ -707,13 +702,9 @@ fn compare_candidates(
         .then(position)
         .then_with(|| first.source.cmp(&second.source))
         .then_with(|| {
-            first
-                .placed
-                .placement
-                .rotation_degrees
-                .total_cmp(&second.placed.placement.rotation_degrees)
+            first.placement.rotation_degrees.total_cmp(&second.placement.rotation_degrees)
         })
-        .then_with(|| first.placed.placement.mirrored.cmp(&second.placed.placement.mirrored))
+        .then_with(|| first.placement.mirrored.cmp(&second.placement.mirrored))
 }
 
 struct Work {
@@ -771,6 +762,10 @@ fn candidates(
             base_omitted |= *sampled;
             contacts.extend(vertices.iter().map(|&p| (p, options.defect_spacing)));
         }
+        let capacity = (bin.geometry.material_area / prepared.demands[demand].material_area)
+            .floor()
+            .min(problem.demands[demand].quantity as f64)
+            .max(1.0);
         for oriented in &prepared.orientations[demand] {
             if work.spent == work.limit || call_probes == per_call {
                 work.omitted = true;
@@ -788,32 +783,35 @@ fn candidates(
                 call_probes += 1;
                 let geometry =
                     transform(&oriented.geometry, 0.0, false, translation.x, translation.y);
-                if !feasible(&geometry, bin, placed, options, boundary_spacing) {
-                    continue;
-                }
                 let candidate = Candidate {
                     target: if existing.is_none() { state.layouts.len() } else { target },
                     source,
-                    capacity: (bin.geometry.material_area / prepared.demands[demand].material_area)
-                        .floor()
-                        .min(problem.demands[demand].quantity as f64)
-                        .max(1.0),
-                    placed: Placed {
-                        placement: IrregularPlacement {
-                            demand_index: demand,
-                            x: translation.x,
-                            y: translation.y,
-                            rotation_degrees: oriented.angle,
-                            mirrored: oriented.mirrored,
-                        },
-                        geometry: Rc::new(geometry),
-                        anchors: None,
+                    capacity,
+                    geometry,
+                    placement: IrregularPlacement {
+                        demand_index: demand,
+                        x: translation.x,
+                        y: translation.y,
+                        rotation_degrees: oriented.angle,
+                        mirrored: oriented.mirrored,
                     },
                 };
-                let insertion = retained.partition_point(|other| {
+                let before_or_equal = |other: &Candidate| {
                     !compare_candidates(other, &candidate, state, problem, options.objective)
                         .is_gt()
-                });
+                };
+                // Equal scores follow earlier probes. Appending to a full beam
+                // can only set the omission flag, and only for a feasible move.
+                if work.omitted
+                    && retained.len() == options.beam_width
+                    && retained.last().is_some_and(before_or_equal)
+                {
+                    continue;
+                }
+                if !feasible(&candidate.geometry, bin, placed, options, boundary_spacing) {
+                    continue;
+                }
+                let insertion = retained.partition_point(before_or_equal);
                 retained.insert(insertion, candidate);
                 if retained.len() > options.beam_width {
                     retained.truncate(options.beam_width);
@@ -825,14 +823,17 @@ fn candidates(
     retained
 }
 
-fn place(state: &mut State, mut candidate: Candidate) {
+fn place(state: &mut State, candidate: Candidate) {
     if candidate.target == state.layouts.len() {
         state.usage[candidate.source] += 1;
         state.layouts.push(OpenBin { source: candidate.source, placements: Vec::new() });
     }
-    candidate.placed.anchors = Some(Rc::new(anchor_vertices(&candidate.placed.geometry)));
-    state.counts[candidate.placed.placement.demand_index] += 1;
-    state.layouts[candidate.target].placements.push(candidate.placed);
+    state.counts[candidate.placement.demand_index] += 1;
+    state.layouts[candidate.target].placements.push(Placed {
+        placement: candidate.placement,
+        anchors: Some(Rc::new(anchor_vertices(&candidate.geometry))),
+        geometry: Rc::new(candidate.geometry),
+    });
 }
 
 fn finish(
@@ -1291,6 +1292,99 @@ mod tests {
         let mut work = Work { spent: 0, limit: 100, omitted: false };
         let found = candidates(&problem, &prepared, &options, &state, 0, &mut work, 100);
         assert!(!found.is_empty());
+    }
+
+    #[test]
+    fn narrow_beams_match_full_ranking_and_probe_counts_including_ties() {
+        use crate::irregular::tests::{bin, fixed_demand, rectangle};
+
+        let mut stock = bin(rectangle(4., 4.));
+        stock.quantity = Some(2);
+        let problem = IrregularProblem {
+            bins: vec![stock],
+            demands: vec![fixed_demand(rectangle(1., 1.), 3)],
+        };
+        for objective in [
+            IrregularObjective::BinCount,
+            IrregularObjective::TotalCost,
+            IrregularObjective::Knapsack,
+            IrregularObjective::Feasibility,
+            IrregularObjective::OpenDimensionX,
+            IrregularObjective::OpenDimensionY,
+            IrregularObjective::OpenDimensionXY,
+        ] {
+            let options = IrregularOptions { objective, ..IrregularOptions::default() };
+            let prepared = prepare(&problem, &options).expect("prepared");
+            let mut state = State::new(&problem);
+            let mut setup = Work { spent: 0, limit: 100, omitted: false };
+            let mut first = candidates(&problem, &prepared, &options, &state, 0, &mut setup, 100);
+            place(&mut state, first.swap_remove(0));
+            if !open_objective(objective) {
+                // Two identical copies produce equal scores with different targets.
+                state.layouts.push(state.layouts[0].clone());
+                state.usage[0] += 1;
+                state.counts[0] += 1;
+            }
+            let run = |beam_width, per_call, omitted| {
+                let options = IrregularOptions { beam_width, ..options.clone() };
+                let mut work = Work { spent: 0, limit: 100, omitted };
+                let moves =
+                    candidates(&problem, &prepared, &options, &state, 0, &mut work, per_call)
+                        .into_iter()
+                        .map(|c| (c.target, c.source, c.placement))
+                        .collect::<Vec<_>>();
+                (moves, work)
+            };
+            for budget in [1, 5, 100] {
+                let (all, full) = run(32, budget, false);
+                assert!(all.len() < 32);
+                if budget == 100 {
+                    assert!(!full.omitted);
+                    assert!(all.len() > 2);
+                    if !open_objective(objective) {
+                        assert_eq!((all[0].0, all[1].0), (0, 1));
+                        assert_eq!(all[0].2, all[1].2);
+                    }
+                }
+                for width in [1, 2] {
+                    for omitted in [false, true] {
+                        let (moves, work) = run(width, budget, omitted);
+                        assert_eq!(moves, all[..width.min(all.len())]);
+                        assert_eq!(work.spent, full.spent);
+                        assert_eq!(work.omitted, omitted || full.omitted || all.len() > width);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn infeasible_lower_ranked_probes_do_not_mark_a_full_beam_truncated() {
+        use crate::irregular::tests::{bin, fixed_demand, rectangle};
+
+        let mut stock = bin(rectangle(2., 1.));
+        stock.quantity = Some(1);
+        let problem = IrregularProblem {
+            bins: vec![stock],
+            demands: vec![fixed_demand(rectangle(1., 1.), 2)],
+        };
+        let mut options = IrregularOptions::default();
+        let prepared = prepare(&problem, &options).expect("prepared");
+        let mut state = State::new(&problem);
+        let mut setup = Work { spent: 0, limit: 100, omitted: false };
+        let right = candidates(&problem, &prepared, &options, &state, 0, &mut setup, 100)
+            .into_iter()
+            .find(|c| c.placement.x == 1.)
+            .expect("right half");
+        place(&mut state, right);
+
+        options.beam_width = 1;
+        let mut work = Work { spent: 0, limit: 100, omitted: false };
+        let moves = candidates(&problem, &prepared, &options, &state, 0, &mut work, 100);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].placement.x, 0.);
+        assert!(work.spent > 1);
+        assert!(!work.omitted);
     }
 
     #[test]
