@@ -426,6 +426,36 @@ fn loading_zero_and_tiny_budgets_keep_complete_deterministic_incumbents() {
 }
 
 #[test]
+fn increasing_depth_groups_balance_on_depth_axles() {
+    let mut p = problem(1, 1, 2, vec![demand(1, 1, 1, 1), demand(1, 1, 1, 1)]);
+    p.unloading = UnloadingConstraint3D::IncreasingZ;
+    p.item_rules =
+        vec![StackItemRules3D::default(), StackItemRules3D { group_id: 1, ..Default::default() }];
+    p.packing.item_weights = vec![4, 4];
+    p.bin_rules = vec![LoadingBinRules3D {
+        axle_limits: Some(axles(FloorAxis3D::Z, 2, 4)),
+        ..Default::default()
+    }];
+    let s = solve(p.clone());
+    validate_loading_3d(&p, &s).expect("both delivery states balance");
+    assert_eq!(s.bin_count, 1);
+    assert_eq!(s.layouts[0].axle_loads, Some(AxleLoads3D { front: 4, rear: 4 }));
+    for stack in &s.layouts[0].stacks {
+        assert_eq!(stack.z, 1 - stack.items[0].demand_index as u32);
+    }
+}
+
+#[test]
+fn validator_rejects_a_stack_whose_mass_overflows_before_payload_accounting() {
+    let mut p = problem(1, 2, 1, vec![demand(1, 1, 1, 2)]);
+    let s = solve(p.clone());
+    assert_eq!(s.layouts[0].stacks[0].items.len(), 2);
+    p.packing.item_weights = vec![u64::MAX];
+    let err = validate_loading_3d(&p, &s).expect_err("two maximum weights");
+    assert!(err.to_string().contains("stack weight overflows"));
+}
+
+#[test]
 fn loading_u64_extremes_are_split_without_wrapping_weights_or_moments() {
     let mut problem = problem(1, 2, 1, vec![demand(1, 1, 1, 2)]);
     problem.packing.item_weights = vec![u64::MAX];

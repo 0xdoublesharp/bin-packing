@@ -265,6 +265,15 @@ mod tests {
         }
     }
     #[test]
+    fn evaluation_propagates_native_packing_limits() {
+        let opts = OptimizationOptions { beam_width: 65, ..Default::default() };
+        assert!(matches!(
+            problem().packing.evaluate(&[1, 0], &[], false, &opts),
+            Err(BinPackingError::InvalidConstraint { field, .. }) if field == "search"
+        ));
+    }
+
+    #[test]
     fn optimized_rectangular_profit_preserves_source_values() {
         let r = solve_2d_optimized(
             problem(),

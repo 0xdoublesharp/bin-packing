@@ -121,6 +121,68 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_last_pinwheel_still_reaches_the_sheet_bound() {
+        // Nineteen pieces cannot split evenly over five sheets. The pattern
+        // catalogue can omit the undemanded arm of the last pinwheel.
+        let p = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "stock".into(),
+                width: 10,
+                height: 10,
+                kerf: 0,
+                cost: 1.,
+                edge_kerf_relief: false,
+                quantity: Some(5),
+            }],
+            demands: [(4, 6, 10), (6, 4, 9)]
+                .into_iter()
+                .map(|(width, height, quantity)| RectDemand2D {
+                    name: width.to_string(),
+                    width,
+                    height,
+                    quantity,
+                    can_rotate: false,
+                })
+                .collect(),
+        };
+        let result = solve_2d(p.clone(), TwoDOptions { seed: Some(17), ..Default::default() })
+            .expect("auto");
+        assert_eq!(result.sheet_count, 5);
+        assert!(result.unplaced.is_empty());
+        validate_solution(&p, &result).expect("all nineteen parts");
+    }
+
+    #[test]
+    fn sampled_catalogue_materializes_every_named_row() {
+        // Eight labels across sixteen unit slots exceed the full Pareto
+        // catalogue. The sampled fallback may omit surplus copies only.
+        let p = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "stock".into(),
+                width: 4,
+                height: 4,
+                kerf: 0,
+                cost: 1.,
+                edge_kerf_relief: false,
+                quantity: None,
+            }],
+            demands: (0..8)
+                .map(|i| RectDemand2D {
+                    name: i.to_string(),
+                    width: 1,
+                    height: 1,
+                    quantity: 2,
+                    can_rotate: false,
+                })
+                .collect(),
+        };
+        let result = challenger(&p, &TwoDOptions::default(), None).expect("sampled witness");
+        assert!(result.metrics.notes.iter().any(|n| n.starts_with("sampled ")));
+        assert!(result.unplaced.is_empty());
+        validate_solution(&p, &result).expect("each source quantity must be preserved");
+    }
+
+    #[test]
     fn unit_depth_cuts_save_a_sheet_and_keep_the_blade_gap() {
         for k in [0, 1, 2] {
             let mut p = TwoDProblem {

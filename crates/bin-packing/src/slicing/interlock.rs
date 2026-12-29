@@ -7,7 +7,7 @@ use super::{Grid, Pattern, integer_prices, lane, select_via_lp, solve_master_lp}
 
 type Point = [u32; 3];
 /// Index into the slicing arena (followed by the leaves), and translation.
-type Assembly = Vec<(usize, Point)>;
+pub(super) type Assembly = Vec<(usize, Point)>;
 
 /// Try three centrally reflected pairs at corners of the bin. The first
 /// corner is fixed by reflection symmetry. Different rotations of the same

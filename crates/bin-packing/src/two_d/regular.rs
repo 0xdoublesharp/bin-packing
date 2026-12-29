@@ -344,6 +344,16 @@ mod tests {
     }
 
     #[test]
+    fn a_deeper_band_cannot_start_beyond_the_relieved_edge() {
+        assert_eq!(band_counts(5, [1, 9], [2, 4], 2, true), [2, 0]);
+        let p = repeated(8, 4, 4, 4, 3);
+        let (bands, _) = plan(&p.sheets[0], &p.demands[0]).expect("two full slots");
+        let parts = bands.placements(&p.demands[0], 0, 3);
+        assert_eq!(parts.len(), 2);
+        assert_eq!((parts[1].x, parts[1].y), (4, 0));
+    }
+
+    #[test]
     fn euclidean_steps_match_exhaustive_band_counts() {
         for p in 1..=8 {
             for q in 1..=8 {

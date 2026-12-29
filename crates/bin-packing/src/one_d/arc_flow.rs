@@ -898,6 +898,37 @@ mod tests {
     }
 
     #[test]
+    fn count_search_discards_an_incomplete_path_already_as_long_as_the_incumbent() {
+        let mut problem = singletons(2);
+        problem.demands[0].length = 4; // Both cuts fit on a single bar, including kerf.
+        let incumbent =
+            crate::one_d::solve_1d(problem.clone(), OneDOptions::default()).expect("one bar");
+        assert_eq!(incumbent.stock_count, 1);
+        let mut search = Search {
+            objective: Objective::Count,
+            problem: &problem,
+            rows: &[0],
+            graphs: &[],
+            incumbent,
+            remaining: vec![1],
+            usage: vec![1],
+            path: vec![(0, vec![1])],
+            waste: 5,
+            shares: vec![0.5],
+            memo: HashMap::new(),
+            memo_limit: 1,
+            budget: Budget::new(4),
+            states: 0,
+            patterns: 0,
+            truncated: None,
+        };
+        search.visit(1.).expect("pruned");
+        assert!(search.memo.is_empty());
+        assert_eq!(search.incumbent.stock_count, 1);
+        assert!(search.incumbent.unplaced.is_empty());
+    }
+
+    #[test]
     fn memo_updates_existing_entry_in_place_at_capacity() {
         let problem = singletons(2);
         let incumbent =
@@ -958,10 +989,17 @@ mod tests {
                 cost: 1.0,
                 available: None,
             }],
-            demands: vec![CutDemand1D { name: "cut".into(), length: 6, quantity: 3 }],
+            // The total length and GCD bound allow two bars, but no pair of sixes fits.
+            demands: vec![
+                CutDemand1D { name: "cut".into(), length: 6, quantity: 3 },
+                CutDemand1D { name: "short".into(), length: 2, quantity: 1 },
+            ],
         };
         let heuristic_only =
             OneDOptions { auto_exact_max_quantity: 0, improvement_rounds: 0, ..Default::default() };
+        assert!(
+            !crate::one_d::solve_1d_core(&non_tight, &heuristic_only).expect("incumbent").exact
+        );
         let solved =
             solve_with_objective_internal(non_tight, heuristic_only, Objective::Count, false)
                 .expect("arc-flow after non-exact incumbent");

@@ -13,6 +13,18 @@ pub(crate) fn use_parallel() -> bool {
     core_count() > 1
 }
 
+/// A caller may install a one-worker Rayon pool even on a multicore host.
+#[cfg(feature = "parallel")]
+pub(crate) fn multiple_workers() -> bool {
+    pool_can_split(use_parallel())
+}
+
+#[cfg(feature = "parallel")]
+fn pool_can_split(multicore: bool) -> bool {
+    // Do not initialize the global pool just to run on a single core.
+    multicore && rayon::current_num_threads() > 1
+}
+
 /// Number of hardware threads available to the process (cached after first call).
 #[cfg(feature = "parallel")]
 fn core_count() -> usize {
@@ -32,15 +44,14 @@ pub(crate) fn iteration_seed(base: u64, index: usize) -> u64 {
 /// Map indices `0..count` through a closure, collecting results in parallel
 /// when available. Each closure receives its index and must return `T`.
 ///
-/// When [`use_parallel`] is `true`, iterations execute on rayon's thread
-/// pool. Otherwise they run sequentially.
+/// Use Rayon only when more than one worker can process the range.
 pub(crate) fn par_map_indexed<T, F>(count: usize, f: F) -> Vec<T>
 where
     T: Send,
     F: Fn(usize) -> T + Send + Sync,
 {
     #[cfg(feature = "parallel")]
-    if count > 1 && use_parallel() {
+    if count > 1 && multiple_workers() {
         use rayon::prelude::*;
         return (0..count).into_par_iter().map(&f).collect();
     }
@@ -69,6 +80,21 @@ mod tests {
     #[test]
     fn use_parallel_returns_consistent_value() {
         assert_eq!(use_parallel(), core_count() > 1);
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn available_parallelism_respects_both_host_and_pool_limits() {
+        for workers in [1, 2] {
+            rayon::ThreadPoolBuilder::new().num_threads(workers).build().expect("pool").install(
+                || {
+                    assert!(!pool_can_split(false));
+                    assert_eq!(pool_can_split(true), workers > 1);
+                    assert_eq!(multiple_workers(), workers > 1 && use_parallel());
+                    assert_eq!(par_map_indexed(3, |i| i + 1), [1, 2, 3]);
+                },
+            );
+        }
     }
 
     #[test]

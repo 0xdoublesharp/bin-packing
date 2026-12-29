@@ -94,7 +94,7 @@ fn pivot(table: &mut [Row], leaving: usize, col: usize, divisor: i32, n: usize) 
 /// the objective coefficients of nonbasic slacks give fractional pattern
 /// multiplicities. Keep their whole parts and repack the small remainder.
 /// O(pivots × patterns × types) time, O(patterns × types) storage.
-fn relax(patterns: &[Counts], demand: &Counts, n: usize) -> Option<Plan> {
+fn relax(patterns: &[Counts], demand: &Counts, n: usize, pivot_limit: usize) -> Option<Plan> {
     let mut table = Vec::with_capacity(patterns.len() + 1);
     for pattern in patterns {
         let mut row = [0; TYPES + 1];
@@ -112,7 +112,7 @@ fn relax(patterns: &[Counts], demand: &Counts, n: usize) -> Option<Plan> {
     let mut basic: Vec<_> = (n..n + patterns.len()).collect();
     let mut columns: Vec<_> = (0..n).collect();
     let mut divisor = 1;
-    for pivots in 0..MAX_PIVOTS {
+    for pivots in 0..pivot_limit {
         let objective = &table[patterns.len()];
         let col = (0..n).min_by_key(|&j| objective[j])?;
         if objective[col] >= 0 {
@@ -229,7 +229,7 @@ pub(super) fn certified_cover(problem: &OneDProblem, limit: usize) -> Option<One
         &mut patterns,
         limit.min(MAX_PATTERNS),
     )?;
-    let Plan { prices, mut runs, pivots } = relax(&patterns, &demand, n)?;
+    let Plan { prices, mut runs, pivots } = relax(&patterns, &demand, n, MAX_PIVOTS)?;
 
     // Any nonnegative prices work here, even if the proposed basis was
     // wrong. Every one-bar load is covered by some enumerated pattern.
@@ -425,6 +425,26 @@ mod tests {
         assert!(check(&[(0, 1)], 1).is_none()); // missing shorter cut
         assert!(check(&[(0, 1), (1, 1)], 1).is_none()); // too many bars
         assert_eq!(check(&[(0, 1), (1, 1)], 2).expect("two valid bars").len(), 2);
+    }
+
+    #[test]
+    fn unfinished_relaxation_and_impossible_remainder_yield_no_partial_certificate() {
+        let patterns = [counts(2, 0), counts(0, 2)];
+        let demand = counts(1, 1);
+        assert!(relax(&patterns, &demand, 2, 1).is_none());
+        let plan = relax(&patterns, &demand, 2, MAX_PIVOTS).expect("half of each pattern");
+        assert!(plan.runs.is_empty());
+        // The fractional lower bound allows one bar, but neither pattern covers both cuts.
+        let mut residual = Residual {
+            patterns: &patterns,
+            prices: plan.prices,
+            per_bar: dot(&patterns[0], &plan.prices),
+            probes: 0,
+        };
+        let mut runs = Vec::new();
+        assert!(residual.complete(demand, 1, 2, &mut runs).is_none());
+        assert_eq!(residual.probes, patterns.len());
+        assert!(runs.is_empty());
     }
 
     #[test]

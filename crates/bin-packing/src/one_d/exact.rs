@@ -264,13 +264,9 @@ fn run_column_generation(
             break;
         };
         *bound = (*bound).max(priced.bound);
-        if *bound == config.incumbent_bars
-            || priced.value <= PRICE_SCALE
-            || !seen.insert(priced.pattern.clone())
-        {
+        if *bound == config.incumbent_bars || !priced.extend_pool(patterns, &mut seen) {
             break;
         }
-        patterns.push(priced.pattern);
         generated_patterns += 1;
     }
     generated_patterns
@@ -531,6 +527,17 @@ struct PricingResult {
     value: u64,
     bound: usize,
     pattern: Pattern,
+}
+
+impl PricingResult {
+    // Numerical noise in the dual LP must never let the same column enter twice.
+    fn extend_pool(self, patterns: &mut Vec<Pattern>, seen: &mut HashSet<Pattern>) -> bool {
+        if self.value <= PRICE_SCALE || !seen.insert(self.pattern.clone()) {
+            return false;
+        }
+        patterns.push(self.pattern);
+        true
+    }
 }
 
 fn solve_dual_lp(patterns: &[Pattern], quantities: &[usize]) -> Result<Vec<f64>> {
@@ -1104,6 +1111,34 @@ mod tests {
         assert!(!pattern_fits(&remaining, &infeasible));
         assert!(subtract_pattern(&mut remaining, &infeasible).is_none());
         assert_eq!(format!("{}", Pattern { counts: vec![1, 2, 3] }), "[1, 2, 3]");
+    }
+
+    #[test]
+    fn pricing_rejects_duplicate_columns_even_if_the_price_is_overstated() {
+        let column = super::PricingResult {
+            pattern: Pattern { counts: vec![1, 1] },
+            value: super::PRICE_SCALE + 1,
+            bound: 1,
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut patterns = Vec::new();
+        assert!(column.clone().extend_pool(&mut patterns, &mut seen));
+        assert!(!column.clone().extend_pool(&mut patterns, &mut seen));
+        assert_eq!(patterns, [column.pattern]);
+    }
+
+    #[test]
+    fn price_hash_folds_all_bytes_and_preserves_partial_writes() {
+        use std::hash::Hasher;
+        let mut joined = super::MixHasher::default();
+        joined.write(&[7, 8, 9]);
+        let mut pieces = super::MixHasher::default();
+        pieces.write(&[7]);
+        pieces.write(&[8, 9]);
+        assert_eq!(pieces.finish(), joined.finish());
+        let mut changed = super::MixHasher::default();
+        changed.write(&[6, 8, 9]);
+        assert_ne!(pieces.finish(), changed.finish());
     }
 
     #[test]

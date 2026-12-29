@@ -279,6 +279,8 @@ mod tests {
         let s = Sheet2D { kerf: 2, edge_kerf_relief: true, ..sheet(10, 10) };
         let parts = [place(0, 0, 9, 9), place(11, 0, 1, 4), place(0, 11, 4, 1)];
         assert_eq!(usable_drop_metrics(&s, &parts, 0), (10, 181));
+        let rects = parts.map(|p| Rect { x: p.x, y: p.y, width: p.width, height: p.height });
+        assert_eq!(usable_drop_metrics_rects(&s, &rects, 0), (10, 181));
     }
 
     #[test]

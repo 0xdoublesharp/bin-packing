@@ -226,6 +226,15 @@ mod tests {
         }
     }
     #[test]
+    fn evaluation_propagates_staged_packing_limits() {
+        let opts = OptimizationOptions { beam_width: 33, ..Default::default() };
+        assert!(matches!(
+            problem().packing.evaluate(&[1, 0], &[], false, &opts),
+            Err(crate::BinPackingError::InvalidConstraint { field, .. }) if field == "search"
+        ));
+    }
+
+    #[test]
     fn staged_profit_preserves_physical_trees_and_group_predecessors() {
         let r = solve_2d_staged_optimized(
             problem(),

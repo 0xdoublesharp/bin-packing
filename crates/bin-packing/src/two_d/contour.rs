@@ -1104,6 +1104,37 @@ mod tests {
     }
 
     #[test]
+    fn filling_the_center_of_a_pinwheel_still_leaves_no_through_cut() {
+        let mut p = ring(1, 0);
+        p.demands.push(RectDemand2D {
+            name: "center".into(),
+            width: 1,
+            height: 1,
+            quantity: 1,
+            can_rotate: false,
+        });
+        let fit = retry_candidate(&p, &TwoDOptions::default(), 1).expect("full pinwheel");
+        validate_solution(&p, &fit).expect("complete tiling");
+        assert!(!fit.guillotine);
+        let opts = TwoDOptions { guillotine_required: true, ..Default::default() };
+        assert!(retry_candidate(&p, &opts, 1).is_none());
+    }
+
+    #[test]
+    fn retry_respects_forced_rotation_and_copy_limits() {
+        let mut p = ring(1, 0);
+        let opts = TwoDOptions::default();
+        let stock = &mut p.sheets[0];
+        stock.width = 2;
+        stock.height = 13;
+        assert!(pack_one_sheet(stock, &p.demands, &[0], false).is_none());
+        assert!(retry_candidate(&p, &opts, 0).is_none());
+        let fit = retry_candidate(&p, &opts, 1).expect("four vertical pieces");
+        assert!(fit.layouts[0].placements.iter().all(|t| t.rotated));
+        validate_solution(&p, &fit).expect("forced rotation fits");
+    }
+
+    #[test]
     fn reports_slicing_even_without_a_cut_requirement() {
         let mut p = ring(2, 0);
         p.demands = [4, 6]

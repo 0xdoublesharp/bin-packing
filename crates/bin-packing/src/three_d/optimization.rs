@@ -248,6 +248,16 @@ mod tests {
         }
     }
     #[test]
+    fn subset_evaluation_propagates_invalid_beam_limits() {
+        let opts = OptimizationOptions { beam_width: 0, ..Default::default() };
+        let p = problem().packing;
+        assert!(matches!(
+            p.evaluate(&[0, 1], &[], false, &opts),
+            Err(crate::BinPackingError::InvalidConstraint { .. })
+        ));
+    }
+
+    #[test]
     fn optimized_spatial_profit_preserves_payload_and_source_values() {
         let r = solve_3d_optimized(
             problem(),

@@ -116,9 +116,10 @@ pub(super) fn solve(
                 ("local_search", strategy)
             }
         };
-        let Some((mut bins, _)) = scan_with_slack(problem, pieces, strategy, Some(limit))? else {
+        let (mut bins, missing) = scan_with_slack(problem, pieces, strategy, Some(limit))?;
+        if !missing.is_empty() {
             return Ok(None);
-        };
+        }
         if pass >= 2 {
             eliminate_bins(problem, &mut bins, options.improvement_rounds);
         }
@@ -298,19 +299,23 @@ mod tests {
     }
 
     #[test]
-    fn only_unbounded_scans_can_return_partial_orders() {
+    fn bounded_scans_stop_at_the_first_shortage_and_unbounded_scans_report_all() {
         let mut stock = bar(10, 0);
         stock.available = Some(1);
         let p = OneDProblem {
             stock: vec![stock],
-            demands: vec![CutDemand1D { name: "cut".into(), length: 6, quantity: 2 }],
+            demands: vec![CutDemand1D { name: "cut".into(), length: 6, quantity: 3 }],
         };
         let scan = |slack| {
             scan_with_slack(&p, p.expanded_pieces(), PlacementStrategy::BestFit, slack)
                 .expect("valid scan")
         };
-        let (placed, missing) = scan(None).expect("inventory shortfall");
+        let (placed, missing) = scan(None);
+        assert_eq!((placed.len(), missing.len()), (1, 2));
+        let (placed, missing) = scan(Some(Slack { losses: &[0], left: 0 }));
         assert_eq!((placed.len(), missing.len()), (1, 1));
-        assert!(scan(Some(Slack { losses: &[0], left: 0 })).is_none());
+        let (placed, missing) = scan(Some(Slack { losses: &[1], left: 0 }));
+        assert!(placed.is_empty());
+        assert_eq!(missing.len(), 1);
     }
 }

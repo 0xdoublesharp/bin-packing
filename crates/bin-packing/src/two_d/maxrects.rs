@@ -179,7 +179,7 @@ fn solve_with_strategy(
     problem: &TwoDProblem,
     options: &TwoDOptions,
     strategy: MaxRectsStrategy,
-    algorithm: &str,
+    algorithm: &'static str,
 ) -> Result<TwoDSolution> {
     let mut items = problem.expanded_items();
     sort_items_descending(&mut items);
@@ -700,52 +700,45 @@ pub(super) fn solve_fast_maxrects_ensemble(
         (MaxRectsStrategy::BestLongSideFit, "max_rects_best_long_side_fit"),
         (MaxRectsStrategy::ContactPoint, "max_rects_contact_point"),
     ];
-    let raws: Vec<_> = specs
+    best_fast_pack(problem, &items, options.min_usable_side, 1, specs)
+}
+
+// Only a sheet-count cap can interrupt a run. Keep a missing run out of the
+// ranking, and let the shared selector report errors just as in Auto.
+fn best_fast_pack<const N: usize>(
+    problem: &TwoDProblem,
+    items: &[ItemInstance2D],
+    min_usable_side: u32,
+    iterations: usize,
+    specs: [(MaxRectsStrategy, &'static str); N],
+) -> Result<TwoDSolution> {
+    let raws = specs
+        .map(|(strategy, name)| pack_fast_raw(problem, items, name, iterations, strategy, None));
+    let best_key = raws.iter().flatten().map(FastPackResult::primary_key).min();
+    let results = raws
         .into_iter()
-        .filter_map(|(strategy, name)| pack_fast_raw(problem, &items, name, 1, strategy, None))
-        .collect();
-    let best_key = raws.iter().map(FastPackResult::primary_key).min();
-    let mut best: Option<TwoDSolution> = None;
-    let mut last_err = None;
-    for raw in raws {
-        if best_key.is_some_and(|bk| raw.primary_key() > bk) {
-            continue;
-        }
-        match raw.into_solution(problem, &items, options.min_usable_side) {
-            Ok(sol) => {
-                if best.as_ref().is_none_or(|b| sol.is_better_than(b)) {
-                    best = Some(sol);
-                }
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    match best {
-        Some(sol) => Ok(sol),
-        None => Err(last_err.unwrap_or_else(|| {
-            crate::BinPackingError::Unsupported("maxrects ensemble produced no solution".into())
-        })),
-    }
+        .flatten()
+        .filter(|raw| Some(raw.primary_key()) == best_key)
+        .map(|raw| raw.into_solution(problem, items, min_usable_side));
+    super::select_auto_candidate(results, false, None)
 }
 
 pub(super) fn pack_with_order(
     problem: &TwoDProblem,
     options: &TwoDOptions,
     items: &[ItemInstance2D],
-    algorithm: &str,
+    algorithm: &'static str,
     iterations: usize,
     strategy: MaxRectsStrategy,
 ) -> Result<TwoDSolution> {
     if strategy != MaxRectsStrategy::DemandAware {
-        let raw =
-            pack_fast_raw(problem, items, "", iterations, strategy, None).ok_or_else(|| {
-                crate::BinPackingError::Unsupported(
-                    "maxrects stopped without a sheet-count limit".into(),
-                )
-            })?;
-        let mut sol = raw.into_solution(problem, items, options.min_usable_side)?;
-        sol.algorithm = algorithm.to_string();
-        return Ok(sol);
+        return best_fast_pack(
+            problem,
+            items,
+            options.min_usable_side,
+            iterations,
+            [(strategy, algorithm)],
+        );
     }
     let mut sheets = Vec::<SheetState>::new();
     let mut usage_counts = vec![0_usize; problem.sheets.len()];

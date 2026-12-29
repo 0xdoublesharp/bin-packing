@@ -144,7 +144,7 @@ def test_scope(core):
             body = code[offset:]
             visibility = r'(?:pub(?:\([^)]*\))? )?'
             module = re.match(visibility + r'mod (\w+);', body)
-            use = re.match(r'use [\w:]+;', body)
+            use = re.match(r'use [\w:]+(?:\{\w+(?:, \w+)*\})?;', body)
             probe = marker.group(1) and body.startswith(marker.group(1) + '{')
             if marker.group(1) and not probe:
                 raise ValueError(f'nested cfg(test) item needs explicit handling: {path}')
@@ -260,6 +260,14 @@ def run(command, log, env, cwd=None):
         raise RuntimeError(f'command exited {result.returncode}; see {log}')
 
 
+def coverage_metric(hit, total):
+    # A single missed line can round up to 100.00% in a large library.
+    percent = f'{100 * hit / total:.2f}%' if hit != total else '100%'
+    if hit < total and percent == '100.00%':
+        percent = '>99.99%'
+    return f'{percent} ({hit}/{total})'
+
+
 def measure(args, workspace=ROOT, source_dir='crates/bin-packing/src', package=None):
     output, target = args.output_dir.resolve(), args.target_dir.resolve()
     original = Path(os.environ.get('BIN_PACKING_SOURCE', str(workspace))).resolve()
@@ -281,10 +289,12 @@ def measure(args, workspace=ROOT, source_dir='crates/bin-packing/src', package=N
     profiles.mkdir()
     temporary = target / 'tmp'
     temporary.mkdir(exist_ok=True)
+    # LLVM's coverage map is independent of debugger symbols. Avoid generating
+    # debug info and incremental state for CI's disposable test build.
     env = dict(os.environ, CARGO_TARGET_DIR=str(target), RUSTC_WRAPPER='',
+               CARGO_PROFILE_TEST_DEBUG='0', CARGO_INCREMENTAL='0',
                LLVM_PROFILE_FILE=str(profiles / '%m-%p.profraw'),
                TMPDIR=str(temporary), TMP=str(temporary), TEMP=str(temporary))
-    env['RUSTFLAGS'] = env.get('RUSTFLAGS', '') + ' -C instrument-coverage -Z coverage-options=branch'
     toolchain = subprocess.check_output(['rustc', '+' + args.toolchain, '--print', 'sysroot'], text=True, env=env).strip()
     version = subprocess.check_output(['rustc', '+' + args.toolchain, '-vV'], text=True, env=env)
     host = next(line.removeprefix('host: ') for line in version.splitlines() if line.startswith('host: '))
@@ -294,7 +304,12 @@ def measure(args, workspace=ROOT, source_dir='crates/bin-packing/src', package=N
             raise ValueError(f'{name} missing; install llvm-tools for {args.toolchain}')
     sources = sorted(workspace.joinpath(source_dir).rglob('*.rs'))
     before = {str(path.relative_to(workspace)): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
-    command = ['cargo', '+' + args.toolchain, 'test', *(['-p', package] if package else ['--workspace']), '--all-targets',
+    # Instrument the library under measurement, including its instantiations
+    # in downstream tests. Dependencies and build scripts need no counters.
+    crate = json.dumps(package or 'bin-packing')
+    flags = f'profile.test.package.{crate}.rustflags=["-Cinstrument-coverage","-Zcoverage-options=branch"]'
+    command = ['cargo', '+' + args.toolchain, 'test', '-Zprofile-rustflags', '--config', flags,
+               *(['-p', package] if package else ['--workspace']), '--all-targets',
                '--all-features', '--locked', '--jobs', str(args.jobs), '--message-format=json']
     run(command, output / 'tests.log', env, cwd=workspace)
     artifacts = executable_artifacts((output / 'tests.log').read_text())
@@ -321,8 +336,8 @@ def measure(args, workspace=ROOT, source_dir='crates/bin-packing/src', package=N
                     'scope': 'Production Rust library, all features and Rust test targets; JS/browser execution and doctests excluded.'})
     (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     totals = summary['production_core']
-    print(f'Production lines: {totals["line_percent"]:.2f}% ({totals["lines_hit"]}/{totals["lines"]})')
-    print(f'Production branches: {totals["branch_percent"]:.2f}% ({totals["branches_hit"]}/{totals["branches"]})')
+    print('Production lines:', coverage_metric(totals['lines_hit'], totals['lines']))
+    print('Production branches:', coverage_metric(totals['branches_hit'], totals['branches']))
     print(f'Report: {output / "summary.json"}')
     if totals['line_percent'] < args.min_lines or totals['branch_percent'] < args.min_branches:
         raise ValueError('coverage is below the requested minimum')
@@ -337,8 +352,8 @@ def main():
     parser.add_argument('--target-dir', required=True, type=Path)
     parser.add_argument('--toolchain', default=DEFAULT_TOOLCHAIN)
     parser.add_argument('--jobs', type=int, default=4)
-    parser.add_argument('--min-lines', type=float, default=99.1)
-    parser.add_argument('--min-branches', type=float, default=99.1)
+    parser.add_argument('--min-lines', type=float, default=100)
+    parser.add_argument('--min-branches', type=float, default=100)
     args = parser.parse_args()
     if args.jobs < 1 or not 0 <= args.min_lines <= 100 or not 0 <= args.min_branches <= 100:
         parser.error('jobs must be positive and coverage minimums must be between 0 and 100')

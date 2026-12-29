@@ -426,6 +426,15 @@ mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "edge_kerf_relief")]
+    fn refinement_guide_requires_an_unrelieved_sheet() {
+        let mut p = problem(10, 8, &[(6, 4, true)]);
+        p.sheets[0].edge_kerf_relief = true;
+        RefinementGuide::new(&p);
+    }
+
+    #[test]
     fn geometric_bound_improves_naive_area_bound() {
         let shapes = [(6, 4, false), (4, 6, false), (4, 3, false)];
         let mut input = problem(10, 6, &shapes);

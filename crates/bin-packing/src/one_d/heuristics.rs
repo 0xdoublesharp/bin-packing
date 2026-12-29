@@ -205,7 +205,7 @@ pub(super) fn solve_portfolio(
     ];
 
     let runs = options.multistart_runs.max(1);
-    let run_results = crate::parallel::ordered_runs(runs, |run| {
+    let run_results = crate::parallel::ordered_runs(runs, |run| -> Result<_> {
         let mut rng = SmallRng::seed_from_u64(crate::parallel::iteration_seed(base_seed, run));
         let mut pieces = baseline_pieces.clone();
         perturb_piece_order(&mut pieces, &mut rng);
@@ -215,51 +215,46 @@ pub(super) fn solve_portfolio(
 
         let bin_cap =
             (cutoff != usize::MAX).then(|| cutoff.saturating_add(options.improvement_rounds));
-        let pack_result = pack_ordered_capped(problem, pieces, strategy, bin_cap);
-        match pack_result {
-            Ok((mut bins, unplaced)) => {
-                if cutoff != usize::MAX
-                    && (!unplaced.is_empty()
-                        || bins.len() >= cutoff.saturating_add(options.improvement_rounds))
-                {
-                    return Ok(None);
-                }
-                if unplaced.is_empty() {
-                    eliminate_bins(problem, &mut bins, options.improvement_rounds);
-                }
-                if cutoff != usize::MAX {
-                    if bins.len() >= cutoff {
-                        return Ok(None);
-                    }
-                    for piece in bins.iter_mut().flat_map(|bin| &mut bin.pieces) {
-                        piece.name.clone_from(&problem.demands[piece.demand_index].name);
-                    }
-                }
-                Ok(Some(OneDSolution::from_bins(
-                    "local_search",
-                    false,
-                    None,
-                    &problem.stock,
-                    &bins,
-                    &unplaced,
-                    SolverMetrics1D {
-                        iterations: 0,
-                        generated_patterns: 0,
-                        enumerated_patterns: 0,
-                        explored_states: 0,
-                        notes: vec![format!(
-                            "run {} used {}",
-                            run + 1,
-                            match strategy {
-                                PlacementStrategy::FirstFit => "first_fit",
-                                PlacementStrategy::BestFit => "best_fit",
-                            }
-                        )],
-                    },
-                )))
-            }
-            Err(err) => Err(err),
+        let (mut bins, unplaced) = pack_ordered_capped(problem, pieces, strategy, bin_cap)?;
+        if cutoff != usize::MAX
+            && (!unplaced.is_empty()
+                || bins.len() >= cutoff.saturating_add(options.improvement_rounds))
+        {
+            return Ok(None);
         }
+        if unplaced.is_empty() {
+            eliminate_bins(problem, &mut bins, options.improvement_rounds);
+        }
+        if cutoff != usize::MAX {
+            if bins.len() >= cutoff {
+                return Ok(None);
+            }
+            for piece in bins.iter_mut().flat_map(|bin| &mut bin.pieces) {
+                piece.name.clone_from(&problem.demands[piece.demand_index].name);
+            }
+        }
+        Ok(Some(OneDSolution::from_bins(
+            "local_search",
+            false,
+            None,
+            &problem.stock,
+            &bins,
+            &unplaced,
+            SolverMetrics1D {
+                iterations: 0,
+                generated_patterns: 0,
+                enumerated_patterns: 0,
+                explored_states: 0,
+                notes: vec![format!(
+                    "run {} used {}",
+                    run + 1,
+                    match strategy {
+                        PlacementStrategy::FirstFit => "first_fit",
+                        PlacementStrategy::BestFit => "best_fit",
+                    }
+                )],
+            },
+        )))
     });
 
     for (run, result) in run_results.enumerate() {
@@ -362,9 +357,7 @@ fn pack_short_order(
             bins.push(PackedBin::new(0));
             (bins.len() - 1, capacity - piece.length)
         };
-        if !bins[i].add_piece(piece, stock) {
-            return Err(BinPackingError::Unsupported("bar rejected a fitting cut".into()));
-        }
+        add_fitting_cut(&mut bins[i], piece, stock, "bar rejected a fitting cut")?;
         remaining[i] = waste;
         debug_assert_eq!(waste, bins[i].remaining_length(stock));
     }
@@ -467,13 +460,23 @@ fn pack_indexed(
             bins.push(PackedBin::new(0));
             bins.len() - 1
         };
-        if !bins[i].add_piece(piece, stock) {
-            return Err(BinPackingError::Unsupported("indexed bar rejected a fitting cut".into()));
-        }
+        add_fitting_cut(&mut bins[i], piece, stock, "indexed bar rejected a fitting cut")?;
         let free = bins[i].remaining_length(stock).saturating_sub(stock.kerf);
         rooms.update(i, free, (), 1);
     }
     Ok((bins, unplaced))
+}
+
+fn add_fitting_cut(
+    bin: &mut PackedBin,
+    piece: PieceInstance,
+    stock: &Stock1D,
+    error: &'static str,
+) -> Result<()> {
+    if !bin.add_piece(piece, stock) {
+        return Err(BinPackingError::Unsupported(error.into()));
+    }
+    Ok(())
 }
 
 fn pack_scanned(
@@ -481,16 +484,17 @@ fn pack_scanned(
     ordered_pieces: Vec<PieceInstance>,
     strategy: PlacementStrategy,
 ) -> Result<Packing> {
-    scan_with_slack(problem, ordered_pieces, strategy, None)?
-        .ok_or_else(|| BinPackingError::Unsupported("unbounded stock scan stopped early".into()))
+    scan_with_slack(problem, ordered_pieces, strategy, None)
 }
 
+// Like an indexed restart, a bounded scan stops at the first unplaced cut.
+// Only unbounded scans must report all shortages to the caller.
 fn scan_with_slack(
     problem: &OneDProblem,
     ordered_pieces: Vec<PieceInstance>,
     strategy: PlacementStrategy,
     mut slack: Option<mixed::Slack<'_>>,
-) -> Result<Option<Packing>> {
+) -> Result<Packing> {
     let mut bins: Vec<PackedBin> = Vec::new();
     let mut usage_counts = vec![0_usize; problem.stock.len()];
     let mut unplaced = Vec::new();
@@ -506,42 +510,38 @@ fn scan_with_slack(
             min = min.min(piece.length);
         }
     }
-    for (piece_index, piece) in ordered_pieces.iter().enumerate() {
+    let mut remaining = ordered_pieces.into_iter();
+    while let Some(piece) = remaining.next() {
         let min_future = shortest.pop();
-        if let Some(bin_index) = choose_existing_bin(problem, &bins, piece, strategy) {
+        if let Some(bin_index) = choose_existing_bin(problem, &bins, &piece, strategy) {
             let stock_index = bins[bin_index].stock_index;
             let stock = &problem.stock[stock_index];
-            let inserted = bins[bin_index].add_piece(piece.clone(), stock);
+            let inserted = bins[bin_index].add_piece(piece, stock);
             debug_assert!(inserted, "existing feasibility check failed");
             continue;
         }
 
         if let Some(stock_index) = choose_new_stock(
             problem,
-            piece,
+            &piece,
             &usage_counts,
             &bins,
-            &ordered_pieces[piece_index + 1..],
+            remaining.as_slice(),
             strategy,
             min_future,
-        ) {
-            if let Some(limit) = &mut slack
-                && !limit.charge(stock_index)
-            {
-                return Ok(None);
-            }
-            bins.push(open_bin(problem, stock_index, piece)?);
+        ) && slack.as_mut().is_none_or(|limit| limit.charge(stock_index))
+        {
+            bins.push(open_bin(problem, stock_index, &piece)?);
             usage_counts[stock_index] = usage_counts[stock_index].saturating_add(1);
-        } else if slack.is_some() {
-            // A bounded trial competes with a complete incumbent. It
-            // cannot win once even one cut is unplaced.
-            return Ok(None);
         } else {
-            unplaced.push(piece.clone());
+            unplaced.push(piece);
+            if slack.is_some() {
+                break;
+            }
         }
     }
 
-    Ok(Some((bins, unplaced)))
+    Ok((bins, unplaced))
 }
 
 // A rejected cut after stock selection is an internal inconsistency,
@@ -1085,6 +1085,18 @@ mod tests {
             assert_eq!(bars[1].pieces[1].demand_index, 3);
             assert!(bars.iter().all(|bar| bar.used_length() == 10));
         }
+    }
+
+    #[test]
+    fn short_scan_skips_an_oversized_cut_without_spending_inventory() {
+        let p = order(6, Some(1), &[(7, 1), (6, 1)]);
+        let (packed, missing) =
+            pack_short_order(&p.stock[0], p.expanded_pieces(), PlacementStrategy::FirstFit)
+                .expect("scan");
+        assert_eq!(packed.len(), 1);
+        assert_eq!(packed[0].used_length(), 6);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].length, 7);
     }
 
     #[test]

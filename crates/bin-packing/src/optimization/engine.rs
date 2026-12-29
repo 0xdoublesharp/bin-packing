@@ -379,6 +379,7 @@ mod tests {
     #[derive(Clone)]
     struct MockModel {
         quantities: Vec<usize>,
+        crop_error: Option<BinPackingError>,
     }
 
     impl Model for MockModel {
@@ -393,7 +394,7 @@ mod tests {
             1
         }
         fn dimensions(&self) -> Vec<u32> {
-            vec![10]
+            vec![10, 10]
         }
         fn count_bound(&self) -> usize {
             1
@@ -411,6 +412,11 @@ mod tests {
             _one_bin: bool,
             _options: &OptimizationOptions,
         ) -> Result<Candidate<Self, Self::Solution>> {
+            if extents[0] < 7
+                && let Some(error) = &self.crop_error
+            {
+                return Err(error.clone());
+            }
             Ok(Candidate {
                 problem: self.clone(),
                 solution: (),
@@ -428,9 +434,47 @@ mod tests {
     }
 
     #[test]
+    fn fixed_objectives_prioritize_count_or_cost_after_fulfilment() {
+        let model = MockModel { quantities: vec![1], crop_error: None };
+        let make = || model.evaluate(&[1], &[10, 10], false, &Default::default()).expect("full");
+        let mut cheap = make();
+        cheap.containers = 2;
+        let mut small = make();
+        small.cost = 2.0;
+        let rank = |objective| compare(&cheap, &small, objective, &[1], &[], &[]);
+        assert_eq!(rank(PackingObjective::TotalCost), Ordering::Less);
+        for objective in [PackingObjective::BinCount, PackingObjective::Feasibility] {
+            assert_eq!(rank(objective), Ordering::Greater);
+        }
+    }
+
+    #[test]
+    fn open_search_recovers_from_an_infeasible_crop_and_propagates_other_errors() {
+        let search = |error| {
+            solve(
+                OptimizationProblem {
+                    packing: MockModel { quantities: vec![1], crop_error: Some(error) },
+                    profits: vec![],
+                    minimum_quantities: vec![],
+                },
+                OptimizationOptions {
+                    objective: PackingObjective::OpenDimensionX,
+                    ..Default::default()
+                },
+            )
+        };
+        let solution =
+            search(BinPackingError::Infeasible2D { item: "wide".into(), width: 7, height: 1 })
+                .expect("wider stock fits");
+        assert_eq!(solution.report.open_extents, [7, 10]);
+        let error = invalid("inventory", "stock unavailable");
+        assert!(matches!(search(error.clone()), Err(e) if e == error));
+    }
+
+    #[test]
     fn knapsack_with_single_eval_and_all_mandatory_is_not_truncated() {
         let problem = OptimizationProblem {
-            packing: MockModel { quantities: vec![2, 1] },
+            packing: MockModel { quantities: vec![2, 1], crop_error: None },
             profits: vec![5.0, 3.0],
             minimum_quantities: vec![2, 1],
         };
@@ -451,7 +495,7 @@ mod tests {
     #[test]
     fn overflowing_requested_quantity_sum_returns_invalid_constraint() {
         let problem = OptimizationProblem {
-            packing: MockModel { quantities: vec![usize::MAX, 1] },
+            packing: MockModel { quantities: vec![usize::MAX, 1], crop_error: None },
             profits: vec![1.0, 1.0],
             minimum_quantities: Vec::new(),
         };

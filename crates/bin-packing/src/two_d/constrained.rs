@@ -805,10 +805,7 @@ fn repair_bins(
         if repair_capacity_insufficient(problem, &child, target) {
             continue;
         }
-        let key = state_key(&child);
-        let duplicate =
-            if visited.len() < 4_096 { !visited.insert(key) } else { visited.contains(&key) };
-        if duplicate {
+        if seen_repair(&mut visited, state_key(&child)) {
             continue;
         }
         let (choices, omitted) = repair_choices(problem, initial_free, &child, target, options);
@@ -1497,8 +1494,15 @@ fn repair_capacity_insufficient(
 
 type PlacementKey = (usize, u32, u32, u32, u32, bool);
 type GeometryKey = Vec<(usize, Vec<PlacementKey>)>;
+type RepairKey = (GeometryKey, Vec<usize>);
 
-fn state_key(state: &State) -> (GeometryKey, Vec<usize>) {
+// A full cache can still reject known duplicates. A miss must always
+// reach the search, even when there is no room to remember it.
+fn seen_repair(visited: &mut BTreeSet<RepairKey>, key: RepairKey) -> bool {
+    if visited.len() < 4_096 { !visited.insert(key) } else { visited.contains(&key) }
+}
+
+fn state_key(state: &State) -> RepairKey {
     let mut geometry: GeometryKey = state
         .bins
         .iter()
@@ -2970,6 +2974,16 @@ mod tests {
             assert_eq!(best.used, [copies, 0]);
             assert_eq!(best.cost, copies as f64);
         }
+    }
+
+    #[test]
+    fn a_full_repair_cache_still_filters_hits_and_admits_misses() {
+        let key = |i| (vec![], vec![i]);
+        let mut seen = (0..4095).map(key).collect();
+        assert!(!seen_repair(&mut seen, key(4095)));
+        assert!(seen_repair(&mut seen, key(0)));
+        assert!(!seen_repair(&mut seen, key(4096)));
+        assert_eq!(seen.len(), 4096);
     }
 
     #[test]

@@ -365,27 +365,79 @@ fn sweep(
             layouts.push(IndexedLayout2D { stock_index: id, placements: Vec::new() });
         }
         let selected = index.min(layouts.len() - 1);
-        let layout = &mut layouts[selected];
-        if layout
-            .placements
-            .iter()
-            .any(|(other, q)| !separated(&p, gaps[row], q, gaps[*other], problem.sheets[id].kerf))
-        {
-            return Err(BinPackingError::InvalidSolution {
-                reason: "directional clearance".into(),
-            });
-        }
-        layout.placements.push((row, p));
+        append_checked(&mut layouts[selected], gaps, row, p, problem.sheets[id].kerf)?;
     }
     let mut s = evaluate_layouts(&index_names(problem), layouts, min_usable_side)?;
     s.algorithm = "spaced".into();
     restore_indices(problem, s).map(Some)
 }
 
+fn append_checked(
+    layout: &mut IndexedLayout2D,
+    gaps: &[Clearance2D],
+    row: usize,
+    p: Placement2D,
+    kerf: u32,
+) -> Result<()> {
+    if layout.placements.iter().any(|(other, q)| !separated(&p, gaps[row], q, gaps[*other], kerf)) {
+        return Err(BinPackingError::InvalidSolution { reason: "directional clearance".into() });
+    }
+    layout.placements.push((row, p));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::two_d::{CandidateOptions2D, RectDemand2D, solve_2d_clearance_candidates};
+
+    #[test]
+    fn shelves_break_price_density_ties_by_area_and_reject_cost_overflow() {
+        let stock = Sheet2D {
+            name: "small".into(),
+            width: 5,
+            height: 5,
+            cost: 1.0,
+            quantity: None,
+            kerf: 0,
+            edge_kerf_relief: false,
+        };
+        let large = Sheet2D { name: "large".into(), width: 10, cost: 2.0, ..stock.clone() };
+        let mut problem = TwoDProblem {
+            sheets: vec![stock, large],
+            demands: vec![RectDemand2D {
+                name: "tile".into(),
+                width: 5,
+                height: 5,
+                quantity: 2,
+                can_rotate: false,
+            }],
+        };
+        let gaps = [Clearance2D::default()];
+        let result = shelves(&problem, &gaps, 0, false).expect("solve").expect("fits");
+        assert_eq!(result.stock_indices, [1]);
+        problem.sheets.truncate(1);
+        problem.sheets[0].cost = f64::MAX;
+        assert!(matches!(
+            shelves(&problem, &gaps, 0, false),
+            Err(BinPackingError::Unsupported(message)) if message.contains("total sheet cost")
+        ));
+    }
+
+    #[test]
+    fn directional_validation_does_not_commit_a_bad_gap() {
+        let mut layout = IndexedLayout2D { stock_index: 0, placements: vec![] };
+        let gaps = [Clearance2D { right: 3, ..Default::default() }, Clearance2D::default()];
+        let part =
+            |x| Placement2D { name: "p".into(), x, y: 0, width: 2, height: 2, rotated: false };
+        append_checked(&mut layout, &gaps, 0, part(0), 1).expect("first");
+        assert!(matches!(
+            append_checked(&mut layout, &gaps, 1, part(4), 1),
+            Err(BinPackingError::InvalidSolution { reason }) if reason == "directional clearance"
+        ));
+        assert_eq!(layout.placements.len(), 1);
+        append_checked(&mut layout, &gaps, 1, part(5), 1).expect("exact margin");
+    }
 
     #[test]
     fn shelves_skip_oversize_parts_and_respect_larger_incoming_top_gaps() {

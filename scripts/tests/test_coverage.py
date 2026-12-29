@@ -12,6 +12,18 @@ SPEC.loader.exec_module(REPORT)
 
 
 class CoverageTests(unittest.TestCase):
+    def test_only_complete_coverage_is_displayed_as_full(self):
+        self.assertEqual(REPORT.coverage_metric(30163, 30164), '>99.99% (30163/30164)')
+        self.assertEqual(REPORT.coverage_metric(30164, 30164), '100% (30164/30164)')
+        self.assertEqual(REPORT.coverage_metric(2, 3), '66.67% (2/3)')
+
+    def test_grouped_test_import_does_not_hide_following_production_code(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'lib.rs'
+            path.write_text('#[cfg(test)]\nuse super::{Bin3D, BoxDemand3D};\nfn live() {}\n')
+            ranges, _ = REPORT.test_scope(path.parent)
+            self.assertEqual(ranges[path.resolve()], [(1, 2)])
+
     def test_cfg_markers_inside_production_literals_and_comments_are_not_test_code(self):
         samples = [
             'fn text() -> &\'static str { r#"\n#[cfg(test)]\nmod tests {}\n"# }\nfn live() {}\n',

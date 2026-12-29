@@ -32,14 +32,19 @@ pub(super) fn prepare(problem: &TwoDProblem, options: &TwoDOptions) -> Result<Tw
     Ok(indexed)
 }
 
+fn invalid_candidate() -> BinPackingError {
+    BinPackingError::Unsupported(
+        "experimental candidate failed independent layout validation".into(),
+    )
+}
+
+fn demand_index(problem: &TwoDProblem, name: &str) -> Result<usize> {
+    problem.demands.iter().position(|d| d.name == name).ok_or_else(invalid_candidate)
+}
+
 // O(P^2 + P D + S T) independent readback of source identity, stock limits,
 // orientation, effective bounds, pairwise blade gaps and exact demand conservation.
 pub(super) fn validate_solution(problem: &TwoDProblem, solution: &TwoDSolution) -> Result<()> {
-    let bad = || {
-        BinPackingError::Unsupported(
-            "experimental candidate failed independent layout validation".into(),
-        )
-    };
     let mut counts = vec![0usize; problem.demands.len()];
     let mut stocks = vec![0usize; problem.sheets.len()];
     for layout in &solution.layouts {
@@ -48,22 +53,18 @@ pub(super) fn validate_solution(problem: &TwoDProblem, solution: &TwoDSolution) 
             .iter()
             .enumerate()
             .find(|(_, s)| s.name == layout.sheet_name)
-            .ok_or_else(bad)?;
+            .ok_or_else(invalid_candidate)?;
         if (layout.width, layout.height) != (stock.width, stock.height) {
-            return Err(bad());
+            return Err(invalid_candidate());
         }
         stocks[index] += 1;
         if stock.quantity.is_some_and(|q| stocks[index] > q) {
-            return Err(bad());
+            return Err(invalid_candidate());
         }
         let (bound_width, bound_height) = super::model::effective_bounds(stock);
         for (i, p) in layout.placements.iter().enumerate() {
-            let (index, demand) = problem
-                .demands
-                .iter()
-                .enumerate()
-                .find(|(_, d)| d.name == p.name)
-                .ok_or_else(bad)?;
+            let index = demand_index(problem, &p.name)?;
+            let demand = &problem.demands[index];
             let dimensions = if p.rotated {
                 (demand.height, demand.width)
             } else {
@@ -78,7 +79,7 @@ pub(super) fn validate_solution(problem: &TwoDProblem, solution: &TwoDSolution) 
                 || u64::from(p.x) + u64::from(p.width) > u64::from(bound_width)
                 || u64::from(p.y) + u64::from(p.height) > u64::from(bound_height)
             {
-                return Err(bad());
+                return Err(invalid_candidate());
             }
             counts[index] += 1;
             for q in &layout.placements[..i] {
@@ -88,27 +89,23 @@ pub(super) fn validate_solution(problem: &TwoDProblem, solution: &TwoDSolution) 
                     || u64::from(p.y) + u64::from(p.height) + k <= u64::from(q.y)
                     || u64::from(q.y) + u64::from(q.height) + k <= u64::from(p.y))
                 {
-                    return Err(bad());
+                    return Err(invalid_candidate());
                 }
             }
         }
     }
     for d in &solution.unplaced {
-        let (index, source) = problem
-            .demands
-            .iter()
-            .enumerate()
-            .find(|(_, source)| source.name == d.name)
-            .ok_or_else(bad)?;
+        let index = demand_index(problem, &d.name)?;
+        let source = &problem.demands[index];
         if (d.width, d.height, d.can_rotate) != (source.width, source.height, source.can_rotate) {
-            return Err(bad());
+            return Err(invalid_candidate());
         }
         counts[index] = counts[index].saturating_add(d.quantity);
     }
     if counts.iter().zip(&problem.demands).any(|(&n, d)| n != d.quantity)
         || solution.sheet_count != solution.layouts.len()
     {
-        return Err(bad());
+        return Err(invalid_candidate());
     }
     Ok(())
 }
@@ -125,23 +122,34 @@ pub(super) fn restore(
     mut solution: TwoDSolution,
 ) -> Result<TwoDSolution> {
     validate_solution(indexed, &solution)?;
-    for layout in &mut solution.layouts {
-        for p in &mut layout.placements {
-            let demand =
-                indexed.demands.iter().position(|d| d.name == p.name).ok_or_else(|| {
-                    BinPackingError::Unsupported("unknown experimental demand identity".into())
-                })?;
-            p.name = original.demands[demand].name.clone();
-        }
-    }
-    for d in &mut solution.unplaced {
-        let index =
-            indexed.demands.iter().position(|source| source.name == d.name).ok_or_else(|| {
-                BinPackingError::Unsupported("unknown experimental unplaced identity".into())
-            })?;
-        d.name = original.demands[index].name.clone();
+    let placed = solution.layouts.iter_mut().flat_map(|l| &mut l.placements).map(|p| &mut p.name);
+    for name in placed.chain(solution.unplaced.iter_mut().map(|d| &mut d.name)) {
+        let index = demand_index(indexed, name)?;
+        name.clone_from(&original.demands[index].name);
     }
     Ok(solution)
+}
+
+pub(super) fn validated(problem: &TwoDProblem, candidate: TwoDSolution) -> Option<TwoDSolution> {
+    validate_solution(problem, &candidate).ok()?;
+    Some(candidate)
+}
+
+// A failed trial contributes no probes. A rejected layout still consumed
+// its reported effort, but must never replace the validated incumbent.
+fn consider_trial(
+    problem: &TwoDProblem,
+    best: &mut TwoDSolution,
+    trial: Result<TwoDSolution>,
+) -> usize {
+    let Ok(candidate) = trial else { return 0 };
+    let effort = candidate.metrics.explored_states;
+    if let Some(candidate) = validated(problem, candidate)
+        && candidate.is_better_than(best)
+    {
+        *best = candidate;
+    }
+    effort
 }
 
 pub(super) fn demand_aware(problem: TwoDProblem, mut options: TwoDOptions) -> Result<TwoDSolution> {
@@ -153,25 +161,15 @@ pub(super) fn demand_aware(problem: TwoDProblem, mut options: TwoDOptions) -> Re
     if !options.guillotine_required {
         let mut items = indexed.expanded_items();
         maxrects::sort_items_descending(&mut items);
-        let effort = match maxrects::pack_with_order(
+        let trial = maxrects::pack_with_order(
             &indexed,
             &options,
             &items,
             "demand_aware",
             1,
             MaxRectsStrategy::DemandAware,
-        ) {
-            Ok(candidate) => {
-                let effort = candidate.metrics.explored_states;
-                if validate_solution(&indexed, &candidate).is_ok()
-                    && candidate.is_better_than(&best)
-                {
-                    best = candidate;
-                }
-                effort
-            }
-            Err(_) => 0,
-        };
+        );
+        let effort = consider_trial(&indexed, &mut best, trial);
         best.metrics.explored_states = baseline_states.saturating_add(effort);
         best.metrics.iterations = baseline_iterations.saturating_add(1);
         best.metrics.notes.push(format!("opt-in demand-aware search scored {effort} shortlisted candidates; baseline retained unless improved; no optimality claim"));
@@ -228,6 +226,19 @@ mod tests {
         assert!(
             matches!(validate_solution(problem, solution), Err(BinPackingError::Unsupported(reason)) if reason == "experimental candidate failed independent layout validation")
         );
+    }
+
+    #[test]
+    fn failed_and_invalid_trials_retain_the_incumbent_and_charge_only_measured_work() {
+        let (problem, valid) = fixture();
+        let mut best = valid.clone();
+        let error = BinPackingError::Unsupported("failed trial".into());
+        assert_eq!(consider_trial(&problem, &mut best, Err(error)), 0);
+        let mut forged = valid.clone();
+        forged.sheet_count = 0;
+        forged.metrics.explored_states = 19;
+        assert_eq!(consider_trial(&problem, &mut best, Ok(forged)), 19);
+        assert_eq!(best, valid);
     }
 
     #[test]

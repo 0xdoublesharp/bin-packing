@@ -278,6 +278,16 @@ mod tests {
         }
     }
     #[test]
+    fn subset_evaluation_propagates_invalid_beam_limits() {
+        let opts = OptimizationOptions { beam_width: 0, ..Default::default() };
+        let p = problem().packing;
+        assert!(matches!(
+            p.evaluate(&[0, 1], &[], false, &opts),
+            Err(BinPackingError::InvalidConstraint { .. })
+        ));
+    }
+
+    #[test]
     fn loading_profit_retains_nesting_payload_and_indexed_rules() {
         let r = solve_loading_3d_optimized(
             problem(),

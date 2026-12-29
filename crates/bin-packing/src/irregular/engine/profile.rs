@@ -7,8 +7,8 @@ pub(super) const MAX_BANDS: usize = 32;
 pub(super) const MAX_FRONTS: usize = 8192;
 
 /// Horizontal coordinates are measured in powers of two. Each piece spans
-/// at most 2^16 ticks, so even the sum of 64 pieces over 64 samples, with
-/// a penalty for every step, fits comfortably in i64.
+/// at most 2^16 ticks. Even the large sweep's 10,000 pieces and 512 samples
+/// fit in i64, including adjacent differences and the length penalty.
 type Tick = i64;
 
 #[derive(Debug)]
@@ -430,6 +430,14 @@ pub(super) fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_band_requires_a_complete_pitch() {
+        // With only one candidate, rounding the binary pitch up to four
+        // leaves a height-three strip without a usable band.
+        assert!(Sweep::new(1, 3., 1., 0., 1).is_none());
+        assert!(Sweep::new(1, 4., 1., 0., 1).is_some());
+    }
 
     #[test]
     fn profile_steps_preserve_the_two_limits_at_a_notch() {

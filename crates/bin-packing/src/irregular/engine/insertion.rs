@@ -626,6 +626,18 @@ mod tests {
     }
 
     #[test]
+    fn a_negative_pair_translation_cannot_cross_the_left_wall() {
+        // Even a sub-tolerance displacement matters at a hard stock edge.
+        // Translate the first triangle's local frame slightly to the left.
+        let d = 1e-13;
+        let a = [(-d, 0.), (3. - d, 0.), (-d, 4.), (-d, 0.)];
+        let b = [(3., 0.), (3., 4.), (0., 4.), (3., 0.)];
+        let pieces = [Piece::new(0, &a, 0.), Piece::new(1, &b, 0.)];
+        assert!(flush_contacts(&pieces[0], &pieces[1], 0.) < 0.);
+        assert!(paired_rows(&pieces, &[6., 6.], &[1, 1], 4., 0.).is_none());
+    }
+
+    #[test]
     fn complementary_triangles_need_normal_clearance_and_room_between_shelves() {
         let mut pieces = Vec::new();
         for (row, scale) in [(0, 1.), (2, 2.)] {

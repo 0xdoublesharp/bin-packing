@@ -94,68 +94,42 @@ pub(super) fn solve_rotation_search(
     }
     let trials = if winner.is_some() { 1 } else { runs };
     let base_seed = options.seed.unwrap_or(0x524F_5441_5445_5253);
-    let mut best: Option<TwoDSolution> = None;
-    let mut last_error = None;
 
-    // Retain at most 32 completed candidates, instead of every assignment's
-    // layouts. Ordered batches preserve deterministic tie and error selection.
-    for start in (0..trials).step_by(32) {
-        let count = (trials - start).min(32);
-        let results = crate::parallel::par_map_indexed(count, |offset| {
-            let run = winner.unwrap_or(start + offset);
-            let mut mask = if exhaustive {
-                vec![run as u64]
+    let results = crate::parallel::ordered_runs(trials, |index| {
+        let run = winner.unwrap_or(index);
+        let mut mask = if exhaustive {
+            vec![run as u64]
+        } else {
+            let mut rng = SmallRng::seed_from_u64(crate::parallel::iteration_seed(base_seed, run));
+            (0..k.div_ceil(64)).map(|_| rng.next_u64()).collect()
+        };
+        for &(bit, rotated) in &forced {
+            let word = &mut mask[bit / 64];
+            let flag = 1u64 << (bit % 64);
+            if rotated {
+                *word |= flag;
             } else {
-                let mut rng =
-                    SmallRng::seed_from_u64(crate::parallel::iteration_seed(base_seed, run));
-                (0..k.div_ceil(64)).map(|_| rng.next_u64()).collect()
-            };
-            for &(bit, rotated) in &forced {
-                let word = &mut mask[bit / 64];
-                let flag = 1u64 << (bit % 64);
-                if rotated {
-                    *word |= flag;
-                } else {
-                    *word &= !flag;
-                }
-            }
-            let mut items = apply_rotation_mask(problem, &rotatable, &mask);
-            maxrects::sort_items_descending(&mut items);
-            maxrects::pack_with_order(
-                problem,
-                options,
-                &items,
-                "rotation_search",
-                run + 1,
-                MaxRectsStrategy::BestAreaFit,
-            )
-        });
-        for result in results {
-            match result {
-                Ok(solution) => {
-                    if best.as_ref().is_none_or(|b| solution.is_better_than(b)) {
-                        best = Some(solution);
-                    }
-                }
-                Err(error) => last_error = Some(error),
+                *word &= !flag;
             }
         }
-    }
-    match best {
-        Some(mut solution) => {
-            solution.metrics.notes.push(if exhaustive {
-                format!("exhaustive rotation search over {k} rotatable types ({runs} assignments)")
-            } else {
-                format!("sampled rotation search: {runs} of 2^{k} assignments")
-            });
-            Ok(solution)
-        }
-        None => Err(last_error.unwrap_or_else(|| {
-            crate::BinPackingError::Unsupported(
-                "rotation_search: no assignment succeeded".to_string(),
-            )
-        })),
-    }
+        let mut items = apply_rotation_mask(problem, &rotatable, &mask);
+        maxrects::sort_items_descending(&mut items);
+        maxrects::pack_with_order(
+            problem,
+            options,
+            &items,
+            "rotation_search",
+            run + 1,
+            MaxRectsStrategy::BestAreaFit,
+        )
+    });
+    let mut solution = super::select_auto_candidate(results, false, None)?;
+    solution.metrics.notes.push(if exhaustive {
+        format!("exhaustive rotation search over {k} rotatable types ({runs} assignments)")
+    } else {
+        format!("sampled rotation search: {runs} of 2^{k} assignments")
+    });
+    Ok(solution)
 }
 
 /// Incumbent-pruned rotation search used by `solve_auto` on large single-stock
@@ -360,21 +334,19 @@ pub(super) fn solve_mixed_rotations(
                 maxrects::sort_items_descending(&mut items);
             }
             trials += 1;
-            let Ok(candidate) = maxrects::pack_with_order(
+            let Some(candidate) = maxrects::pack_with_order(
                 &indexed,
                 &options,
                 &items,
                 "mixed_rotations",
                 trials,
                 MaxRectsStrategy::BestAreaFit,
-            ) else {
+            )
+            .ok()
+            .and_then(|s| bounded_search::validated(&indexed, s)) else {
                 rejected += 1;
                 continue;
             };
-            if bounded_search::validate_solution(&indexed, &candidate).is_err() {
-                rejected += 1;
-                continue;
-            }
             if candidate.is_better_than(&best) {
                 best = candidate;
             }

@@ -7,6 +7,49 @@ use crate::axis::gcd;
 use crate::{BinPackingError, Result};
 pub use model::{RefinedSolution2D, RefinementReport2D, RefinementSkipReason2D, TwoDRefineOptions};
 
+impl RefinementReport2D {
+    fn finish(mut self, solution: TwoDSolution) -> RefinedSolution2D {
+        self.minimum_sheet_count_proven =
+            self.sheet_count_lower_bound == Some(solution.sheet_count);
+        RefinedSolution2D { solution, refinement: self }
+    }
+}
+
+// Validate source indices and the entire layout before building any sheets.
+// A failed readback leaves the baseline intact. Accounting errors propagate.
+fn materialize_candidate(
+    problem: &TwoDProblem,
+    placements: Vec<search::IndexedPlacement>,
+    target: usize,
+    metrics: SolverMetrics2D,
+    min_usable_side: u32,
+) -> Result<Option<TwoDSolution>> {
+    if !check::check_candidate(problem, &placements, target) {
+        return Ok(None);
+    }
+    let mut layouts = vec![Vec::new(); target];
+    for placement in placements {
+        layouts[placement.sheet_index].push(Placement2D {
+            name: problem.demands[placement.demand_index].name.clone(),
+            x: placement.x,
+            y: placement.y,
+            width: placement.width,
+            height: placement.height,
+            rotated: placement.rotated,
+        });
+    }
+    TwoDSolution::from_layouts(
+        "bounded_grid_refinement",
+        false,
+        &problem.sheets,
+        layouts.into_iter().filter(|p| !p.is_empty()).map(|p| (0, p)).collect(),
+        Vec::new(),
+        metrics,
+        min_usable_side,
+    )
+    .map(Some)
+}
+
 /// Solve with the existing algorithm, then refine eligible small jobs on a finite
 /// grid. Supports one uncapped sheet type, zero kerf and no guillotine requirement.
 ///
@@ -27,7 +70,7 @@ pub fn solve_2d_grid_refined(
             return Err(BinPackingError::InvalidRefinementLimit2D { parameter, value, maximum });
         }
     }
-    let mut solution = solve_2d(problem.clone(), options.clone())?;
+    let solution = solve_2d(problem.clone(), options.clone())?;
     let mut refinement = RefinementReport2D {
         baseline_sheet_count: solution.sheet_count,
         attempted_placements: 0,
@@ -87,44 +130,28 @@ pub fn solve_2d_grid_refined(
                     break;
                 }
                 search::SearchResult::Found(placements) => {
-                    let checked = check::check_candidate(&problem, &placements, target);
-                    debug_assert!(checked, "search candidate must pass independent validation");
-                    if !checked {
-                        break;
-                    }
-                    let mut layouts = vec![Vec::new(); target];
-                    for placement in placements {
-                        layouts[placement.sheet_index].push(Placement2D {
-                            name: problem.demands[placement.demand_index].name.clone(),
-                            x: placement.x,
-                            y: placement.y,
-                            width: placement.width,
-                            height: placement.height,
-                            rotated: placement.rotated,
-                        });
-                    }
-                    let candidate = TwoDSolution::from_layouts(
-                        "bounded_grid_refinement",
-                        false,
-                        &problem.sheets,
-                        layouts.into_iter().filter(|p| !p.is_empty()).map(|p| (0, p)).collect(),
-                        Vec::new(),
+                    return materialize_candidate(
+                        &problem,
+                        placements,
+                        target,
                         SolverMetrics2D {
                             iterations: target - bound + 1,
                             explored_states: refinement.attempted_placements,
                             notes: Vec::new(),
                         },
                         options.min_usable_side,
-                    )?;
-                    // Both layouts are complete. The search target is
-                    // strictly below the baseline sheet count.
-                    solution = candidate;
-                    break;
+                    )
+                    .map(|candidate| {
+                        debug_assert!(
+                            candidate.is_some(),
+                            "search candidate must pass independent validation"
+                        );
+                        // The search target is strictly below the baseline sheet count.
+                        refinement.finish(candidate.unwrap_or(solution))
+                    });
                 }
             }
         }
-        refinement.minimum_sheet_count_proven =
-            refinement.sheet_count_lower_bound == Some(solution.sheet_count);
     }
-    Ok(RefinedSolution2D { solution, refinement })
+    Ok(refinement.finish(solution))
 }

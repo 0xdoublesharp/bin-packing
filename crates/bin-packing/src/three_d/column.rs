@@ -451,6 +451,16 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_stock_returns_every_pending_stack_entry() {
+        let mut p = single_box_problem();
+        p.bins[0].quantity = Some(0);
+        p.demands[0].quantity = 3;
+        let s = solve_column_building(&p, &Default::default()).expect("no stock remaining");
+        assert_eq!(s.bin_count, 0);
+        assert_eq!(s.unplaced.len(), 3);
+    }
+
+    #[test]
     fn column_building_places_single_box() {
         let problem = single_box_problem();
         let solution = solve_column_building(&problem, &ThreeDOptions::default()).expect("solve");

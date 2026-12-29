@@ -284,17 +284,36 @@ fn validate_reactions(axles: AxleLimits3D, mass: u128, moment: u128) -> Result<A
         moment - 2 * i128::from(axles.front_position) * mass + i128::from(axles.rear_tare) * span;
     let front =
         2 * i128::from(axles.rear_position) * mass - moment + i128::from(axles.front_tare) * span;
-    if front < 0
-        || rear < 0
-        || front > i128::from(axles.front_maximum) * span
+    if front > i128::from(axles.front_maximum) * span
         || rear > i128::from(axles.rear_maximum) * span
     {
         return Err(invalid("axle reaction is negative or exceeds its allowed weight"));
     }
-    Ok(AxleLoads3D {
-        front: u64::try_from((front + span - 1) / span)
-            .map_err(|_| invalid("front reaction overflows u64"))?,
-        rear: u64::try_from((rear + span - 1) / span)
-            .map_err(|_| invalid("rear reaction overflows u64"))?,
-    })
+    Ok(AxleLoads3D { front: rounded_reaction(front, span)?, rear: rounded_reaction(rear, span)? })
+}
+
+// Check the sign before rounding. Even a fractional negative reaction
+// means the axle has lost contact. See Loading.reaction_ceiling_within_cap.
+fn rounded_reaction(reaction: i128, span: i128) -> Result<u64> {
+    if reaction < 0 || span <= 0 {
+        return Err(invalid("axle reaction is negative or exceeds its allowed weight"));
+    }
+    u64::try_from((reaction as u128).div_ceil(span as u128))
+        .map_err(|_| invalid("axle reaction overflows u64"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rounded_reaction;
+
+    #[test]
+    fn rounded_reactions_reject_loss_of_contact_and_overflow() {
+        let max = i128::from(u64::MAX) * 6;
+        for (n, expected) in [(0, 0), (1, 1), (max - 1, u64::MAX), (max, u64::MAX)] {
+            assert_eq!(rounded_reaction(n, 6).expect("representable"), expected);
+        }
+        for (n, span) in [(-1, 6), (1, 0), (max + 1, 6), (i128::MAX, 6)] {
+            assert!(rounded_reaction(n, span).is_err());
+        }
+    }
 }

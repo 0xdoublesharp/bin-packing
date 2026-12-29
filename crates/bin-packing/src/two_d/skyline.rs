@@ -583,6 +583,36 @@ mod tests {
         };
 
         assert!(skyline_fit(&problem, &sheet, 0, 5, 1).is_none());
+
+        // A tall part can use the low first node only when kept upright.
+        let mut item = super::ItemInstance2D {
+            name: "upright".into(),
+            width: 2,
+            height: 6,
+            can_rotate: true,
+            fixed_rotation: Some(false),
+        };
+        let find = |item: &super::ItemInstance2D| {
+            super::choose_existing_candidate(
+                &problem,
+                std::slice::from_ref(&sheet),
+                0,
+                item,
+                SkylineStrategy::BottomLeft,
+            )
+        };
+        let candidate = find(&item).expect("fits at the left edge");
+        assert_eq!(candidate.node_index, 0);
+        assert_eq!(
+            super::compare_candidates(
+                SkylineStrategy::BottomLeft,
+                &candidate,
+                &super::Candidate { node_index: 1, ..candidate },
+            ),
+            std::cmp::Ordering::Less,
+        );
+        item.fixed_rotation = Some(true);
+        assert!(find(&item).is_none());
     }
 
     #[test]

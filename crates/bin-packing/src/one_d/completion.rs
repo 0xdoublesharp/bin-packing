@@ -1630,7 +1630,17 @@ pub(super) fn improve(
         return None;
     }
 
-    let mut bins = Vec::with_capacity(total_bars);
+    replay(pieces, stock, fixed_bars, best_rem)
+}
+
+/// Validate the union of the two plans against the physical stock and each original copy.
+fn replay(
+    pieces: &[PieceInstance],
+    stock: &Stock1D,
+    fixed_bars: Vec<Vec<Cut>>,
+    best_rem: Vec<Vec<Cut>>,
+) -> Option<Vec<PackedBin>> {
+    let mut bins = Vec::with_capacity(fixed_bars.len() + best_rem.len());
     let mut seen = vec![false; pieces.len()];
     for bar in fixed_bars.into_iter().chain(best_rem) {
         let mut bin = PackedBin::new(0);

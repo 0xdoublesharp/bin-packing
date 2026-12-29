@@ -1708,7 +1708,7 @@ pub(super) fn candidate(
 
     // Try canonical faces first. Rotation-aware recovery uses the same
     // passes with stricter density limits to bound its larger search.
-    for rotate in [false, true] {
+    'rotation: for rotate in [false, true] {
         if rotate && !has_rotations {
             break;
         }
@@ -1730,58 +1730,67 @@ pub(super) fn candidate(
             s3_mode,
         };
 
+        // The greedy pass can prove the bound directly. A second pass
+        // with unique faces only avoids committing to ambiguous joins.
         let mut compressed_well = false;
-        let mut blocks = build_leaf_blocks(&shapes, n);
-        let mut budget = MAX_PAIRS;
-        if let Some(roots) = compress(&mut blocks, size, rotate, s3_mode, false, &mut budget) {
-            let explored = MAX_PAIRS - budget;
-            compressed_well =
-                if rotate && !exact_vol { roots.len() * 2 <= n } else { roots.len() * 4 <= n * 3 };
-            if !rotate {
-                canon_compressed_well = compressed_well;
-            }
-            let note = if rotate {
-                "rotation-aware scarce-face slicing recovery"
-            } else {
-                "scarce-face greedy slicing recovery"
-            };
-            let direct =
-                DirectRoots { blocks: &blocks, roots: &roots, bin: size, max_bins, explored, note };
-            if let Some(s) = direct_roots_solution(problem, &shapes, direct)
-                && accept(s, &mut max_bins)
-            {
+        for conservative in [false, true] {
+            if conservative && !exact_vol && !compressed_well {
                 break;
             }
+            let mut blocks = build_leaf_blocks(&shapes, n);
+            let mut budget = MAX_PAIRS;
+            let Some(roots) =
+                compress(&mut blocks, size, rotate, s3_mode, conservative, &mut budget)
+            else {
+                continue;
+            };
+            let explored = MAX_PAIRS - budget;
+            let (dense_roots, max_extra) = if conservative {
+                (rotate || roots.len() * 4 <= n * 3, 128)
+            } else {
+                compressed_well = if rotate && !exact_vol {
+                    roots.len() * 2 <= n
+                } else {
+                    roots.len() * 4 <= n * 3
+                };
+                if !rotate {
+                    canon_compressed_well = compressed_well;
+                }
+                let note = if rotate {
+                    "rotation-aware scarce-face slicing recovery"
+                } else {
+                    "scarce-face greedy slicing recovery"
+                };
+                let direct = DirectRoots {
+                    blocks: &blocks,
+                    roots: &roots,
+                    bin: size,
+                    max_bins,
+                    explored,
+                    note,
+                };
+                if let Some(s) = direct_roots_solution(problem, &shapes, direct)
+                    && accept(s, &mut max_bins)
+                {
+                    break 'rotation;
+                }
+                (compressed_well, 96)
+            };
             if roots.len() < n
-                && (compressed_well || roots.len() <= max_bins * 2 + 16)
-                && roots.len() <= max_bins + 96
+                && (dense_roots || roots.len() <= max_bins * 2 + 16)
+                && roots.len() <= max_bins + max_extra
                 && let Some(s) =
                     recover_on_compressed(problem, &shapes, &blocks, &roots, mode(max_bins))
                 && accept(s, &mut max_bins)
             {
-                break;
+                break 'rotation;
             }
-            if compressed_well {
+            if !conservative && compressed_well {
                 saved.push((blocks, roots, explored));
             }
         }
 
-        // A unique-face pass avoids losing ambiguous alternatives to greedy joins.
         let strong = exact_vol || compressed_well;
-        if strong {
-            let mut blocks = build_leaf_blocks(&shapes, n);
-            let mut budget = MAX_PAIRS;
-            if let Some(roots) = compress(&mut blocks, size, rotate, s3_mode, true, &mut budget)
-                && roots.len() < n
-                && (rotate || roots.len() * 4 <= n * 3 || roots.len() <= max_bins * 2 + 16)
-                && roots.len() <= max_bins + 128
-                && let Some(s) =
-                    recover_on_compressed(problem, &shapes, &blocks, &roots, mode(max_bins))
-                && accept(s, &mut max_bins)
-            {
-                break;
-            }
-        }
         let raw =
             if rotate { shapes.len() <= 256 && (strong || mid_size) } else { strong || dense };
         if raw
@@ -2310,6 +2319,47 @@ mod tests {
         p.bins[0].width = 100;
         p.bins[0].quantity = Some(1);
         assert!(candidate(&p, &opts, None).is_none());
+    }
+
+    #[test]
+    fn compression_never_commits_a_merge_that_fails_the_outer_rotation_check() {
+        // A shortened bin still accepts the combined width but cannot
+        // accept the height in the only permitted outer rotation.
+        let p = problem(&[[5, 10, 9], [5, 10, 9]]);
+        let (shapes, n) = build_shapes(&p, [10, 10, 9]).expect("original dimensions");
+        let mut blocks = build_leaf_blocks(&shapes, n);
+        let mut budget = MAX_PAIRS;
+        let roots = compress(&mut blocks, [10, 9, 9], false, false, false, &mut budget)
+            .expect("one attempted join");
+        assert_eq!(roots, [0, 1]);
+        assert_eq!(blocks.len(), n);
+        assert_eq!(budget, MAX_PAIRS - 1);
+    }
+
+    #[test]
+    fn cover_rejects_positive_remaining_volume_without_inventory() {
+        let mut forest = MultisetForest::new(&[], 10, false);
+        let ctx = CoverCtx {
+            candidates: &[],
+            by_shape: &[],
+            target: 1,
+            max_cand_vol: 1,
+            max_cand_leaves: 1,
+        };
+        assert!(!forest.cover(&ctx, &mut [], 1, 0, &mut vec![]));
+    }
+
+    #[test]
+    fn crowded_slab_search_keeps_the_global_limit_inside_a_bucket() {
+        let bin = [513, 1, 1];
+        let sizes: Vec<_> = (1..=512).map(|w| [w, 1, 1]).collect();
+        let p = problem(&sizes);
+        let (shapes, _) = build_shapes(&p, bin).expect("distinct widths");
+        let mut forest = MultisetForest::new(&shapes, MAX_PROBES, false);
+        let candidates = forest.explore(bin, false);
+        assert_eq!(forest.blocks.len(), MAX_NODES);
+        assert!(forest.budget > 0);
+        assert!(candidates.contains(&(511, Rotation3D::Xyz)));
     }
 
     #[test]

@@ -63,11 +63,29 @@ pub(super) fn solve_multi_start(
         )
     });
 
+    let mut solution = best_run(
+        iteration_results,
+        |run, err| format!("multi_start: run {run} failed: {err}"),
+        "multi_start: zero restarts executed",
+    )?;
+    solution.metrics.notes.push(format!("multi_start: completed {runs} restart(s)"));
+    Ok(solution)
+}
+
+/// Fold restarts in seed order. Ties keep the first success and all
+/// construction failures are retained in the winning layout's notes.
+pub(super) fn best_run(
+    iteration_results: impl Iterator<Item = (usize, Result<ThreeDSolution>)>,
+    describe: impl Fn(usize, &crate::BinPackingError) -> String,
+    empty_message: &'static str,
+) -> Result<ThreeDSolution> {
+    let mut runs = 0;
     let mut best: Option<ThreeDSolution> = None;
     let mut pending_notes: Vec<String> = Vec::new();
     let mut first_error: Option<crate::BinPackingError> = None;
 
     for (run, result) in iteration_results {
+        runs += 1;
         match result {
             Ok(candidate) => {
                 best = Some(match best.take() {
@@ -76,10 +94,8 @@ pub(super) fn solve_multi_start(
                 });
             }
             Err(err) => {
-                pending_notes.push(format!("multi_start: run {run} failed: {err}"));
-                if first_error.is_none() {
-                    first_error = Some(err);
-                }
+                pending_notes.push(describe(run, &err));
+                first_error.get_or_insert(err);
             }
         }
     }
@@ -88,12 +104,10 @@ pub(super) fn solve_multi_start(
         Some(mut solution) => {
             solution.metrics.iterations = runs;
             solution.metrics.notes.extend(pending_notes);
-            solution.metrics.notes.push(format!("multi_start: completed {runs} restart(s)"));
             Ok(solution)
         }
-        None => Err(first_error.unwrap_or_else(|| {
-            crate::BinPackingError::Unsupported("multi_start: zero restarts executed".to_string())
-        })),
+        None => Err(first_error
+            .unwrap_or_else(|| crate::BinPackingError::Unsupported(empty_message.into()))),
     }
 }
 
@@ -102,6 +116,13 @@ mod tests {
     use super::*;
     use crate::three_d::extreme_points::solve_extreme_points;
     use crate::three_d::model::{Bin3D, BoxDemand3D, RotationMask3D, ThreeDAlgorithm};
+
+    #[test]
+    fn empty_restart_stream_has_no_winner() {
+        let err =
+            best_run(std::iter::empty(), |_, e| e.to_string(), "empty").expect_err("no results");
+        assert!(matches!(err, crate::BinPackingError::Unsupported(message) if message == "empty"));
+    }
 
     fn options_with_seed(seed: u64, runs: usize) -> ThreeDOptions {
         ThreeDOptions {

@@ -278,12 +278,16 @@ fn solve_with_strategy(
     algorithm: &str,
 ) -> Result<TwoDSolution> {
     let (beam, items, explored) = final_beam(problem, options, strategy, split_heuristic);
-    // Every parent proposes a placement or an unplaced copy, even with
-    // exhausted stock. Keep an explicit error if that invariant ever breaks.
-    let best = beam.into_iter().next().ok_or_else(|| crate::BinPackingError::InvalidSolution {
-        reason: "empty guillotine beam".into(),
-    })?;
+    let best = beam_winner(beam)?;
     materialize(problem, options, algorithm, best, &items, explored, strategy.note(split_heuristic))
+}
+
+// Every parent proposes a placement or an unplaced copy, even with
+// exhausted stock. Keep an explicit error if that invariant ever breaks.
+fn beam_winner(beam: Vec<BeamState>) -> Result<BeamState> {
+    beam.into_iter().next().ok_or_else(|| crate::BinPackingError::InvalidSolution {
+        reason: "empty guillotine beam".into(),
+    })
 }
 
 // Expose the terminal alternatives before the ordinary solve drops all but
@@ -848,6 +852,15 @@ mod tests {
         solve_guillotine_blsf, solve_guillotine_bssf, solve_guillotine_llas,
         solve_guillotine_max_area_split, solve_guillotine_min_area_split, solve_guillotine_slas,
     };
+
+    #[test]
+    fn a_missing_beam_is_an_error_even_for_an_empty_order() {
+        assert!(matches!(
+            super::beam_winner(Vec::new()),
+            Err(crate::BinPackingError::InvalidSolution { reason }) if reason == "empty guillotine beam"
+        ));
+        assert!(super::beam_winner(vec![Default::default()]).is_ok());
+    }
 
     #[test]
     fn fresh_and_existing_candidates_have_a_transitive_order() {

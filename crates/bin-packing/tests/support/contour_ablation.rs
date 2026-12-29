@@ -407,19 +407,105 @@ fn alternate_corner_orders_recover_other_mixed_gaps_with_bounded_work() {
 }
 
 #[test]
+fn retries_recheck_exact_and_partial_partitions_with_real_clearances() {
+    for family in 0..FAMILIES.len() as u32 {
+        let mut hits = 0;
+        for seed in 0..PER_FAMILY {
+            let id = family * PER_FAMILY + seed;
+            let p = verified_problem(id);
+            let opts =
+                TwoDOptions { guillotine_required: family.is_multiple_of(2), ..Default::default() };
+            if let Some(fit) = retry_candidate(&p, &opts, 1) {
+                hits += 1;
+                assert_eq!(fit.sheet_count, 1);
+                if opts.guillotine_required {
+                    geometry::assert_slicing(&fit);
+                }
+                verify(&p, fit.layouts.iter().map(|l| l.placements.as_slice()), family < 2);
+            }
+        }
+        assert!(hits > 0);
+    }
+}
+
+#[test]
+fn exact_slicing_retries_recover_fragmented_edges() {
+    // Cutting these strips from the widest corner first strands narrow
+    // pieces. Reconstruct the two slicing trees and check every padded cell.
+    for (w, h, parts) in [
+        (
+            13,
+            14,
+            [
+                (2, 1),
+                (1, 2),
+                (1, 4),
+                (1, 4),
+                (5, 5),
+                (1, 11),
+                (5, 3),
+                (1, 10),
+                (5, 9),
+                (3, 7),
+                (1, 6),
+                (1, 3),
+                (2, 7),
+                (4, 4),
+                (1, 4),
+            ],
+        ),
+        (
+            28,
+            33,
+            [
+                (1, 31),
+                (1, 22),
+                (1, 2),
+                (27, 2),
+                (8, 1),
+                (9, 1),
+                (17, 2),
+                (12, 25),
+                (4, 25),
+                (4, 3),
+                (10, 31),
+                (1, 1),
+                (1, 2),
+                (13, 1),
+                (13, 2),
+            ],
+        ),
+    ] {
+        let mut p = verified_problem(0);
+        (p.sheets[0].width, p.sheets[0].height) = (w, h);
+        p.demands = parts
+            .into_iter()
+            .enumerate()
+            .map(|(i, (width, height))| RectDemand2D {
+                name: i.to_string(),
+                width,
+                height,
+                quantity: 1,
+                can_rotate: false,
+            })
+            .collect();
+        let opts = TwoDOptions { guillotine_required: true, ..Default::default() };
+        let fit = retry_candidate(&p, &opts, 1).expect("recover a full slicing layout");
+        geometry::assert_slicing(&fit);
+        verify(&p, fit.layouts.iter().map(|l| l.placements.as_slice()), true);
+    }
+}
+
+#[test]
 fn fixed_cuts_and_supported_profiles_replay_with_and_without_residue_aliases() {
-    for scale in [1u32, 17] {
+    for (x, y) in [(1u32, 1u32), (17, 17), (1, 17)] {
         let mut p = verified_problem(0);
         let s = &mut p.sheets[0];
-        (s.width, s.height, s.kerf) = (10 * scale - 1, 10 * scale - 1, 1);
+        (s.width, s.height, s.kerf) = (10 * x - 1, 10 * y - 1, 1);
         p.demands.truncate(3);
         // The two right-hand panels have different heights and can be
         // separated by a through-cut. Both columns leave a narrow gap.
-        let sizes = [
-            (4 * scale + 1, 10 * scale - 1),
-            (6 * scale - 1, 5 * scale),
-            (6 * scale - 1, 5 * scale - 1),
-        ];
+        let sizes = [(4 * x + 1, 10 * y - 1), (6 * x - 1, 5 * y), (6 * x - 1, 5 * y - 1)];
         for (d, (w, h)) in p.demands.iter_mut().zip(sizes) {
             (d.width, d.height, d.can_rotate, d.quantity) = (w - 1, h - 1, false, 1);
         }

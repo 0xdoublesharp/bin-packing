@@ -258,6 +258,22 @@ fn cover(
     Some(false)
 }
 
+// Only accept a witness that covers every input part in the requested
+// sheet budget. An arbitrary exact cover may use a different number.
+fn batch_cover(
+    blocks: &[Block],
+    by_part: &[Vec<usize>],
+    per_batch: usize,
+) -> Option<(Vec<usize>, usize)> {
+    let mut chosen = Vec::with_capacity(per_batch);
+    let mut probes = MAX_COVER_PROBES;
+    let remaining = u128::MAX >> (MAX_PARTS - by_part.len());
+    if !cover(remaining, blocks, by_part, &mut chosen, &mut probes)? || chosen.len() != per_batch {
+        return None;
+    }
+    Some((chosen, MAX_COVER_PROBES - probes))
+}
+
 pub(super) fn candidate(problem: &TwoDProblem, options: &TwoDOptions) -> Option<TwoDSolution> {
     let [sheet] = problem.sheets.as_slice() else { return None };
     if sheet.edge_kerf_relief || problem.demands.len() > MAX_PARTS {
@@ -330,13 +346,7 @@ pub(super) fn candidate(problem: &TwoDProblem, options: &TwoDOptions) -> Option<
             mask &= mask - 1;
         }
     }
-    let mut chosen = Vec::with_capacity(per_batch);
-    let mut probes = MAX_COVER_PROBES;
-    if !cover(u128::MAX >> (MAX_PARTS - n), &blocks, &by_part, &mut chosen, &mut probes)?
-        || chosen.len() != per_batch
-    {
-        return None;
-    }
+    let (chosen, probes) = batch_cover(&blocks, &by_part, per_batch)?;
     let mut layouts = Vec::with_capacity(target as usize);
     let mut stack = Vec::new();
     for id in chosen {
@@ -370,7 +380,7 @@ pub(super) fn candidate(problem: &TwoDProblem, options: &TwoDOptions) -> Option<
         Vec::new(),
         SolverMetrics2D {
             iterations: 1,
-            explored_states: pairs + MAX_COVER_PROBES - probes,
+            explored_states: pairs + probes,
             notes: vec!["Guillotine tiling at the padded area bound".into()],
         },
         options.min_usable_side,
@@ -554,6 +564,7 @@ mod tests {
         assert_eq!(cover(0b111111, &blocks, &by_part, &mut chosen, &mut 100), Some(true));
         chosen.sort_unstable();
         assert_eq!(chosen, vec![1, 3, 6]);
+        assert!(batch_cover(&blocks, &by_part, 2).is_none());
         chosen.clear();
         assert_eq!(cover(0b111, &blocks, &by_part, &mut chosen, &mut 100), Some(false));
         assert!(chosen.is_empty());

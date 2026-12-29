@@ -35,6 +35,14 @@ fn invalid(reason: &str) -> BinPackingError {
     BinPackingError::InvalidSolution { reason: reason.into() }
 }
 
+fn stock_index(problem: &OneDProblem, name: &str) -> Result<usize> {
+    problem
+        .stock
+        .iter()
+        .position(|s| s.name == name)
+        .ok_or_else(|| invalid("unknown optimized stock"))
+}
+
 // The subset solver receives synthetic names. Verify each selected copy
 // against its source row before restoring the caller's possibly repeated name.
 fn restore_cut(
@@ -176,12 +184,7 @@ impl Model for OneDProblem {
         let mut stocks = Vec::new();
         let mut demands = Vec::new();
         for layout in &mut solution.layouts {
-            let stock = self
-                .stock
-                .iter()
-                .position(|s| s.name == layout.stock_name)
-                .ok_or_else(|| invalid("unknown optimized stock"))?;
-            stocks.push(stock);
+            stocks.push(stock_index(self, &layout.stock_name)?);
             let mut indices = Vec::new();
             for cut in &mut layout.cuts {
                 let index = restore_cut(self, cut, quantities, &mut selected)?;
@@ -330,6 +333,10 @@ mod tests {
 
     #[test]
     fn subset_reconstruction_rejects_wrong_rows_lengths_and_excess_copies() {
+        assert_eq!(
+            stock_index(&problem().packing, "missing"),
+            Err(invalid("unknown optimized stock"))
+        );
         let p = problem().packing;
         let check = |name: &str, length, selected| {
             let mut cut = CutAssignment1D { name: name.into(), length };

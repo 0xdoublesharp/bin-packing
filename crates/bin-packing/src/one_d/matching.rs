@@ -687,6 +687,20 @@ mod tests {
     }
 
     #[test]
+    fn mixed_stock_breaks_equal_capacity_and_price_ties_by_raw_length() {
+        let mut p = order(10, &[(5, 4)]);
+        p.stock.push(Stock1D {
+            name: "untrimmed".into(),
+            length: 9,
+            trim: 0,
+            ..p.stock[0].clone()
+        });
+        let s = mixed_pairs(&p).expect("two exact pairs");
+        assert_eq!(s.stock_count, 2);
+        assert!(s.layouts.iter().all(|layout| layout.stock_name == "untrimmed"));
+    }
+
+    #[test]
     fn mixed_matching_uses_real_stock_and_respects_budgets() {
         let mut p = order(142, &[(61, 16), (82, 12), (83, 4)]);
         p.stock[0].length = 144;

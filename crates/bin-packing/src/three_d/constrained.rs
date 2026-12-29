@@ -1565,6 +1565,21 @@ mod tests {
     }
 
     #[test]
+    fn single_move_layer_reports_omitted_stock_even_without_beam_pruning() {
+        let mut p = weighted_problem();
+        p.problem.demands[0].quantity = 1;
+        for name in ["second", "third"] {
+            p.problem.bins.push(Bin3D { name: name.into(), ..p.problem.bins[0].clone() });
+        }
+        p.bin_max_weights.clear();
+        let options = ConstrainedOptions3D { beam_width: 1, ..Default::default() };
+        let s = solve_3d_constrained(p.clone(), options).expect("three choices for one item");
+        assert_eq!(s.explored_states, 2);
+        assert!(s.search_truncated);
+        validate_3d_constrained(&p, &s).expect("valid");
+    }
+
+    #[test]
     fn narrow_beam_reports_truncation_even_with_spare_state_budget() {
         let mut p = weighted_problem();
         p.problem.bins.push(Bin3D { name: "second".into(), ..p.problem.bins[0].clone() });

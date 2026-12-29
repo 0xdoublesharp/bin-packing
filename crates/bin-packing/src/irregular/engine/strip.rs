@@ -207,10 +207,11 @@ pub(super) fn solve(
         // inward, with original geometry and margins.
         let inset = 64. * f64::EPSILON * (start.abs() + base.abs() + length + height);
         let spread = 1. + 2f64.powi(-36);
-        reconstruct(steps, spent, 1., 0.)
-            .or_else(|| if gap > 0. { reconstruct(steps, spent, spread, 0.) } else { None })
-            .or_else(|| reconstruct(steps, spent, 1., inset))
-            .or_else(|| if gap > 0. { reconstruct(steps, spent, spread, inset) } else { None })
+        let attempt = |shift| {
+            reconstruct(steps, spent, 1., shift)
+                .or_else(|| if gap > 0. { reconstruct(steps, spent, spread, shift) } else { None })
+        };
+        attempt(0.).or_else(|| attempt(inset))
     };
     let score = |s: &IrregularSolution| axes(s.layouts[0].used_width, s.layouts[0].used_height);
     let mut incumbent = None;

@@ -296,5 +296,11 @@ mod tests {
         let mut tree = SlicingTree2D::new(8, 8, 3, 3);
         tree.restore_slack();
         assert!(tree.live.is_empty());
+        let mut dst = SlicingTree2D::new(8, 8, 3, 3);
+        let mut pool = vec![0];
+        let mut rng = SmallRng::seed_from_u64(7);
+        assert_eq!(tree.prune_into(tree.root, &mut dst, &mut pool, &mut rng, 100), NO_NODE);
+        assert_eq!(pool, [0]);
+        assert!(dst.hot.is_empty());
     }
 }

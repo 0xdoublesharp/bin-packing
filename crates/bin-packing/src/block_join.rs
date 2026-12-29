@@ -273,6 +273,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn layout_masks_and_copy_counts_have_hard_limits() {
+        assert!(assignments(&[2], 0, 2, |&n| n, |_| ()).is_none());
+        for n in [0, 1, 33] {
+            assert!(layout([32, 1], std::iter::repeat_n([1, 1], n), 0, true).is_none());
+        }
+        let (positions, _) =
+            layout([32, 1], std::iter::repeat_n([1, 1], 32), 0, true).expect("32 leaves");
+        let mut columns: Vec<_> = positions.into_iter().map(|p| p[0]).collect();
+        columns.sort_unstable();
+        assert_eq!(columns, (0..32).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn uniform_rows_need_no_label_table_even_at_the_copy_limit() {
         let copies = 1 << 15;
         let rows = [copies * 31, copies];

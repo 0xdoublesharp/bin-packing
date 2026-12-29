@@ -318,10 +318,18 @@ fn run_variant(
         frontier = next;
     }
     // Account for the final pass that visits the completed leaves.
-    let leaves = frontier;
     let iterations = items.len().saturating_add(1);
-    explored_states = explored_states.saturating_add(leaves.len());
+    explored_states = explored_states.saturating_add(frontier.len());
+    best_leaf(problem, frontier, name, iterations, explored_states)
+}
 
+fn best_leaf(
+    problem: &ThreeDProblem,
+    leaves: Vec<BeamNode>,
+    name: &'static str,
+    iterations: usize,
+    explored_states: usize,
+) -> Result<ThreeDSolution> {
     // Keep the first leaf on an exact tie. Every expansion offered a
     // placement or an unplaced child, and the beam retains at least one.
     let mut leaves = leaves.into_iter();
@@ -571,6 +579,13 @@ mod tests {
 
     fn trivial_problem() -> ThreeDProblem {
         ThreeDProblem { bins: vec![bin("b", 10, 10, 10)], demands: vec![demand("a", 3, 3, 3, 1)] }
+    }
+
+    #[test]
+    fn an_empty_frontier_cannot_be_reported_as_an_empty_order() {
+        let err = best_leaf(&trivial_problem(), vec![], "guillotine", 1, 1)
+            .expect_err("missing beam leaves");
+        assert!(matches!(err, BinPackingError::Unsupported(_)));
     }
 
     #[test]

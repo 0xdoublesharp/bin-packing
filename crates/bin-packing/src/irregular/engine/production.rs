@@ -291,19 +291,31 @@ pub(super) fn solve(
         {
             best = trial;
         }
-        if let Some(mut trial) = compact(problem, prepared, &best, &mut work)
-            && score(&trial) < score(&best)
+        if let Some(valid) = compact(problem, prepared, &best, &mut work)
+            .filter(|trial| score(trial) < score(&best))
+            .and_then(|mut trial| {
+                trial.construction_probes = probes;
+                checked_trial(problem, prepared, trial)
+            })
         {
-            trial.construction_probes = probes;
-            if validate_prepared(problem, prepared, &trial).is_ok() {
-                return Ok(trial);
-            }
+            return Ok(valid);
         }
     }
     best.construction_probes = probes;
     best.explored_states = work.spent;
     validate_prepared(problem, prepared, &best)?;
     Ok(best)
+}
+
+// Both strip refinements reconstruct approximate contacts. An invalid trial
+// must never replace the incumbent, even when its reported length is shorter.
+fn checked_trial(
+    problem: &IrregularProblem,
+    prepared: &PreparedProblem,
+    trial: IrregularSolution,
+) -> Option<IrregularSolution> {
+    validate_prepared(problem, prepared, &trial).ok()?;
+    Some(trial)
 }
 
 /// Refine a complete incumbent only. Convert physical translations to the
@@ -532,9 +544,11 @@ fn sweep(
         let trial = reconstruct(problem, prepared, options, work, steps);
         let layout = &trial.layouts[0];
         let length = axes(layout.used_width, layout.used_height).0;
-        if length <= shortest && validate_prepared(problem, prepared, &trial).is_ok() {
+        if length <= shortest
+            && let Some(valid) = checked_trial(problem, prepared, trial)
+        {
             shortest = length;
-            best = Some(trial);
+            best = Some(valid);
         }
     }
     best
@@ -650,6 +664,26 @@ fn build(
 mod tests {
     use super::*;
     use crate::irregular::tests::{bin, fixed_demand, rectangle};
+
+    #[test]
+    fn shorter_reconstructed_strip_must_still_clear_every_part() {
+        let options = IrregularOptions {
+            objective: IrregularObjective::OpenDimensionX,
+            ..Default::default()
+        };
+        let problem = IrregularProblem {
+            bins: vec![bin(rectangle(100., 1.))],
+            demands: vec![fixed_demand(rectangle(1., 1.), 65)],
+        };
+        let prepared = prepare(&problem, &options).expect("strip");
+        let work = Work { spent: 65, limit: options.max_states, omitted: true };
+        let row = &prepared.orientations[0][0];
+        for step in [1., 0.99] {
+            let positions = (0..65).map(|i| (0, row, f64::from(i) * step, 0.));
+            let trial = reconstruct(&problem, &prepared, &options, &work, positions);
+            assert_eq!(checked_trial(&problem, &prepared, trial).is_some(), step == 1.);
+        }
+    }
 
     #[test]
     fn sweep_charges_only_whole_passes_and_skips_overheight_parts() {

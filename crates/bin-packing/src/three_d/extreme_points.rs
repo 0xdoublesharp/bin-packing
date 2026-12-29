@@ -112,20 +112,20 @@ impl BinState {
     /// Undo the most recent placement in O(log anchors) time. Each positive
     /// face adds at most one new point, and duplicate projections add none.
     pub(super) fn undo(&mut self, change: PlacementChange) {
-        let Some(p) = self.placements.pop() else {
+        if let Some(p) = self.placements.pop() {
+            let removed_key = self.points.pop();
+            debug_assert_eq!(removed_key, Some(point(&p)));
+            for anchor in &change.inserted[..change.count] {
+                let removed = self.eps.remove(anchor);
+                debug_assert!(removed.is_some());
+            }
+            let previous = self.eps.insert((p.y, p.x, p.z), None);
+            debug_assert!(previous.is_none());
+            self.extreme_points_generated -= change.count;
+            self.used_volume -= volume_u64(p.width, p.height, p.depth);
+        } else {
             debug_assert!(false, "undo requires a placement");
-            return;
-        };
-        let removed_key = self.points.pop();
-        debug_assert_eq!(removed_key, Some(point(&p)));
-        for anchor in &change.inserted[..change.count] {
-            let removed = self.eps.remove(anchor);
-            debug_assert!(removed.is_some());
         }
-        let previous = self.eps.insert((p.y, p.x, p.z), None);
-        debug_assert!(previous.is_none());
-        self.extreme_points_generated -= change.count;
-        self.used_volume -= volume_u64(p.width, p.height, p.depth);
     }
 }
 
@@ -569,16 +569,28 @@ fn place_item_multi_bin(
         return Ok(None);
     };
     check_bin_count_cap(states.len())?;
+    let state = open_bin(index, bin, item, &probes, scoring)?;
+    bin_quantity_used[index] += 1;
+    states.push(state);
+    Ok(Some(states.len() - 1))
+}
+
+/// Install the first item before consuming the selected inventory.
+fn open_bin(
+    index: usize,
+    bin: &Bin3D,
+    item: &ItemInstance3D,
+    probes: &Probes,
+    scoring: ExtremePointsScoring,
+) -> Result<BinState> {
     let mut state = BinState::new(index);
-    let Some(chosen) = probe_bin(&mut state, bin, item, &probes, scoring) else {
+    let Some(chosen) = probe_bin(&mut state, bin, item, probes, scoring) else {
         return Err(BinPackingError::InvalidSolution {
             reason: "compatible empty bin rejected an item".into(),
         });
     };
     install(&mut state, bin, item, chosen);
-    bin_quantity_used[index] += 1;
-    states.push(state);
-    Ok(Some(states.len() - 1))
+    Ok(state)
 }
 
 /// Score a candidate placement under `scoring`. All results are normalised
@@ -1077,6 +1089,21 @@ mod tests {
             solve_extreme_points(&problem, &ThreeDOptions::default()),
             Err(BinPackingError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn opening_a_bin_requires_a_compatible_first_item() {
+        let mut p = problem_one_box();
+        let item = &p.expanded_items()[0];
+        p.bins[0].width = 1;
+        let state = open_bin(
+            0,
+            &p.bins[0],
+            item,
+            &Probes::new(item),
+            ExtremePointsScoring::VolumeFitResidual,
+        );
+        assert!(matches!(state, Err(BinPackingError::InvalidSolution { .. })));
     }
 
     #[test]

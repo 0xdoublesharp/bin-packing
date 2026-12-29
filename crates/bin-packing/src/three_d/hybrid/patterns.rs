@@ -169,6 +169,12 @@ mod tests {
     }
 
     #[test]
+    fn zero_demand_does_not_certify_a_bound_from_zero_prices() {
+        let table = Table::new(&rods(6, 0)).expect("orientations still fit");
+        assert_eq!(bound(table, 2), None);
+    }
+
+    #[test]
     fn every_rotation_costs_more_than_one_eighth_of_a_bin() {
         // THPACK9-11, dimensions divided by four. No eight copies fit
         // together, including a mix of sizes in different orientations.

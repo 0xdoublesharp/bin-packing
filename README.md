@@ -110,7 +110,7 @@ uses shelves. Budget memory for every placement and its serialized form.
 [![Lean](https://img.shields.io/badge/proofs-Lean-6554a4)](proofs)
 
 Lean checks layout certificates and selected Rust calculations for bounds,
-trim, and area. CI [requires](scripts/check-coverage.py) 99.1% line and
+trim, and area. CI [requires](scripts/check-coverage.py) 100% line and
 branch coverage in production Rust.
 
 ## Material use and solve time

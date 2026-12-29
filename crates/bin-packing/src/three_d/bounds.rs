@@ -117,8 +117,8 @@ pub(super) fn separation_lower(problem: &ThreeDProblem, lower: u64) -> u64 {
         return bound;
     }
     let mut n = 0;
-    for d in &problem.demands {
-        let Some(row) = minimum_shape(bin, d, cap) else { return bound };
+    // The first pass already checked that each row has a fitting orientation.
+    for row in problem.demands.iter().filter_map(|d| minimum_shape(bin, d, cap)) {
         if !relevant(row.size) {
             continue;
         }
@@ -359,6 +359,37 @@ mod tests {
                 (d.width, d.height, d.depth) = (d.depth, d.width, d.height);
             }
         }
+    }
+
+    #[test]
+    fn sparse_graph_keeps_the_linear_bound_when_inapplicable() {
+        let unfit = problem(&[(4, 1, 1), (1, 1, 1)]);
+        assert_eq!(separation_lower(&unfit, 2), 2);
+
+        // The full-bin item conflicts with all rods, so every row is
+        // relevant. The linear bound survives a spill past the graph cap.
+        let mut rows: Vec<_> = (1..=65).map(|x| (x, 1, 1)).collect();
+        rows.push((100, 100, 100));
+        let mut p = problem(&rows);
+        p.bins[0].width = 100;
+        p.bins[0].height = 100;
+        p.bins[0].depth = 100;
+        assert_eq!(separation_lower(&p, 1), 1);
+        assert_eq!(separation_lower(&p, 2), 2);
+        p.demands.pop();
+        assert_eq!(separation_lower(&p, 2), 2);
+    }
+
+    #[test]
+    fn a_repeated_incompatible_endpoint_requires_three_bins_in_either_order() {
+        let mut p = problem(&[(6, 6, 6), (5, 5, 5)]);
+        p.bins[0].width = 10;
+        p.bins[0].height = 10;
+        p.bins[0].depth = 10;
+        p.demands[0].quantity = 2;
+        assert_eq!(separation_lower(&p, 1), 3);
+        p.demands.reverse();
+        assert_eq!(separation_lower(&p, 1), 3);
     }
 
     #[test]

@@ -1335,6 +1335,14 @@ struct RepairAttempt {
     margin: u128,
 }
 
+fn remove_emptiest(sheets: &mut Vec<RrSheet<'_>>, lower: usize) -> Option<Vec<usize>> {
+    if sheets.len() <= lower.max(1) {
+        return None;
+    }
+    let (index, _) = sheets.iter().enumerate().min_by_key(|&(_, s)| s.used)?;
+    Some(sheets.swap_remove(index).rows)
+}
+
 /// Goal-Driven Ruin-and-Recreate for 2D sheets: dissolves the emptiest sheet into
 /// an unplaced pool and iteratively ruins `1..=K` sheets (`K = 5` for guillotine,
 /// `K = 3` for unrestricted), rebuilding them with Lazy Slicing Trees or SWAR-`u128`
@@ -1348,7 +1356,7 @@ fn goal_driven_rr_2d(
 ) -> (Option<MaterializedSheets>, usize, usize) {
     let Rr2DConfig { kerf, shapes, lower, guillotine, probe_budget, .. } = *cfg;
     let start_sheets = seed_layouts.len();
-    if start_sheets <= lower.max(1) {
+    if seed_rows.len() != start_sheets {
         return (None, 0, 0);
     }
 
@@ -1368,10 +1376,7 @@ fn goal_driven_rr_2d(
     let mut best_sheets: Option<Vec<SheetData<'_>>> = None;
     let mut best_count = start_sheets;
 
-    let Some(emptiest) = cur.iter().enumerate().min_by_key(|&(_, s)| s.used).map(|(i, _)| i) else {
-        return (None, 0, 0);
-    };
-    let mut pool = cur.swap_remove(emptiest).rows;
+    let Some(mut pool) = remove_emptiest(&mut cur, lower) else { return (None, 0, 0) };
     let mut pool_val: u128 = pool.iter().map(|&r| pool_weight(r)).sum();
     let mut best_pool_val = pool_val;
     let mut since_improve = 0usize;
@@ -1407,14 +1412,8 @@ fn goal_driven_rr_2d(
             // creates another, so every complete repair improves the count.
             best_count = cur.len();
             best_sheets = Some(cur.iter().map(|s| s.data.clone()).collect());
-            if best_count <= lower.max(1) {
-                break;
-            }
-            let Some(m) = cur.iter().enumerate().min_by_key(|&(_, s)| s.used).map(|(i, _)| i)
-            else {
-                break;
-            };
-            pool = cur.swap_remove(m).rows;
+            let Some(next) = remove_emptiest(&mut cur, lower) else { break };
+            pool = next;
             pool_val = pool.iter().map(|&r| pool_weight(r)).sum();
             best_pool_val = pool_val;
             since_improve = 0;
@@ -2484,6 +2483,9 @@ mod tests {
                 })
                 .collect();
             let layout = materialize_placements(&p, 0, vec![parts; 2]);
+            // Incomplete row provenance must not silently drop the unmatched sheet.
+            let incomplete = vec![rows[0].clone()];
+            assert_eq!(goal_driven_rr_2d(&p, attempt, &cfg, &layout, incomplete), (None, 0, 0));
             let (result, it, spent) = goal_driven_rr_2d(&p, attempt, &cfg, &layout, rows);
             assert_eq!(result.is_some(), expected);
             if let Some(bins) = result {

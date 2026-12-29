@@ -38,6 +38,7 @@ const MAX_CELLS: usize = 4096;
 const MAX_NODES: usize = 32_768;
 const MAX_WORK: usize = 2_000_000;
 const MAX_PRICED_CELLS: usize = 32_768;
+const MAX_PIVOTS: usize = 256;
 
 pub(crate) fn covers(a: u64, b: u64) -> bool {
     ((a | HIGH) - b) & HIGH == HIGH
@@ -181,7 +182,7 @@ impl Grid {
 // The flat arena stores child witnesses once, even when reused by many
 // parents. With F patterns per cell and S lengths per axis, constructing
 // a cell costs O(S F³) worst case. MAX_WORK limits the total scan work.
-fn catalogue(grid: &Grid) -> Option<(Vec<Pattern>, Vec<usize>)> {
+fn catalogue(grid: &Grid, node_limit: usize) -> Option<(Vec<Pattern>, Vec<usize>)> {
     let cells = grid.cells;
     if cells > MAX_CELLS {
         return None;
@@ -208,7 +209,7 @@ fn catalogue(grid: &Grid) -> Option<(Vec<Pattern>, Vec<usize>)> {
                 }
             }
         }
-        if arena.len() + front.len() > MAX_NODES {
+        if arena.len() + front.len() > node_limit {
             return None;
         }
         arena.append(&mut front);
@@ -554,19 +555,18 @@ fn solve_master_lp(counts: &[u64], demand: &[usize]) -> Option<MasterLp> {
     for (i, &q) in demand.iter().enumerate() {
         table[m][i] = -(q as f64);
     }
-    simplex(table, t)
+    simplex(table, t, MAX_PIVOTS)
 }
 
 // The final row is the negated objective, column t the right-hand side.
 // Start with the slack variables basic and abandon numerically unsafe guidance.
-fn simplex(mut table: Vec<[f64; MAX_TYPES + 1]>, t: usize) -> Option<MasterLp> {
+fn simplex(mut table: Vec<[f64; MAX_TYPES + 1]>, t: usize, pivot_limit: usize) -> Option<MasterLp> {
     let m = table.len() - 1;
     let mut basic: Vec<usize> = (t..t + m).collect();
     let mut cols: [usize; MAX_TYPES] = std::array::from_fn(|i| i);
 
-    const MAX_PIVOTS: usize = 256;
     const EPS: f64 = 1e-9;
-    for pivot_step in 0..MAX_PIVOTS {
+    for pivot_step in 0..pivot_limit {
         // Use Dantzig's rule initially, switching to Bland's rule after 96 pivots.
         let entering = if pivot_step < 96 {
             (0..t)
@@ -806,16 +806,24 @@ fn add_priced_roots(
         let Some((id, _)) = price_one(grid, &weights, volumes, arena, &mut budget) else {
             break;
         };
-        let c = arena[id].counts;
-        let value: f64 = duals.iter().enumerate().map(|(i, pi)| pi * lane(c, i) as f64).sum();
         // An unchanged frontier would yield the same prices on every iteration.
-        if value <= 1.0 + 1e-6 || front.iter().any(|&other| covers(arena[other].counts, c)) {
+        if !insert_priced(&mut front, arena, id, duals) {
             break;
         }
-        front.retain(|&other| !covers(c, arena[other].counts));
-        front.push(id);
     }
     roots.extend(front.into_iter().filter(|&id| id >= initial));
+}
+
+/// A new root must both improve the dual objective and extend the frontier.
+fn insert_priced(front: &mut Vec<usize>, arena: &[Pattern], id: usize, duals: &[f64]) -> bool {
+    let c = arena[id].counts;
+    let value: f64 = duals.iter().enumerate().map(|(i, pi)| pi * lane(c, i) as f64).sum();
+    if value <= 1.0 + 1e-6 || front.iter().any(|&other| covers(arena[other].counts, c)) {
+        return false;
+    }
+    front.retain(|&other| !covers(c, arena[other].counts));
+    front.push(id);
+    true
 }
 
 /// Try LP-floor rounding (plus 1-unit basic-pattern backoffs) with bounded
@@ -826,19 +834,30 @@ fn select_via_lp(
     lower: u64,
     best_len: usize,
 ) -> Option<Vec<usize>> {
-    let t = demand.len();
     // Pareto-prune dominated patterns so the simplex tableau stays compact.
     let keep = maximal_indices(0..counts.len(), |i| counts[i]);
     let pruned: Vec<u64> = keep.iter().map(|&idx| counts[idx]).collect();
     let lp = solve_master_lp(&pruned, demand)?;
+    round_cover(&lp, &pruned, &keep, demand, lower, best_len)
+}
+
+fn round_cover(
+    lp: &MasterLp,
+    pruned: &[u64],
+    keep: &[usize],
+    demand: &[usize],
+    lower: u64,
+    best_len: usize,
+) -> Option<Vec<usize>> {
+    let t = demand.len();
     let lp_lb = (lp.objective - 1e-9).ceil().max(0.0) as usize;
     let target_lo = lp_lb.max(lower as usize);
     if target_lo >= best_len {
         return None;
     }
 
-    let (prices, per_bar) = integer_prices(&lp, &pruned, t);
-    let ctx = ResidualCtx { counts: &pruned, t, prices: &prices, per_bar };
+    let (prices, per_bar) = integer_prices(lp, pruned, t);
+    let ctx = ResidualCtx { counts: pruned, t, prices: &prices, per_bar };
 
     // Base integer floor of primal basic variables (indices into `pruned`).
     let mut base_runs: Vec<(usize, usize)> = lp
@@ -1034,7 +1053,7 @@ pub(crate) fn pack<R: Copy, T>(
     }
     let grid = Grid::new(parts, size)?;
     let mut cells = Vec::new();
-    let full = catalogue(&grid);
+    let full = catalogue(&grid, MAX_NODES);
     let reduced = full.is_none();
     let (mut arena, start, original) = match full {
         Some((arena, starts)) => {
@@ -1056,29 +1075,54 @@ pub(crate) fn pack<R: Copy, T>(
     }
 
     let plans: Vec<Pattern> = root_ids.iter().map(|&id| arena[id]).collect();
-    let mut left = demand;
-    let mut selected = select(&plans, original, &left, lower)?;
+    let mut selected = select(&plans, original, &demand, lower)?;
     let mut extras = Vec::new();
     if allow_interlock
         && !reduced
         && selected.len() as u64 > lower
         && let Some((solution, additions)) =
-            interlock::improve(&grid, size, &cells, &arena, &left, lower, selected.len())
+            interlock::improve(&grid, size, &cells, &arena, &demand, lower, selected.len())
     {
         selected = solution;
         extras = additions;
         // Corner templates use individual leaves after the slicing arena.
         arena.extend_from_slice(&grid.leaves);
     }
+    let trees = Trees {
+        arena: &arena,
+        root_ids: &root_ids,
+        extras: &extras,
+        sampled: reduced.then_some(plans.len()),
+    };
+    replay(trees, parts, demand, &selected, limit, place)
+}
+
+struct Trees<'a> {
+    arena: &'a [Pattern],
+    root_ids: &'a [usize],
+    extras: &'a [interlock::Assembly],
+    sampled: Option<usize>,
+}
+
+/// Drop surplus leaves, but never accept a plan that omits a requested copy.
+fn replay<R: Copy, T>(
+    trees: Trees<'_>,
+    parts: &[Part<R>],
+    mut left: Vec<usize>,
+    selected: &[usize],
+    limit: usize,
+    place: impl Fn(usize, [u32; 3], R) -> T,
+) -> Option<Packing<T>> {
+    let Trees { arena, root_ids, extras, sampled } = trees;
     let mut layouts = Vec::with_capacity(selected.len());
     let mut interlocked = false;
-    for j in selected {
+    for &j in selected {
         let mut placements = Vec::new();
         if let Some(&id) = root_ids.get(j) {
-            emit(&arena, id, parts, [0; 3], &mut left, &mut placements, &place);
+            emit(arena, id, parts, [0; 3], &mut left, &mut placements, &place);
         } else {
             for &(id, offset) in extras.get(j - root_ids.len())? {
-                emit(&arena, id, parts, offset, &mut left, &mut placements, &place);
+                emit(arena, id, parts, offset, &mut left, &mut placements, &place);
             }
             interlocked |= !placements.is_empty();
         }
@@ -1093,17 +1137,26 @@ pub(crate) fn pack<R: Copy, T>(
     if left.iter().any(|&q| q != 0) {
         return None;
     }
-    Some(Packing {
-        layouts,
-        explored: arena.len(),
-        sampled: reduced.then_some(plans.len()),
-        interlocked,
-    })
+    Some(Packing { layouts, explored: arena.len(), sampled, interlocked })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_skips_surplus_trees_but_rejects_short_covers() {
+        let parts = [1, 2].map(|w| Part { quantity: 1, orientations: vec![([w, 1, 1], ())] });
+        let grid = Grid::new(&parts, [2, 1, 1]).expect("grid");
+        let run = |selected: &[usize]| {
+            let trees =
+                Trees { arena: &grid.leaves, root_ids: &[0, 1], extras: &[], sampled: None };
+            replay(trees, &parts, vec![1, 1], selected, 2, |i, _, _| i)
+        };
+        assert!(run(&[0, 0]).is_none());
+        let result = run(&[0, 0, 1]).expect("only two trees consume stock");
+        assert_eq!(result.layouts, [(0, vec![0]), (0, vec![1])]);
+    }
 
     #[test]
     fn maximum_width_does_not_turn_overflow_into_an_attainable_sum() {
@@ -1121,7 +1174,8 @@ mod tests {
         table[1][..5].copy_from_slice(&[0.5, -1.5, -0.5, 1., 0.]);
         table[2][..5].copy_from_slice(&[1., 0., 0., 0., 1.]);
         table[3][..5].copy_from_slice(&[-10., 57., 9., 24., 0.]);
-        let solution = simplex(table, 4).expect("Bland's rule breaks the cycle");
+        assert!(simplex(table.clone(), 4, 96).is_none(), "the cycling prefix is not a solution");
+        let solution = simplex(table, 4, MAX_PIVOTS).expect("Bland's rule breaks the cycle");
         assert_eq!(solution.objective, 1.);
         assert_eq!(solution.duals[..4], [1., 0., 1., 0.]);
     }
@@ -1132,13 +1186,38 @@ mod tests {
             let mut table = vec![[0.; MAX_TYPES + 1]; 2];
             table[0][..2].copy_from_slice(&[a, rhs]);
             table[1][..2].copy_from_slice(&[cost, offset]);
-            simplex(table, 1)
+            simplex(table, 1, MAX_PIVOTS)
         };
         assert!(solve(1., 1., f64::NAN, 0.).is_none());
         assert!(solve(1e-8, f64::MAX, -1., 0.).is_none());
+        // A finite ratio can still overflow when the pivot row is scaled
+        // by the rounded reciprocal. Reject the nonfinite basic price.
+        let a = 105. / 512.;
+        let rhs = f64::MAX * a;
+        assert!((rhs / a).is_finite() && (rhs * (1. / a)).is_infinite());
+        assert!(solve(a, rhs, -1., 0.).is_none());
         assert!(solve(1., 2., -f64::MAX, 0.).is_none());
         assert!(solve(1., 1., 0., -1.).is_none());
         assert_eq!(solve(1., 1., 0., -1e-12).expect("tolerate rounding noise").objective, 0.);
+    }
+
+    #[test]
+    fn catalogue_rejects_only_excess_nodes_and_keeps_complete_frontiers() {
+        let parts = [1, 2].map(|w| Part { quantity: 8, orientations: vec![([w, 1, 1], ())] });
+        let grid = Grid::new(&parts, [2, 1, 1]).expect("grid");
+        let (arena, starts) = catalogue(&grid, 3).expect("one leaf plus two root patterns");
+        assert_eq!(starts, [0, 1, 3]);
+        assert!(catalogue(&grid, 2).is_none());
+        // A noisy price cannot reinsert a leaf dominated by the full two-cut bar.
+        let mut front = vec![1, 2];
+        assert!(!insert_priced(&mut front, &arena, 0, &[1.1, 0.]));
+        assert_eq!(front, [1, 2]);
+    }
+
+    #[test]
+    fn optimistic_lp_objective_cannot_let_an_oversized_floor_underflow_the_budget() {
+        let lp = MasterLp { duals: [1.; MAX_TYPES], primal: vec![(0, 3.)], objective: 1. };
+        assert!(round_cover(&lp, &[1], &[0], &[3], 1, 3).is_none());
     }
 
     #[test]
@@ -1527,7 +1606,7 @@ mod box_tests {
         let mut problem = mixed_order(size, 9);
         let grid = Grid::new(&parts(&problem), size).expect("order 22");
         assert_eq!(grid.cells, 4896);
-        assert!(catalogue(&grid).is_none());
+        assert!(catalogue(&grid, MAX_NODES).is_none());
         let solution = candidate(&problem, 0, false).expect("eight containers");
         assert!(solution.guillotine && !solution.exact);
         assert!(solution.unplaced.is_empty());
@@ -1571,7 +1650,7 @@ mod box_tests {
         problem.demands = vec![d; MAX_TYPES];
         let grid = Grid::new(&parts(&problem), size).expect("unit grid");
         assert_eq!(grid.cells, 64);
-        assert!(catalogue(&grid).is_none());
+        assert!(catalogue(&grid, MAX_NODES).is_none());
         let solution = candidate(&problem, 0, false).expect("one bin per type");
         assert_eq!(solution.bin_count, MAX_TYPES);
         assert!(solution.metrics.notes[0].contains("Slicing search combined"));
@@ -1668,7 +1747,7 @@ mod box_tests {
                 problem.demands[1].allowed_rotations = RotationMask3D::XYZ;
                 let grid = Grid::new(&parts(&problem), size).expect("small grid");
                 let volume = box_volume(width, height, 5);
-                let (full, starts) = catalogue(&grid).expect("full");
+                let (full, starts) = catalogue(&grid, MAX_NODES).expect("full");
                 for (_, _, a, b) in grid.splits(grid.cells - 1) {
                     assert!(grid.fitting(a).next().is_some());
                     assert!(grid.fitting(b).next().is_some());

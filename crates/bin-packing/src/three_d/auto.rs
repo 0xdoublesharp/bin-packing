@@ -128,6 +128,16 @@ fn run_portfolio<const HYBRID: bool>(
         ];
         if options.multistart_runs > 0 { all } else { &all[..6] }
     };
+    evaluate_portfolio::<HYBRID>(problem, options, lower, sequential_early, candidates)
+}
+
+fn evaluate_portfolio<const HYBRID: bool>(
+    problem: &ThreeDProblem,
+    options: &ThreeDOptions,
+    lower: Option<u64>,
+    sequential_early: bool,
+    candidates: &[Constructor],
+) -> Result<ThreeDSolution> {
     // None defers the single-stock bound. Some(0) requests the full
     // portfolio, including for mixed stock where volumes differ.
     let first = (lower != Some(0)).then(|| candidates[0].run(problem, options, None));
@@ -725,6 +735,17 @@ mod tests {
         let candidate = Constructor::Ordinary(super::super::extreme_points::solve_extreme_points);
         assert!(candidate.run(&p, &opts, None).expect("ordinary").is_none());
         assert!(Constructor::Layers.run(&p, &opts, None).expect("layers").is_some());
+        for sequential in [true, false] {
+            let err = evaluate_portfolio::<false>(
+                &p,
+                &opts,
+                Some(1),
+                sequential,
+                &[candidate, candidate],
+            )
+            .expect_err("neither layout supports through cuts");
+            assert!(err.to_string().contains("no compatible candidate"));
+        }
     }
 
     #[test]

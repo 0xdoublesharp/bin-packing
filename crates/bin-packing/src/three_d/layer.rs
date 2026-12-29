@@ -293,13 +293,14 @@ fn solve_with_inner(
             let (placements_2d, _leftover_2d) =
                 place_into_sheet(&items_2d, bin.width, bin.depth, inner, &two_d_options)?;
 
-            if !recover_layer(&placements_2d, &mut pending, layer_y_offset, &mut bin_ok_placements)?
-            {
-                break;
-            }
-            layer_y_offset = layer_y_offset.saturating_add(layer_height);
-
-            if layer_y_offset == bin.height {
+            if !recover_layer(
+                &placements_2d,
+                &mut pending,
+                &mut layer_y_offset,
+                layer_height,
+                bin.height,
+                &mut bin_ok_placements,
+            )? {
                 break;
             }
         }
@@ -373,13 +374,15 @@ fn layer_items<'a>(
     items
 }
 
-/// Append a layer to this bin and remove its boxes from the pending queue.
+/// Commit a layer and report whether another layer can be attempted.
 /// An empty layer can finish a partially filled bin. An empty first layer
 /// would repeat the same work forever.
 fn recover_layer(
     placements_2d: &[Placement2D],
     pending: &mut Vec<OrientedItem>,
-    layer_y_offset: u32,
+    layer_y_offset: &mut u32,
+    layer_height: u32,
+    bin_height: u32,
     bin_ok_placements: &mut Vec<Placement3D>,
 ) -> Result<bool> {
     if placements_2d.is_empty() {
@@ -401,7 +404,7 @@ fn recover_layer(
                 reason: "layer backend returned an unknown or repeated item".into(),
             })?;
         consumed_mask[idx] = true;
-        bin_ok_placements.push(build_placement(p2d, &pending[idx], layer_y_offset));
+        bin_ok_placements.push(build_placement(p2d, &pending[idx], *layer_y_offset));
     }
 
     let mut retain_cursor: usize = 0;
@@ -410,7 +413,8 @@ fn recover_layer(
         retain_cursor += 1;
         keep
     });
-    Ok(true)
+    *layer_y_offset = layer_y_offset.saturating_add(layer_height);
+    Ok(*layer_y_offset < bin_height)
 }
 
 /// Convert a 2D placement on the bin floor into a 3D placement at the
@@ -873,6 +877,16 @@ mod tests {
     }
 
     #[test]
+    fn empty_internal_rotation_mask_retains_original_dimensions() {
+        let p = problem_one_box();
+        let mut item = p.expanded_items().pop().expect("box");
+        item.allowed_rotations = RotationMask3D::NONE;
+        (item.width, item.height, item.depth) = (3, 4, 5);
+        let flat = flattest_orientation(&item, &p.bins);
+        assert_eq!((flat.rotation, flat.x, flat.y, flat.z), (Rotation3D::Xyz, 3, 4, 5));
+    }
+
+    #[test]
     fn layer_recovery_checks_progress_and_pending_identity() {
         let item = problem_one_box().expanded_items().pop().expect("single cube");
         let mut pending = vec![
@@ -893,16 +907,26 @@ mod tests {
             height: 4,
             rotated: false,
         };
-        assert!(recover_layer(&[], &mut pending, 0, &mut vec![]).is_err());
+        let mut y = 0;
+        assert!(recover_layer(&[], &mut pending, &mut y, 4, 8, &mut vec![]).is_err());
         let unknown = Placement2D { name: "__layer_item_2__".into(), ..floor.clone() };
-        assert!(recover_layer(&[unknown], &mut pending, 0, &mut vec![]).is_err());
+        assert!(recover_layer(&[unknown], &mut pending, &mut y, 4, 8, &mut vec![]).is_err());
         assert!(
-            recover_layer(&[floor.clone(), floor.clone()], &mut pending, 0, &mut vec![]).is_err()
+            recover_layer(&[floor.clone(), floor.clone()], &mut pending, &mut y, 4, 8, &mut vec![])
+                .is_err()
         );
+        assert_eq!(y, 0);
         let mut output = vec![];
-        assert!(recover_layer(&[floor], &mut pending, 0, &mut output).expect("first layer"));
-        assert!(!recover_layer(&[], &mut pending, 4, &mut output).expect("end bin"));
-        assert_eq!((pending.len(), output.len()), (1, 1));
+        assert!(
+            recover_layer(std::slice::from_ref(&floor), &mut pending, &mut y, 4, 8, &mut output)
+                .expect("first layer")
+        );
+        assert!(!recover_layer(&[], &mut pending, &mut y, 4, 8, &mut output).expect("end bin"));
+        assert_eq!((pending.len(), output.len(), y), (1, 1, 4));
+        assert!(
+            !recover_layer(&[floor], &mut pending, &mut y, 4, 8, &mut output).expect("full bin")
+        );
+        assert_eq!((pending.len(), output.len(), y), (0, 2, 8));
     }
 
     #[test]

@@ -216,6 +216,13 @@ pub fn solve_2d_clearance_candidates(
     Ok(result)
 }
 
+fn restore_finalists(
+    problem: &TwoDProblem,
+    finalists: impl IntoIterator<Item = TwoDSolution>,
+) -> Result<Vec<IndexedSolution2D>> {
+    finalists.into_iter().map(|s| restore_indices(problem, s)).collect()
+}
+
 // Inset the two high edges by a kerf so a narrow remaining strip cannot
 // strand the last panel. Re-evaluate on the unmodified stock before ranking.
 fn inset_trial(problem: &TwoDProblem, options: &TwoDOptions) -> Result<Option<IndexedSolution2D>> {
@@ -374,15 +381,10 @@ fn visit(
                     // for downstream constraints and machine scoring.
                     let (best, alternative) =
                         super::solve_auto_finalists(index_names(problem), trial)?;
-                    std::iter::once(best)
-                        .chain(alternative)
-                        .map(|s| restore_indices(problem, s))
-                        .collect::<Result<Vec<_>>>()?
+                    restore_finalists(problem, std::iter::once(best).chain(alternative))?
                 } else if include_beam && algorithm == Guillotine {
-                    super::guillotine::finalists(&index_names(problem), &trial)?
-                        .into_iter()
-                        .map(|s| restore_indices(problem, s))
-                        .collect::<Result<Vec<_>>>()?
+                    let beam = super::guillotine::finalists(&index_names(problem), &trial)?;
+                    restore_finalists(problem, beam)?
                 } else {
                     vec![solve_2d_indexed(problem, trial)?]
                 }
@@ -818,12 +820,22 @@ mod tests {
         let mut unknown = result.clone();
         unknown.layouts[0].sheet_name = "2".into();
         assert!(
-            matches!(restore_indices(&p, unknown),Err(BinPackingError::InvalidSolution {reason}) if reason == "solver lost a source row")
+            matches!(restore_finalists(&p, [result.clone(), unknown]),Err(BinPackingError::InvalidSolution {reason}) if reason == "solver lost a source row")
         );
         result.layouts[0].placements.pop();
         assert!(
             matches!(restore_indices(&p, result),Err(BinPackingError::InvalidSolution {reason}) if reason == "source quantity mismatch")
         );
+    }
+
+    #[test]
+    fn clearance_search_propagates_invalid_trial_budgets() {
+        let p = order();
+        let limits = CandidateOptions2D { max_solves: 0, ..Default::default() };
+        assert!(matches!(
+            solve_2d_clearance_candidates(&p, Default::default(), &limits, &vec![Default::default(); p.demands.len()]),
+            Err(BinPackingError::InvalidConstraint { field, .. }) if field == "candidates"
+        ));
     }
 
     #[test]

@@ -490,7 +490,7 @@ pub(in crate::two_d) fn winning_mask(
     // If most copies occur there and the order could fit a single sheet,
     // reusing *other* sheets is unlikely to recover the lost parallelism.
     #[cfg(feature = "parallel")]
-    if crate::parallel::use_parallel() && rayon::current_num_threads() > 1 {
+    if crate::parallel::multiple_workers() {
         let last = rows.iter().rposition(|&(_, bit)| bit != 0)?;
         let tail: usize = rows[last..].iter().map(|&(i, _)| problem.demands[i].quantity).sum();
         if tail > n / 2 {

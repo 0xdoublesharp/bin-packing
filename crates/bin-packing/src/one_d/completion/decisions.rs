@@ -304,6 +304,34 @@ fn solve_order(
 }
 
 #[test]
+fn replay_rejects_duplicate_cut_ids_across_fixed_and_residual_bars() {
+    let stock =
+        Stock1D { name: "bar".into(), length: 10, kerf: 0, trim: 0, cost: 1., available: None };
+    let pieces =
+        [0, 1].map(|demand_index| PieceInstance { demand_index, length: 6, name: "part".into() });
+    let fixed = vec![cuts(&[6])];
+    assert!(replay(&pieces, &stock, fixed.clone(), fixed.clone()).is_none());
+    let remaining = vec![vec![Cut { id: 1, weight: 6 }]];
+    assert_eq!(replay(&pieces, &stock, fixed, remaining).expect("distinct cuts").len(), 2);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "slack_a > 0 && b.load > 0")]
+fn polarization_requires_room_to_increase_the_target_load() {
+    let [mut target, mut donor] = [Bin::from_cuts(cuts(&[10])), Bin::from_cuts(cuts(&[8]))];
+    polarize_1to1(&mut target, &mut donor, 10, &mut 1);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "slack_a > 0 && b.load > 0")]
+fn polarization_requires_a_nonempty_donor() {
+    let [mut target, mut donor] = [Bin::from_cuts(cuts(&[9])), Bin::from_cuts(vec![])];
+    polarize_1to1(&mut target, &mut donor, 10, &mut 1);
+}
+
+#[test]
 fn replay_checks_the_physical_bar_even_after_an_exact_reduction() {
     let (lower, packed) = solve_order(&[5; 32], 10, 10, 16);
     assert_eq!(lower, 16);
@@ -462,6 +490,23 @@ fn distinct_lengths_use_general_completion_to_beat_best_fit() {
     let (lower, packed) = solve_order(&weights, 100, 100, 11);
     assert_eq!(lower, 11);
     assert_eq!(packed.expect("near-volume cover").len(), 11);
+}
+
+#[test]
+fn rebalancing_redistributes_fragmented_bars_without_losing_equal_cuts() {
+    // The 791 units need at least eight bars. Best fit leaves nine and
+    // direct absorption stalls before the final redistribution pass.
+    let weights = [
+        24, 25, 25, 25, 25, 26, 27, 27, 27, 27, 28, 28, 31, 32, 33, 33, 35, 35, 37, 38, 40, 40, 41,
+        41, 41,
+    ];
+    let order = cuts(&weights);
+    let initial = fast_bfd(&order, 100);
+    assert_eq!(initial.len(), 9);
+    let improved = improve_by_rebalancing(initial, &order, 100, 8, &mut (PROBES / 2));
+    assert_eq!(improved.len(), 8);
+    let packed: Vec<_> = improved.into_iter().map(Bin::from_cuts).collect();
+    check_bins(&packed, &[], &weights, 100);
 }
 
 #[test]

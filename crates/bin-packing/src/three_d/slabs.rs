@@ -66,7 +66,7 @@ impl Pattern {
         let (u, v) = ((self.axis + 1) % 3, (self.axis + 2) % 3);
         let mut origin = [0u32; 3];
         let mut result = Vec::with_capacity(count);
-        for (slab, layers) in self.runs {
+        'slabs: for (slab, layers) in self.runs {
             let [width, height, depth] = slab.size;
             for _ in 0..layers {
                 // A plane holds at most 2^30 slots at the 3D dimension cap.
@@ -86,7 +86,7 @@ impl Pattern {
                     });
                 }
                 if result.len() == count {
-                    return result;
+                    break 'slabs;
                 }
                 origin[self.axis] = origin[self.axis].saturating_add(slab.size[self.axis]);
             }

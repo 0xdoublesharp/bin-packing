@@ -113,16 +113,26 @@ pub fn solve_2d_recombined(problem: TwoDProblem, options: TwoDOptions) -> Result
     candidates.extend(extra);
     // A slicing tree supplies a guillotine witness by construction.
     candidates.extend(super::adaptive_spaces::fast_slicing_seed(&indexed, &options));
-    let Some(mut solution) = select_patterns(&indexed, &candidates, &options) else {
+    finish_portfolio(&problem, &indexed, &candidates, &options, last_error)
+}
+
+fn finish_portfolio(
+    problem: &TwoDProblem,
+    indexed: &TwoDProblem,
+    candidates: &[TwoDSolution],
+    options: &TwoDOptions,
+    last_error: Option<BinPackingError>,
+) -> Result<TwoDSolution> {
+    let Some(mut solution) = select_patterns(indexed, candidates, options) else {
         return Err(last_error.unwrap_or_else(|| {
             BinPackingError::Unsupported("pattern recombination: no candidate succeeded".into())
         }));
     };
     for placement in solution.layouts.iter_mut().flat_map(|layout| &mut layout.placements) {
-        restore_name(&mut placement.name, &problem)?;
+        restore_name(&mut placement.name, problem)?;
     }
     for demand in &mut solution.unplaced {
-        restore_name(&mut demand.name, &problem)?;
+        restore_name(&mut demand.name, problem)?;
     }
     Ok(solution)
 }
@@ -612,6 +622,15 @@ mod tests {
         assert_eq!(patterns.len(), MAX_PATTERNS);
         assert!(!patterns.iter().any(|p| p.counts == [1, 0]));
         assert!(patterns.iter().any(|p| p.counts == [1, 1] && p.guillotine));
+    }
+
+    #[test]
+    fn an_empty_portfolio_reports_no_success_instead_of_an_empty_layout() {
+        let input = problem();
+        assert!(matches!(
+            finish_portfolio(&input, &input, &[], &Default::default(), None),
+            Err(BinPackingError::Unsupported(message)) if message.contains("no candidate succeeded")
+        ));
     }
 
     #[test]

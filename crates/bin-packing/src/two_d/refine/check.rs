@@ -126,6 +126,25 @@ mod tests {
         ]
     }
     #[test]
+    fn refinement_only_materializes_valid_and_representable_candidates() {
+        let mut p = input();
+        let metrics =
+            crate::two_d::SolverMetrics2D { iterations: 1, explored_states: 3, notes: vec![] };
+        let mut placements = valid();
+        placements[1].sheet_index = 1;
+        assert!(
+            super::super::materialize_candidate(&p, placements.clone(), 1, metrics.clone(), 0)
+                .expect("out-of-bounds placement must be discarded")
+                .is_none()
+        );
+        p.sheets[0].cost = f64::MAX;
+        assert!(matches!(
+            super::super::materialize_candidate(&p, placements, 2, metrics, 0),
+            Err(crate::BinPackingError::Unsupported(reason)) if reason.contains("total sheet cost")
+        ));
+    }
+
+    #[test]
     fn checks_complete_indexed_candidates_and_rejects_corruption() {
         assert!(check_candidate(&input(), &valid(), 1));
         for change in 0..10 {

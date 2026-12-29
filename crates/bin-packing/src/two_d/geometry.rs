@@ -391,6 +391,8 @@ mod tests {
                 .is_err()
         );
         assert!(layout(8, u32::MAX, vec![part(0), part(5)]).checked_extent().is_err());
+        // A two-unit overhang would require a blade at least half the short side.
+        assert!(layout(8, 4, vec![part(0), part(6)]).checked_extent().is_err());
         assert!(
             layout(8, 8, vec![part(0), Placement2D { x: 8, width: 1, ..part(0) }])
                 .checked_extent()

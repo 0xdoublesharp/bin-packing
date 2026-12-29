@@ -97,50 +97,18 @@ pub(super) fn solve_grasp(
             "grasp",
         );
 
-        match construction_result {
-            Ok(constructed) => {
-                // Phase 2: local search improvement.
-                let mut candidate = improve(constructed, problem, options, &mut rng);
-                candidate.algorithm = "grasp".to_string();
-                Ok((run, candidate))
-            }
-            Err(err) => Err((run, err)),
-        }
+        // Phase 2: local search improvement.
+        (run, construction_result.map(|s| improve(s, problem, options, &mut rng)))
     });
 
-    let mut best: Option<ThreeDSolution> = None;
-    let mut pending_notes: Vec<String> = Vec::new();
-    let mut first_error: Option<crate::BinPackingError> = None;
-
-    for result in iteration_results {
-        match result {
-            Ok((_run, candidate)) => {
-                best = Some(match best.take() {
-                    Some(current) if !candidate.is_better_than(&current) => current,
-                    _ => candidate,
-                });
-            }
-            Err((run, err)) => {
-                pending_notes.push(format!("grasp: run {run} construction failed: {err}"));
-                if first_error.is_none() {
-                    first_error = Some(err);
-                }
-            }
-        }
-    }
-
-    match best {
-        Some(mut solution) => {
-            solution.algorithm = "grasp".to_string();
-            solution.metrics.iterations = runs;
-            solution.metrics.notes.extend(pending_notes);
-            solution.metrics.notes.push(format!("grasp: {runs} iteration(s)"));
-            Ok(solution)
-        }
-        None => Err(first_error.unwrap_or_else(|| {
-            crate::BinPackingError::Unsupported("grasp: zero iterations executed".to_string())
-        })),
-    }
+    let mut solution = super::multi_start::best_run(
+        iteration_results,
+        |run, err| format!("grasp: run {run} construction failed: {err}"),
+        "grasp: zero iterations executed",
+    )?;
+    solution.algorithm = "grasp".to_string();
+    solution.metrics.notes.push(format!("grasp: {runs} iteration(s)"));
+    Ok(solution)
 }
 
 #[cfg(test)]

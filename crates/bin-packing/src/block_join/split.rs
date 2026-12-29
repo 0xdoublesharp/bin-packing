@@ -98,7 +98,8 @@ impl<const D: usize> Splitter<'_, D> {
             for i in bits(mask) {
                 let a = self.items[i];
                 let cut = a.size[k].min(span - a.size[k]);
-                if cut > 0 && cut <= allowed {
+                // All spans are positive and allowed > 0 implies max < span.
+                if cut <= allowed {
                     let score = (face(a.size, k) << 32) / area;
                     cuts.push((std::cmp::Reverse(score), k, cut));
                 }
@@ -172,22 +173,22 @@ impl<const D: usize> Splitter<'_, D> {
             free: mask,
             strips: cap.map(|s| [s[0], s[1]]),
         };
+        // At a symmetric cut every leaf fits either half because the cut
+        // is bounded by span - max. Fix only the first leaf to the left
+        // to avoid exploring both translations of the same partition.
+        let symmetric = cap[0] == cap[1];
+        let side = usize::from(!symmetric);
         for i in bits(mask) {
-            if self.items[i].size[axis] > cap[0][axis] {
-                let Some(next) = self.assign(cap[1], root, i, 1) else { return false };
+            if symmetric || self.items[i].size[axis] > cap[0][axis] {
+                let Some(next) = self.assign(cap[side], root, i, side) else { return false };
                 root = next;
+                if symmetric {
+                    break;
+                }
             }
         }
         if root.free == 0 {
             return false;
-        }
-        if cap[0] == cap[1] {
-            // Interchanging two equal children is a translation. Assign
-            // one anchor to the first child and explore each split once.
-            let Some(first) = self.assign(cap[0], root, mask.trailing_zeros() as usize, 0) else {
-                return false;
-            };
-            root = first;
         }
         // Sibling cuts reuse capacity. A budget stop can leave pending plans.
         stack.clear();

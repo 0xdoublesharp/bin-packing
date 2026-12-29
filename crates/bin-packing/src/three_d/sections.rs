@@ -529,6 +529,50 @@ mod tests {
     }
 
     #[test]
+    fn section_search_rejects_a_thin_part_longer_than_the_stock() {
+        let mut p = mixed();
+        p.demands[1].width = 13;
+        p.demands[1].height = 1;
+        assert!(candidate(&p, false, 1).is_none());
+    }
+
+    #[test]
+    fn replay_checks_every_slot_rotation_and_placement() {
+        let mut p = mixed();
+        p.demands.truncate(1);
+        let source =
+            crate::block_join::assignments(&p.demands, 1, MAX_BOXES, |d| d.quantity, |d| d.width)
+                .expect("two panels");
+        let first = Entry {
+            row: 0,
+            tile: Tile { size: [6, 5, 8], rotation: Rotation3D::Yxz },
+            lo: [0; 3],
+            hi: [6, 5, 8],
+        };
+        let second = Entry { row: 1, lo: [6, 0, 0], hi: [12, 5, 8], ..first };
+        let check = |path| {
+            let search = Search {
+                cap: [12, 10, 8],
+                pieces: vec![],
+                path,
+                previous: vec![],
+                prefer_volume: false,
+                cyclic: false,
+                visits: 1,
+                limit: 1,
+            };
+            replay(&p, &source, &[0, 0], search, 0, false)
+        };
+        assert!(check(vec![first, second]).is_some());
+        assert!(check(vec![first]).is_none());
+        assert!(check(vec![first, Entry { row: 0, ..second }]).is_none());
+        let mut forbidden = second;
+        forbidden.tile.rotation = Rotation3D::Xyz;
+        assert!(check(vec![first, forbidden]).is_none());
+        assert!(check(vec![first, Entry { row: 1, ..first }]).is_none());
+    }
+
+    #[test]
     fn grouped_and_split_copies_keep_rotation_and_mixed_gaps() {
         let mut p = mixed();
         let s = candidate(&p, true, 1).expect("unequal faces");
