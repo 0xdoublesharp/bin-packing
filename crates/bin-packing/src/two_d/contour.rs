@@ -255,40 +255,6 @@ struct Builder {
     require_slicing: bool,
 }
 
-// A through-cut combines any two blocks whose outer rectangle fits.
-// Charge the unmatched part of the edge even when both children contain
-// earlier cuts. The children occupy disjoint halves (Contour.join_blocks).
-struct Join {
-    children: [(usize, Tile); 2],
-    outer: Tile,
-    beside: bool,
-    waste: u64,
-    contact: u32,
-}
-
-impl Join {
-    fn new(children: [(usize, Tile); 2], beside: bool, width: u32, height: u32) -> Option<Self> {
-        let [(_, a), (_, b)] = children;
-        let (w, h, contact) = if beside {
-            (a.w.checked_add(b.w)?, a.h.max(b.h), a.h.min(b.h))
-        } else {
-            (a.w.max(b.w), a.h.checked_add(b.h)?, a.w.min(b.w))
-        };
-        if w > width || h > height {
-            return None;
-        }
-        let waste = area_u64(w, h) - area_u64(a.w, a.h) - area_u64(b.w, b.h);
-        Some(Self { children, outer: Tile { w, h, rotated: false }, beside, waste, contact })
-    }
-
-    fn better_than(&self, other: &Self) -> bool {
-        // Compare waste fractions without rounding or division.
-        let cross =
-            |a: &Self, b: &Self| u128::from(a.waste) * u128::from(area_u64(b.outer.w, b.outer.h));
-        (cross(self, other), Reverse(self.contact)) < (cross(other, self), Reverse(other.contact))
-    }
-}
-
 impl Builder {
     fn search(&mut self, width: u32, slack: u64) -> bool {
         // The normal direction keeps the existing contact and area order.
@@ -371,74 +337,29 @@ impl Builder {
         false
     }
 
-    // Try fixed legal orientations before mixing rotations. This permits
-    // backtracking on the grouping of parts without enumerating all masks.
-    fn fixed_joins(&mut self, width: u32, slack: u64, top_down: bool) -> bool {
-        let first = |p: &Piece| if p.tiles[0].w > 0 { p.tiles[0] } else { p.tiles[1] };
-        let sizes = self.pieces.iter().map(|p| {
-            let t = first(p);
-            [t.w, t.h]
+    // Build a slicing tree respecting every piece's permitted orientations.
+    // Canonical leaf sizes keep rotatable orders independent of input axis order.
+    fn block_joins(&mut self, width: u32, slack: u64, top_down: bool) -> bool {
+        let items = self.pieces.iter().map(|p| {
+            if p.tiles[0].w > 0 {
+                let mask = if p.tiles[1].w > 0 { 0b11 } else { 0b01 };
+                ([p.tiles[0].w, p.tiles[0].h], mask)
+            } else {
+                // Only the rotated tile fits this sheet; treat it as fixed.
+                ([p.tiles[1].w, p.tiles[1].h], 0b01)
+            }
         });
-        let Some((positions, visits)) =
-            crate::block_join::layout([width, self.height], sizes, slack, top_down)
+        let Some((placements, visits)) =
+            crate::block_join::layout([width, self.height], items, slack, top_down)
         else {
             return false;
         };
         self.probes += visits;
-        self.path.extend(
-            positions.into_iter().enumerate().map(|(i, [x, y])| (i, x, y, first(&self.pieces[i]))),
-        );
-        true
-    }
-
-    // Build a slicing tree from the leaves up. Each round merges two
-    // blocks and never backtracks. At most n-1 visits and four orientation
-    // pairs per unordered pair of active blocks in each visit.
-    fn joined(&mut self, width: u32, mut slack: u64) -> bool {
-        let n = self.pieces.len();
-        let mut blocks: Vec<_> = self.pieces.iter().map(|p| p.tiles).collect();
-        let mut active = (1u32 << n) - 1;
-        let mut joins = Vec::with_capacity(n - 1);
-        while !active.is_power_of_two() {
-            self.probes += 1;
-            let mut best: Option<Join> = None;
-            let mut left = active;
-            while left != 0 {
-                let i = left.trailing_zeros() as usize;
-                left &= left - 1;
-                for j in bits(left) {
-                    for a in blocks[i].into_iter().filter(|t| t.w != 0) {
-                        for b in blocks[j].into_iter().filter(|t| t.w != 0) {
-                            for beside in [true, false] {
-                                let children = [(i, a), (j, b)];
-                                if let Some(next) = Join::new(children, beside, width, self.height)
-                                    && next.waste <= slack
-                                    && best.as_ref().is_none_or(|old| next.better_than(old))
-                                {
-                                    best = Some(next);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let Some(join) = best else { return false };
-            let [(i, _), (j, _)] = join.children;
-            blocks[i] = [join.outer, Tile::default()];
-            active ^= 1 << j;
-            slack -= join.waste;
-            joins.push(join);
-        }
-        // Each parent used its first child's slot. Expand in reverse
-        // order, inheriting its origin and offsetting the second child.
-        self.path.extend((0..n).map(|i| (i, 0, 0, Tile::default())));
-        for join in joins.into_iter().rev() {
-            let [(i, a), (j, b)] = join.children;
-            let (_, x, y, _) = self.path[i];
-            let (dx, dy) = if join.beside { (a.w, 0) } else { (0, a.h) };
-            self.path[i].3 = a;
-            self.path[j] = (j, x + dx, y + dy, b);
-        }
+        self.path.extend(placements.into_iter().enumerate().map(|(i, ([x, y], rot))| {
+            let p = &self.pieces[i];
+            let tile = if p.tiles[0].w > 0 { p.tiles[usize::from(rot)] } else { p.tiles[1] };
+            (i, x, y, tile)
+        }));
         true
     }
 
@@ -488,7 +409,7 @@ impl Builder {
             + match order {
                 Order::Contact => 4 * self.pieces.len(),
                 Order::LowLoss => 2 * self.pieces.len(),
-                Order::Aligned(_, Preference::Supported) => 128 * self.pieces.len(),
+                Order::Aligned(_, Preference::Supported) => 32 * self.pieces.len(),
                 Order::Aligned(..) => 256,
                 // Exact fills skip all six aligned sweeps.
                 Order::Mixed(SpanOrder::Wide) => {
@@ -730,14 +651,14 @@ pub(super) fn retry_candidate(
         }
         builder.require_slicing = options.guillotine_required;
         (copies > 1 && builder.search(width, slack))
-            || (slack > 0 && builder.fixed_joins(width, slack, false))
+            || (slack > 0
+                && (builder.block_joins(width, slack, false)
+                    || builder.block_joins(width, slack, true)))
             || builder.aligned(width, slack)
             || builder.mixed(width, slack, SpanOrder::Wide)
-            || builder.joined(width, slack)
-            || (slack == 0 && builder.fixed_joins(width, slack, false))
+            || (slack == 0 && builder.block_joins(width, slack, false))
             || (!options.guillotine_required
                 && (builder.alternate(width, slack) || builder.supported(width, slack)))
-            || (slack > 0 && builder.fixed_joins(width, slack, true))
     })
     .map(|(layout, _)| layout)
 }
@@ -873,6 +794,13 @@ fn fit_padded(
     }
     if dense_only && spare > capacity / 8 {
         return None;
+    }
+    // Rotating a piece exchanges physical X and Y. Keep a common axis unit
+    // whenever any piece has both orientations so normalized swap matches
+    // the physical rotation.
+    if gx != gy && pieces.iter().any(|p| p.tiles[0].w > 0 && p.tiles[1].w > 0) {
+        let g = gcd(gx, gy);
+        (gx, gy) = (g, g);
     }
     // At least two pieces with positive dimensions and a fitting orientation.
     for piece in &mut pieces {
@@ -1192,5 +1120,49 @@ mod tests {
         let (s, optimal) = candidate(&p, &opts).expect("two halves");
         assert!(optimal && s.guillotine);
         crate::two_d::geometry::assert_slicing(&s);
+    }
+
+    #[test]
+    fn unequal_axis_gcds_with_a_rotatable_part_never_overlap_in_block_joins() {
+        // Without a shared GCD, gx=1 and gy=2 would treat rotated 4x2 as 1x4
+        // instead of 2x2 and overlap the 2x8 panel.
+        let p = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "s".into(),
+                width: 4,
+                height: 8,
+                kerf: 0,
+                cost: 1.0,
+                quantity: None,
+                edge_kerf_relief: false,
+            }],
+            demands: vec![
+                RectDemand2D {
+                    name: "a".into(),
+                    width: 4,
+                    height: 2,
+                    quantity: 1,
+                    can_rotate: true,
+                },
+                RectDemand2D {
+                    name: "b".into(),
+                    width: 2,
+                    height: 8,
+                    quantity: 1,
+                    can_rotate: false,
+                },
+                RectDemand2D {
+                    name: "c".into(),
+                    width: 1,
+                    height: 8,
+                    quantity: 1,
+                    can_rotate: false,
+                },
+            ],
+        };
+        assert!(retry_candidate(&p, &TwoDOptions::default(), 1).is_none());
+        let sol = crate::two_d::solve_2d(p.clone(), TwoDOptions::default()).expect("2 sheets");
+        validate_solution(&p, &sol).expect("valid non-overlapping layout");
+        assert_eq!(sol.sheet_count, 2);
     }
 }

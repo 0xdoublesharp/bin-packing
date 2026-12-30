@@ -204,11 +204,38 @@ pub(super) fn expanded(problem: &ThreeDProblem) -> Option<ThreeDProblem> {
     Some(ThreeDProblem { bins: problem.bins.clone(), demands })
 }
 
-// Negative controls for dense recovery. Each has area or volume bound one but
-// requires two containers. A conflicting pair cannot separate on any axis,
-// or all three pieces need more than the full length on their only possible
-// separating axis. The triples fit by placing one piece in the second bin.
-// Dimensions keep exhaustive checking of the one-container claim inexpensive.
+#[allow(dead_code, reason = "Used by packing_challenges and holdout_timing")]
+pub(super) fn reoriented_sheets() -> impl Iterator<Item = (TwoDProblem, TwoDOptions, usize)> {
+    sheets().enumerate().map(|(id, (mut problem, opts, copies))| {
+        let mut rng = Sequence(0x2d00_dead_beef ^ id as u64);
+        for d in &mut problem.demands {
+            if d.can_rotate && rng.next(2) == 1 {
+                std::mem::swap(&mut d.width, &mut d.height);
+            }
+        }
+        (problem, opts, copies)
+    })
+}
+
+#[cfg(feature = "three-d")]
+#[allow(dead_code, reason = "Used by packing_challenges and holdout_timing")]
+pub(super) fn reoriented_boxes() -> impl Iterator<Item = (ThreeDProblem, ThreeDOptions, usize)> {
+    boxes().enumerate().map(|(id, (mut problem, opts, copies))| {
+        let mut rng = Sequence(0x3d00_dead_beef ^ id as u64);
+        for d in &mut problem.demands {
+            let rots: Vec<_> = d.allowed_rotations.iter().collect();
+            if rots.len() > 1 {
+                let r = rots[rng.next(rots.len())];
+                (d.width, d.height, d.depth) = r.apply(d.width, d.height, d.depth);
+            }
+        }
+        (problem, opts, copies)
+    })
+}
+
+// Small negative controls for exhaustive Lean exclusion. Each has area or
+// volume bound one but requires two containers via a conflicting pair or
+// forced-axis triple.
 pub(super) fn sheet_negatives() -> impl Iterator<Item = (TwoDProblem, TwoDOptions, usize)> {
     [([10, 10], vec![[6, 8], [7, 7]]), ([3, 5], vec![[2, 2], [2, 2], [3, 2]])].into_iter().map(
         |([w, h], parts)| {
@@ -226,6 +253,36 @@ pub(super) fn sheet_negatives() -> impl Iterator<Item = (TwoDProblem, TwoDOption
             (TwoDProblem { sheets: vec![sheet(w, h, 0)], demands }, TwoDOptions::default(), 2)
         },
     )
+}
+
+// Dense pairwise-feasible negative controls with LB=1 that exercise the full
+// 2D recovery miss path (too large for exhaustive unit-grid Lean exclusion).
+#[allow(dead_code, reason = "Used by packing_challenges and holdout_timing")]
+pub(super) fn dense_sheet_misses() -> impl Iterator<Item = (TwoDProblem, TwoDOptions, usize)> {
+    // 99.4% fill, pairwise-feasible, LB=1; the four 60x40/40x60 blocks force a
+    // 20x20 central hole so 21x10 cannot fit on one sheet.
+    let mut codex_pinwheel = vec![[60, 40], [60, 40], [40, 60], [40, 60], [21, 10]];
+    for w in 1..=5u32 {
+        for h in 1..=4u32 {
+            if !(w == 5 && h == 4) {
+                codex_pinwheel.push([w, h]);
+            }
+        }
+    }
+    std::iter::once(([100, 100], codex_pinwheel)).map(|([w, h], parts)| {
+        let demands = parts
+            .into_iter()
+            .enumerate()
+            .map(|(i, [width, height])| RectDemand2D {
+                name: i.to_string(),
+                width,
+                height,
+                quantity: 1,
+                can_rotate: false,
+            })
+            .collect();
+        (TwoDProblem { sheets: vec![sheet(w, h, 0)], demands }, TwoDOptions::default(), 2)
+    })
 }
 
 #[cfg(feature = "three-d")]
@@ -247,6 +304,51 @@ pub(super) fn box_negatives() -> impl Iterator<Item = (ThreeDProblem, ThreeDOpti
                 .collect();
             (ThreeDProblem { bins: vec![bin(stock)], demands }, ThreeDOptions::default(), 2)
         })
+}
+
+// Dense pairwise-feasible 3D miss controls with true strengthened LB=1 that
+// pass `restrict()` and exercise both `block_join` branching and `section_sweep`
+// in `sections::recover`.
+#[cfg(feature = "three-d")]
+#[allow(dead_code, reason = "Used by packing_challenges and holdout_timing")]
+pub(super) fn dense_box_misses() -> impl Iterator<Item = (ThreeDProblem, ThreeDOptions)> {
+    // 16 boxes in 100^3 (95.1% volume, slack * 16 <= 10^6, pass = 680 <= 768,
+    // y/z in {25, 35, 40} so axis-0 `restrict()` passes, strengthened LB = 1;
+    // unproven timing control where current solvers use 2 bins).
+    let boxes = [
+        (52, 40, 35, false),
+        (52, 35, 40, false),
+        (48, 40, 35, true),
+        (48, 35, 40, true),
+        (55, 40, 25, false),
+        (55, 25, 40, false),
+        (55, 35, 25, true),
+        (55, 25, 35, true),
+        (54, 40, 25, false),
+        (54, 25, 40, false),
+        (53, 40, 25, true),
+        (53, 25, 40, true),
+        (49, 40, 35, false),
+        (49, 35, 40, false),
+        (57, 40, 25, false),
+        (57, 25, 40, false),
+    ];
+    let demands = boxes
+        .into_iter()
+        .enumerate()
+        .map(|(i, (width, height, depth, all_rot))| BoxDemand3D {
+            name: i.to_string(),
+            width,
+            height,
+            depth,
+            quantity: 1,
+            allowed_rotations: if all_rot { RotationMask3D::ALL } else { RotationMask3D::XYZ },
+        })
+        .collect();
+    std::iter::once((
+        ThreeDProblem { bins: vec![bin([100, 100, 100])], demands },
+        ThreeDOptions { seed: Some(1200), ..Default::default() },
+    ))
 }
 
 /// Saint-Gobain ROADEF/EURO glass cutting challenge, set A, Table 5 stock dimensions.

@@ -189,6 +189,7 @@ fn start_auto(
     problem: &TwoDProblem,
     options: &TwoDOptions,
     cached_guide: Option<(usize, Vec<u64>)>,
+    allow_retry: bool,
 ) -> AutoStart {
     let shortcut = structural_candidate(problem, options);
     if let Some((solution, true)) = shortcut {
@@ -222,17 +223,6 @@ fn start_auto(
         bounds::best_dff_guide(problem, complete)
     });
     let lower = guide.as_ref().map_or(0, |g| g.0);
-    // For a dense repeated order, a single slicing tree can certify
-    // the count before we build and repair the individual sheets.
-    if lower > 1
-        && shortcut.is_none()
-        && seed.as_ref().is_none_or(|s| {
-            s.as_ref().is_ok_and(|s| !s.unplaced.is_empty() || s.sheet_count > lower)
-        })
-        && let Some(fit) = contour::retry_candidate(problem, options, lower)
-    {
-        return AutoStart { alternative: None, initial: Ok(fit), guide: None };
-    }
     let mut ensemble = match seed {
         None => solve_auto_guillotine_fast(problem, options, lower),
         Some(seed) if fast_single => {
@@ -243,9 +233,17 @@ fn start_auto(
     let already_optimal = fast_single
         && ensemble.as_ref().is_ok_and(|s| s.unplaced.is_empty() && s.sheet_count <= lower);
     // A regular or contour witness (or a fast seed already at the proven lower
-    // bound) already settles sheet count. Otherwise the shared slicing engine,
-    // strip knapsack, and lazy slicing-tree / SWAR R&R challenger close the gap.
+    // bound) already settles sheet count. Otherwise try repeated slicing
+    // templates (only when still above the bound, preserving equal-count
+    // offcuts), then patterns and strips.
     if shortcut.is_none() && !already_optimal {
+        if allow_retry
+            && lower > 1
+            && ensemble.as_ref().is_ok_and(|s| !s.unplaced.is_empty() || s.sheet_count > lower)
+            && let Some(fit) = contour::retry_candidate(problem, options, lower)
+        {
+            return AutoStart { alternative: None, initial: Ok(fit), guide: None };
+        }
         if let Some(s) = patterns::challenger(problem, options, ensemble.as_ref().ok()) {
             ensemble = Ok(s);
         }
@@ -267,19 +265,36 @@ fn start_auto(
 }
 
 fn solve_auto(problem: TwoDProblem, options: TwoDOptions) -> Result<TwoDSolution> {
-    solve_auto_finalists(problem, options).map(|(best, _)| best)
+    solve_auto_pass(problem, options, true)
+}
+
+pub(super) fn solve_auto_pass(
+    problem: TwoDProblem,
+    options: TwoDOptions,
+    allow_retry: bool,
+) -> Result<TwoDSolution> {
+    solve_auto_finalists_with_retry(problem, options, allow_retry).map(|(best, _)| best)
 }
 
 fn solve_auto_finalists(
     problem: TwoDProblem,
     options: TwoDOptions,
 ) -> Result<(TwoDSolution, Option<TwoDSolution>)> {
-    let start = start_auto(&problem, &options, None);
+    solve_auto_finalists_with_retry(problem, options, true)
+}
+
+fn solve_auto_finalists_with_retry(
+    problem: TwoDProblem,
+    options: TwoDOptions,
+    allow_retry: bool,
+) -> Result<(TwoDSolution, Option<TwoDSolution>)> {
+    let start = start_auto(&problem, &options, None, allow_retry);
     let lower = start.guide.as_ref().map_or(0, |g| g.0);
     let can_improve = |s: &TwoDSolution| s.sheet_count > lower || !s.unplaced.is_empty();
     let mut ensemble = start.challenger(&problem, &options).map_or(start.initial, Ok);
     // One-sheet repairs may interlock. A failed search changes no bound.
-    if lower == 1
+    if allow_retry
+        && lower == 1
         && ensemble.as_ref().is_ok_and(can_improve)
         && let Some(fit) = contour::retry_candidate(&problem, &options, lower)
     {
@@ -647,12 +662,16 @@ mod tests {
         let mut p = fixed_order(10, 10, &[(4, 6, 12), (6, 4, 12)]);
         p.sheets[0].quantity = Some(6);
         let opts = TwoDOptions::default();
-        let start = start_auto(&p, &opts, None);
+        let start = start_auto(&p, &opts, None, true);
         let solution = start.initial.expect("six interlocked pinwheels");
         assert_eq!(solution.sheet_count, 6);
         assert!(solution.unplaced.is_empty());
         assert!(start.guide.is_none());
         bounded_search::validate_solution(&p, &solution).expect("pinwheel placements");
+        // Disabling deterministic retries skips the repeated contour template on restarts.
+        assert_eq!(solution.algorithm, "contour");
+        let skipped = start_auto(&p, &opts, None, false).initial.expect("without retry");
+        assert_ne!(skipped.algorithm, "contour");
     }
 
     #[test]
@@ -667,6 +686,7 @@ mod tests {
         let slicing = TwoDOptions { guillotine_required: true, ..opts.clone() };
         assert!(matches!(solve_auto_guillotine_fast(&p, &slicing, lower),
             Err(crate::BinPackingError::Unsupported(reason)) if reason.contains("cost")));
+        assert!(solve_auto(p.clone(), slicing).is_err());
         let solution = solve_auto(p.clone(), opts).expect("unrestricted winner");
         assert_eq!(solution.sheet_count, 7);
         assert!(solution.total_cost.is_finite());
@@ -1483,5 +1503,75 @@ mod tests {
                 assert_eq!(leftover[0].can_rotate, can_rotate);
             }
         }
+    }
+
+    #[test]
+    fn repeated_guillotine_order_keeps_fast_ensemble_offcuts_at_the_bound() {
+        // 18 pieces (> 16) enter `is_fast_single_stock` on a dense 2-sheet
+        // repeated order (spare = 1,171 <= 1,250 = capacity / 8) where both
+        // `contour::retry_candidate` and `solve_auto_guillotine_fast` reach
+        // 2 sheets, but the fast ensemble leaves a strictly larger drop.
+        let p = fixed_order(
+            100,
+            100,
+            &[(46, 35, 2), (45, 31, 2), (31, 32, 2), (30, 32, 4), (23, 32, 6), (22, 32, 2)],
+        );
+        assert!(is_fast_single_stock(&p));
+        let opts = TwoDOptions {
+            guillotine_required: true,
+            min_usable_side: 4,
+            seed: Some(17),
+            ..Default::default()
+        };
+        let auto = solve_2d(p.clone(), opts.clone()).expect("auto");
+        let fast = solve_auto_guillotine_fast(&p, &opts, 2).expect("fast");
+        let retry = contour::retry_candidate(&p, &opts, 2).expect("dense repeated retry succeeds");
+        assert_eq!(auto.sheet_count, 2);
+        assert_eq!(fast.sheet_count, 2);
+        assert_eq!(retry.sheet_count, 2);
+        let drop_sum =
+            |s: &TwoDSolution| s.layouts.iter().map(|l| l.largest_usable_drop_area).sum::<u64>();
+        assert!(drop_sum(&auto) >= drop_sum(&fast));
+        assert!(
+            drop_sum(&auto) > drop_sum(&retry),
+            "auto drop {} should strictly beat premature contour retry drop {}",
+            drop_sum(&auto),
+            drop_sum(&retry)
+        );
+
+        // With inventory capped at the lower bound, a partial ensemble still
+        // hands off to the repeated contour template to complete both sheets.
+        let mut pinwheel = TwoDProblem {
+            sheets: vec![Sheet2D {
+                name: "stock".into(),
+                width: 5,
+                height: 5,
+                kerf: 0,
+                cost: 1.0,
+                quantity: Some(2),
+                edge_kerf_relief: false,
+            }],
+            demands: vec![
+                RectDemand2D {
+                    name: "arm".into(),
+                    width: 3,
+                    height: 2,
+                    quantity: 8,
+                    can_rotate: true,
+                },
+                RectDemand2D {
+                    name: "core".into(),
+                    width: 1,
+                    height: 1,
+                    quantity: 2,
+                    can_rotate: false,
+                },
+            ],
+        };
+        let completed = solve_2d(pinwheel.clone(), TwoDOptions::default()).expect("2 pinwheels");
+        assert!(completed.unplaced.is_empty() && completed.sheet_count == 2);
+        pinwheel.sheets[0].quantity = Some(1);
+        let partial = solve_2d(pinwheel, TwoDOptions::default()).expect("partial");
+        assert!(!partial.unplaced.is_empty());
     }
 }

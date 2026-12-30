@@ -205,43 +205,6 @@ fn evaluate_portfolio<const HYBRID: bool>(
         }
     }
     let mut tried = candidates.len();
-    // A template can win only by reproducing the entire order at the
-    // independent count bound. Search exhaustion proves nothing.
-    let target = stronger.get().copied().unwrap_or(lower);
-    // Exact tilings favor face compression. Unequal faces favor the
-    // waste-aware joins. The order changes work, never the count bound.
-    let tight = HYBRID && target > 0 && {
-        let bin = &problem.bins[0];
-        let capacity = volume_u64(bin.width, bin.height, bin.depth);
-        if let Some(s) = best.as_ref().filter(|s| s.unplaced.is_empty()) {
-            s.total_waste_volume == (s.bin_count as u64 - target) * capacity
-        } else {
-            // Limited inventory can leave the first layout incomplete.
-            // Use every demanded copy when deciding which search goes first.
-            problem
-                .demands
-                .iter()
-                .map(|d| u128::from(volume_u64(d.width, d.height, d.depth)) * d.quantity as u128)
-                .sum::<u128>()
-                == u128::from(target) * u128::from(capacity)
-        }
-    };
-    let template = |tried: usize| {
-        if !HYBRID || target == 0 {
-            return None;
-        }
-        let mut s = super::sections::candidate(problem, options.guillotine_required, target)?;
-        certify(&mut s);
-        s.metrics.notes.push(format!(
-            "auto: tried {} algorithms, {} reached the bin count bound {target}",
-            tried + 1,
-            s.algorithm
-        ));
-        Some(s)
-    };
-    if !tight && let Some(s) = template(tried - remaining.len()) {
-        return Ok(s);
-    }
     if let Some(mut s) = super::patterns::candidate(problem, lower, !options.guillotine_required) {
         tried += 1;
         certify(&mut s);
@@ -255,6 +218,22 @@ fn evaluate_portfolio<const HYBRID: bool>(
         if best.as_ref().is_none_or(|b| s.is_better_than(b)) {
             best = Some(s);
         }
+    }
+    // For multi-bin repeated kits (`target > 1`), try the slicing template
+    // before running the full portfolio. A complete packing at `target`
+    // settles count, waste, and cost for single-stock 3D orders.
+    let target = stronger.get().copied().unwrap_or(lower);
+    if HYBRID
+        && target > 1
+        && let Some(mut s) = super::sections::repeated_template(problem, target)
+    {
+        certify(&mut s);
+        s.metrics.notes.push(format!(
+            "auto: tried {} algorithms, {} reached the bin count bound {target}",
+            tried - remaining.len() + 1,
+            s.algorithm
+        ));
+        return Ok(s);
     }
     // Block joins preserve volume. Only a complete packing that meets
     // the independent bound can stop the ordinary constructors early.
@@ -271,9 +250,6 @@ fn evaluate_portfolio<const HYBRID: bool>(
             return Ok(s);
         }
         best = Some(s);
-    }
-    if tight && let Some(s) = template(tried - remaining.len()) {
-        return Ok(s);
     }
     // When running sequentially on a single-stock order (`lower > 0`), any complete
     // packing that hits the proven bound also fixes total_waste_volume and total_cost,

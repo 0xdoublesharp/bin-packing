@@ -87,7 +87,7 @@ def sample(binary, seed=None):
     return quality, times
 
 
-def report(quality, samples, budget):
+def report(quality, samples, budget, max_case_ratio=None):
     base, current = quality
     if base.keys() != current.keys():
         raise ValueError('different case inventories')
@@ -99,12 +99,17 @@ def report(quality, samples, budget):
         if used > count or proof < certified:
             failures.append(f'{key} count {count} -> {used}, certificate {certified} -> {proof}')
 
-    print('Baseline -> checkout. Totals in ms and per-case p95/max in us.')
+    print('Baseline -> checkout. Totals in ms, per-case p95/max in us, and worst case ratio.')
     for group in sorted({k[0] for k in base}):
         keys = [k for k in base if k[0] == group]
         totals = [[sum(run[k] for k in keys) for run in side] for side in samples]
         ratio = median(b / a for a, b in zip(*totals))
         slowdown = 100 * (ratio - 1)
+        case_ratios = [
+            (median(b[k] / max(a[k], 1) for a, b in zip(*samples)), k)
+            for k in keys
+        ]
+        worst_ratio, worst_key = max(case_ratios)
         sides = []
         for results, runs, sums in zip(quality, samples, totals):
             used = sum(results[k][2] for k in keys)
@@ -114,9 +119,11 @@ def report(quality, samples, budget):
             p95 = times[math.ceil(len(times) * 0.95) - 1]
             sides.append(f'{used} units, {hits}/{len(keys)} optimal, {certs} certified, '
                          f'{median(sums) / 1e6:.3f} ms, {p95:.1f}/{times[-1]:.1f} us')
-        print(f'{group}: {sides[0]} -> {sides[1]} ({slowdown:+.2f}%)')
+        print(f'{group}: {sides[0]} -> {sides[1]} ({slowdown:+.2f}%, worst {worst_ratio:.2f}x)')
         if ratio > 1 + budget / 100:
             failures.append(f'{group} slowdown {slowdown:.2f}% exceeds {budget:g}%')
+        if max_case_ratio is not None and worst_ratio > max_case_ratio:
+            failures.append(f'{worst_key} case ratio {worst_ratio:.2f}x exceeds {max_case_ratio:g}x')
     if failures:
         raise ValueError('\n'.join(failures))
 
@@ -135,10 +142,10 @@ def compare(work, args):
     for name in ('holdout_timing.rs', 'holdout.rs', 'holdout_checks.rs'):
         shutil.copyfile(ROOT / 'crates/bin-packing/tests/support' / name, work / name)
     binaries = [build(work, 'baseline', tree), build(work, 'checkout', ROOT)]
-    measure(binaries, args.pairs, args.max_slowdown_pct, args.seed)
+    measure(binaries, args.pairs, args.max_slowdown_pct, args.seed, args.max_case_ratio)
 
 
-def measure(binaries, pairs, budget, seed=None):
+def measure(binaries, pairs, budget, seed=None, max_case_ratio=None):
     """Measure already-linked drivers, so a reserved window need not include compilation."""
     if seed is not None:
         print(f'Additional evaluation seed {seed:#018x}')
@@ -150,7 +157,7 @@ def measure(binaries, pairs, budget, seed=None):
             if results != quality[side]:
                 raise ValueError(f'{binaries[side].name} changed quality or inputs across runs')
             samples[side].append(times)
-    report(quality, samples, budget)
+    report(quality, samples, budget, max_case_ratio)
 
 
 def main():
@@ -160,6 +167,8 @@ def main():
     parser.add_argument('--seed', type=lambda value: int(value, 0), help='Extra evaluation seed')
     parser.add_argument('--pairs', type=int, default=8)
     parser.add_argument('--max-slowdown-pct', type=float, default=5)
+    parser.add_argument('--max-case-ratio', type=float, default=None,
+                        help='Optional per-case median slowdown ratio cap (e.g. 3.0)')
     args = parser.parse_args()
     if args.seed is not None and not 0 <= args.seed < 2**64:
         parser.error('--seed must be an unsigned 64-bit integer')
@@ -167,6 +176,8 @@ def main():
         parser.error('--pairs must be positive and even')
     if not math.isfinite(args.max_slowdown_pct) or args.max_slowdown_pct < 0:
         parser.error('--max-slowdown-pct must be finite and nonnegative')
+    if args.max_case_ratio is not None and (not math.isfinite(args.max_case_ratio) or args.max_case_ratio < 1):
+        parser.error('--max-case-ratio must be finite and at least 1')
     route()
     if 'COMPUTE_JOBS' in os.environ:
         os.environ['CARGO_BUILD_JOBS'] = os.environ['COMPUTE_JOBS']

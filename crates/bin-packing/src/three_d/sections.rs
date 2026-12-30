@@ -35,8 +35,6 @@ struct Search {
     pieces: Vec<Vec<Tile>>,
     path: Vec<Entry>,
     previous: Vec<u32>,
-    prefer_volume: bool,
-    cyclic: bool,
     visits: usize,
     limit: usize,
 }
@@ -145,7 +143,7 @@ impl Search {
             }
         }
         let width = self.cap[0] - x;
-        let cap = if self.cyclic { [128; 3] } else { self.cap };
+        let cap = self.cap;
         let mut choices = Vec::new();
         for row in bits(left) {
             // Equal copies have identical continuations. Always take the
@@ -190,12 +188,7 @@ impl Search {
                 }
                 let contacts = u8::from(y + h == y_end) + u8::from(z + d == z_end);
                 choices.push((
-                    Reverse((
-                        contacts,
-                        Reverse(loss),
-                        if self.prefer_volume { volume_u64(w, h, d) } else { u64::from(h * d) },
-                        w,
-                    )),
+                    Reverse((contacts, Reverse(loss), u64::from(h * d), w)),
                     Entry { row, tile, lo: [x, y, z], hi: [x + w, y + h, z + d] },
                 ));
             }
@@ -289,30 +282,23 @@ impl Search {
     }
 }
 
-pub(super) fn candidate(
-    problem: &ThreeDProblem,
-    slicing: bool,
-    target: u64,
-) -> Option<ThreeDSolution> {
-    attempt(problem, slicing, target, false)
+// Fast slicing template for multi-bin repeated kits (`target > 1`). Only
+// runs rotation-aware `block_join` (skipping transverse section sweeps).
+pub(super) fn repeated_template(problem: &ThreeDProblem, target: u64) -> Option<ThreeDSolution> {
+    attempt(problem, true, target)
 }
 
-// Reserve the larger search for orders the ordinary portfolio could
-// not certify. This cannot displace an earlier optimal incumbent.
+// Reserve section and slicing recovery for orders the ordinary portfolio
+// could not certify. This cannot displace an earlier optimal incumbent.
 pub(super) fn recover(
     problem: &ThreeDProblem,
     slicing: bool,
     target: u64,
 ) -> Option<ThreeDSolution> {
-    attempt(problem, slicing, target, true)
+    attempt(problem, slicing, target)
 }
 
-fn attempt(
-    problem: &ThreeDProblem,
-    slicing: bool,
-    target: u64,
-    deep: bool,
-) -> Option<ThreeDSolution> {
+fn attempt(problem: &ThreeDProblem, slicing: bool, target: u64) -> Option<ThreeDSolution> {
     let [bin] = problem.bins.as_slice() else { return None };
     let copies = usize::try_from(target).ok()?;
     if !(1..=super::MAX_BIN_COUNT_3D).contains(&copies)
@@ -355,23 +341,34 @@ fn attempt(
         pieces,
         previous: Vec::new(),
         path: Vec::with_capacity(n),
-        prefer_volume: false,
-        cyclic: false,
         visits: 0,
         limit: 0,
     };
-    if slack > 0
-        && (!deep || slack <= capacity / 8)
-        && let Some((origins, visits)) =
-            crate::block_join::layout(cap, search.pieces.iter().map(|p| p[0].size), slack, deep)
-    {
-        search.visits = visits;
-        for (row, lo) in origins.into_iter().enumerate() {
-            let tile = search.pieces[row][0];
-            let hi = std::array::from_fn(|k| lo[k] + tile.size[k]);
-            search.path.push(Entry { row, tile, lo, hi });
+    // Require dense fill (at most one average part or 1/8 of the bin empty)
+    // before running bottom-up or top-down slicing joins, and pass each
+    // item's full permitted rotation mask so results do not depend on input
+    // axis order.
+    if slack > 0 && slack * n.min(8) as u64 <= capacity {
+        let items = || {
+            rows.iter().map(|&r| {
+                let d = &problem.demands[r];
+                ([d.width, d.height, d.depth], d.allowed_rotations.bits())
+            })
+        };
+        if let Some((placements, visits)) = crate::block_join::layout(cap, items(), slack, false)
+            .or_else(|| crate::block_join::layout(cap, items(), slack, true))
+        {
+            search.visits = visits;
+            for (row, (lo, rot_bit)) in placements.into_iter().enumerate() {
+                let d = &problem.demands[rows[row]];
+                let rotation = Rotation3D::from_bit(rot_bit);
+                let (w, h, z) = rotation.apply(d.width, d.height, d.depth);
+                let size = [w, h, z];
+                let hi = std::array::from_fn(|k| lo[k] + size[k]);
+                search.path.push(Entry { row, tile: Tile { size, rotation }, lo, hi });
+            }
+            return replay(problem, &source, &rows, search, 0, true);
         }
-        return replay(problem, &source, &rows, search, 0, true);
     }
     // When the unused space could hold an average part, full transverse
     // sections are a poor model. Leave open space to the space constructors.
@@ -395,25 +392,12 @@ fn attempt(
         if !search.restrict(all) {
             continue;
         }
-        // Share quick probes across both ranking orders. If all ordinary
-        // constructors fail, every axis still has the full original cyclic
-        // budget, independent of its position in the traversal.
-        let orders: &[(bool, usize)] = if deep {
-            &[(false, VISITS_PER_AXIS)]
-        } else {
-            &[(false, VISITS_PER_AXIS / 8), (true, VISITS_PER_AXIS / 4)]
-        };
-        for &(prefer_volume, budget) in orders {
-            search.prefer_volume = prefer_volume;
-            search.cyclic = deep;
-            search.limit = search.visits + budget;
-            if search.fill(0, all, 0, slack) {
-                return replay(problem, &source, &rows, search, axis, false);
-            }
-            // Reordering cannot help if the first traversal exhausted the tree.
-            if search.visits < search.limit {
-                break;
-            }
+        // Keep the full budget for small interlocking orders (n <= 12) and
+        // scale smoothly with 1/n^3 so larger dense misses stay bounded.
+        let per_axis = (VISITS_PER_AXIS * 1728 / (n * n * n).max(1728)).max(64);
+        search.limit = search.visits + per_axis;
+        if search.fill(0, all, 0, slack) {
+            return replay(problem, &source, &rows, search, axis, false);
         }
     }
     None
@@ -533,7 +517,7 @@ mod tests {
         let mut p = mixed();
         p.demands[1].width = 13;
         p.demands[1].height = 1;
-        assert!(candidate(&p, false, 1).is_none());
+        assert!(recover(&p, false, 1).is_none());
     }
 
     #[test]
@@ -556,8 +540,6 @@ mod tests {
                 pieces: vec![],
                 path,
                 previous: vec![],
-                prefer_volume: false,
-                cyclic: false,
                 visits: 1,
                 limit: 1,
             };
@@ -575,7 +557,7 @@ mod tests {
     #[test]
     fn grouped_and_split_copies_keep_rotation_and_mixed_gaps() {
         let mut p = mixed();
-        let s = candidate(&p, true, 1).expect("unequal faces");
+        let s = recover(&p, true, 1).expect("unequal faces");
         assert_eq!(s.algorithm, "slicing_joins");
         assert!(s.guillotine && !s.exact && s.unplaced.is_empty());
         assert_eq!(s.total_waste_volume, 130);
@@ -587,11 +569,11 @@ mod tests {
         }
         p.demands[0].quantity = 1;
         p.demands.insert(1, p.demands[0].clone());
-        let split = candidate(&p, true, 1).expect("separate copies");
+        let split = recover(&p, true, 1).expect("separate copies");
         assert_eq!(split.layouts, s.layouts);
         assert_eq!(split.metrics.explored_states, s.metrics.explored_states);
         p.demands.reverse();
-        assert!(candidate(&p, true, 1).is_some());
+        assert!(recover(&p, true, 1).is_some());
     }
 
     #[test]
@@ -600,15 +582,53 @@ mod tests {
         for d in &mut p.demands {
             d.quantity *= 2;
         }
-        assert!(candidate(&p, true, 2).is_none());
+        assert!(recover(&p, true, 2).is_none());
         p.bins[0].quantity = Some(2);
-        let s = candidate(&p, true, 2).expect("two identical orders");
+        let s = recover(&p, true, 2).expect("two identical orders");
         assert_eq!(s.layouts.len(), 2);
         assert_eq!(s.layouts[0], s.layouts[1]);
         assert_eq!(s.total_waste_volume, 260);
         p.demands[1].quantity -= 1;
-        assert!(candidate(&p, true, 2).is_none());
-        assert!(candidate(&p, true, 0).is_none());
+        assert!(recover(&p, true, 2).is_none());
+        assert!(recover(&p, true, 0).is_none());
+
+        // Split labels across two copies exercise slot relabeling in replay.
+        let mut split = mixed();
+        split.bins[0].quantity = Some(2);
+        let mut second_side = split.demands[1].clone();
+        second_side.name = "side_b".into();
+        split.demands[0].quantity = 4;
+        split.demands.push(second_side);
+        let relabeled = recover(&split, true, 2).expect("split-label copies");
+        assert_eq!(relabeled.layouts.len(), 2);
+        let names: Vec<_> = relabeled
+            .layouts
+            .iter()
+            .flat_map(|l| l.placements.iter().map(|t| t.name.as_str()))
+            .collect();
+        assert!(names.contains(&"side") && names.contains(&"side_b"));
+    }
+
+    #[test]
+    fn advance_stops_immediately_when_visit_budget_is_exhausted() {
+        let entry = Entry {
+            row: 0,
+            tile: Tile { size: [4, 10, 8], rotation: Rotation3D::Xyz },
+            lo: [0, 0, 0],
+            hi: [4, 10, 8],
+        };
+        let mut search = Search {
+            cap: [10, 10, 8],
+            pieces: vec![
+                vec![entry.tile],
+                vec![Tile { size: [5, 10, 8], rotation: Rotation3D::Xyz }],
+            ],
+            path: vec![entry],
+            previous: vec![0, 0],
+            visits: 1,
+            limit: 1,
+        };
+        assert!(!search.advance(0, 0b10, 0b01, 100));
     }
 
     #[test]
@@ -620,12 +640,12 @@ mod tests {
         unit.allowed_rotations = RotationMask3D::XYZ;
         (unit.width, unit.height, unit.depth) = (1, 10, 8);
         unit.quantity = 32;
-        let s = candidate(&p, true, 1).expect("full mask");
+        let s = recover(&p, true, 1).expect("full mask");
         let mut xs: Vec<_> = s.layouts[0].placements.iter().map(|t| t.x).collect();
         xs.sort_unstable();
         assert_eq!(xs, (0..32).collect::<Vec<_>>());
         p.demands[0].quantity += 1;
-        assert!(candidate(&p, false, 1).is_none());
+        assert!(recover(&p, false, 1).is_none());
     }
 
     #[test]
@@ -652,17 +672,71 @@ mod tests {
             demands: vec![piece("a", 6, 8), piece("b", 7, 7)],
         };
         // 97% of capacity, yet no separating axis.
-        assert!(candidate(&p, false, 1).is_none());
+        assert!(recover(&p, false, 1).is_none());
         p.demands = vec![piece("a", 6, 10), piece("b", 4, 10)];
-        let s = candidate(&p, false, 1).expect("exact fill");
+        let s = recover(&p, false, 1).expect("exact fill");
         assert_eq!((s.bin_count, s.total_waste_volume), (1, 0));
         p.bins[0].quantity = Some(0);
-        assert!(candidate(&p, false, 1).is_none());
+        assert!(recover(&p, false, 1).is_none());
         p.bins[0].quantity = Some(1);
         p.demands[0].quantity = 2;
-        assert!(candidate(&p, false, 1).is_none());
+        assert!(recover(&p, false, 1).is_none());
         p.demands[0].quantity = 1;
         p.bins.push(Bin3D { name: "second".into(), ..p.bins[0].clone() });
-        assert!(candidate(&p, false, 1).is_none());
+        assert!(recover(&p, false, 1).is_none());
+    }
+
+    #[test]
+    fn dense_box_miss_fixture_survives_restrict_and_runs_section_sweep() {
+        // Mirrors `holdout::dense_box_misses()`: verify axis-0 `restrict()`
+        // passes and `fill()` actually performs sweep visits.
+        let boxes = [
+            (52, 40, 35, false),
+            (52, 35, 40, false),
+            (48, 40, 35, true),
+            (48, 35, 40, true),
+            (55, 40, 25, false),
+            (55, 25, 40, false),
+            (55, 35, 25, true),
+            (55, 25, 35, true),
+            (54, 40, 25, false),
+            (54, 25, 40, false),
+            (53, 40, 25, true),
+            (53, 25, 40, true),
+            (49, 40, 35, false),
+            (49, 35, 40, false),
+            (57, 40, 25, false),
+            (57, 25, 40, false),
+        ];
+        let cap = [100, 100, 100];
+        let capacity = volume_u64(100, 100, 100);
+        let mut slack = capacity;
+        let mut pieces = Vec::with_capacity(boxes.len());
+        for (w, h, d, all_rot) in boxes {
+            slack -= volume_u64(w, h, d);
+            let mask = if all_rot { RotationMask3D::ALL } else { RotationMask3D::XYZ };
+            let mut tiles = Vec::new();
+            for rotation in mask.iter() {
+                let (rw, rh, rd) = rotation.apply(w, h, d);
+                let size = [rw, rh, rd];
+                if !tiles.iter().any(|t: &Tile| t.size == size) {
+                    tiles.push(Tile { size, rotation });
+                }
+            }
+            pieces.push(tiles);
+        }
+        assert!(slack * boxes.len() as u64 <= capacity);
+        let all = (1u32 << boxes.len()) - 1;
+        let mut search = Search {
+            cap,
+            pieces,
+            previous: vec![0; boxes.len()],
+            path: Vec::with_capacity(boxes.len()),
+            visits: 0,
+            limit: 256,
+        };
+        assert!(search.restrict(all), "axis-0 restrict must pass");
+        assert!(!search.fill(0, all, 0, slack), "fixture should remain a sweep miss");
+        assert!(search.visits > 0, "section_sweep::fill must execute visits");
     }
 }

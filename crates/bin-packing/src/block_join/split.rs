@@ -6,7 +6,7 @@ use super::{Block, face, volume};
 use crate::axis::{bits, deficit};
 use std::collections::HashSet;
 
-const LIMIT: usize = 1 << 15;
+const LIMIT: usize = 768;
 
 pub(super) fn search<const D: usize>(
     cap: [u32; D],

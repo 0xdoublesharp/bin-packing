@@ -40,3 +40,11 @@ class PerformanceGateTests(unittest.TestCase):
         self.compare(self.faster, (101, 99, 100, 250))
         with self.assertRaisesRegex(ValueError, 'slowdown'):
             self.compare(self.faster, (106, 106))
+
+    def test_optional_per_case_ratio_catches_tail_regressions_hidden_by_totals(self):
+        base_runs = [{('sheets', 0): 1000, ('sheets', 1): 100}] * 2
+        curr_runs = [{('sheets', 0): 600, ('sheets', 1): 350}] * 2
+        with redirect_stdout(StringIO()):
+            report([self.base, self.faster], [base_runs, curr_runs], 5)
+            with self.assertRaisesRegex(ValueError, 'case ratio'):
+                report([self.base, self.faster], [base_runs, curr_runs], 5, max_case_ratio=3.0)

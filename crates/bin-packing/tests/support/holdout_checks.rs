@@ -221,7 +221,12 @@ fn holdout_expanded() {
 #[test]
 fn holdout_sheets() {
     holdout(64, holdout::sheets(), sheets);
+    holdout(64, holdout::reoriented_sheets(), sheets);
     for (p, opts, n) in holdout::sheet_negatives() {
+        assert_eq!(sheets(p, opts, Some(n)).0, n);
+    }
+    for (p, opts, n) in holdout::dense_sheet_misses() {
+        assert_eq!(bin_packing::two_d::lower_bound_2d(&p).expect("dense miss lb"), 1);
         assert_eq!(sheets(p, opts, Some(n)).0, n);
     }
 }
@@ -230,8 +235,15 @@ fn holdout_sheets() {
 #[test]
 fn holdout_boxes() {
     holdout(64, holdout::boxes(), boxes);
+    holdout(64, holdout::reoriented_boxes(), boxes);
     for (p, opts, n) in holdout::box_negatives() {
         assert_eq!(boxes(p, opts, Some(n)).0, n);
+    }
+    for (p, opts) in holdout::dense_box_misses() {
+        let sol = solve_3d(p.clone(), opts.clone()).expect("dense 3d miss");
+        assert_eq!(sol.lower_bound, Some(1.0), "dense miss must stay at LB=1 to exercise recovery");
+        assert!(!sol.exact);
+        assert!(boxes(p, opts, None).0 >= 2);
     }
 }
 

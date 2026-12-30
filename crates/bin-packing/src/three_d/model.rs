@@ -189,6 +189,19 @@ impl Rotation3D {
             Self::Zyx => 5,
         }
     }
+
+    /// Recover a rotation from its 0..6 bit position.
+    pub(crate) const fn from_bit(bit: u8) -> Self {
+        const ALL: [Rotation3D; 6] = [
+            Rotation3D::Xyz,
+            Rotation3D::Xzy,
+            Rotation3D::Yxz,
+            Rotation3D::Yzx,
+            Rotation3D::Zxy,
+            Rotation3D::Zyx,
+        ];
+        ALL[bit as usize]
+    }
 }
 
 /// Bitmask over the six [`Rotation3D`] axis permutations.
@@ -223,6 +236,11 @@ impl RotationMask3D {
     /// Construct a mask from its raw 6-bit representation.
     pub(crate) const fn from_bits(bits: u8) -> Self {
         Self(bits & 0b0011_1111)
+    }
+
+    /// Raw 6-bit representation matching [`Rotation3D::bit`].
+    pub(crate) const fn bits(self) -> u8 {
+        self.0
     }
 
     /// Return a mask containing every rotation present in either `self` or `other`.

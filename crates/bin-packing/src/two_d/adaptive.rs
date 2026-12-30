@@ -131,8 +131,9 @@ fn guillotine_pass(
 ) -> Result<TwoDSolution> {
     debug_assert!(options.guillotine_required);
     let reused = cache.is_some();
-    let start = cache
-        .get_or_insert_with(|| super::start_auto(problem, options, scales.map(|s| s.base_guide())));
+    let start = cache.get_or_insert_with(|| {
+        super::start_auto(problem, options, scales.map(|s| s.base_guide()), true)
+    });
     if let Some(repaired) = start.challenger(problem, options) {
         return Ok(repaired);
     }
@@ -149,12 +150,13 @@ fn solve_transposed(
     problem: &TwoDProblem,
     options: TwoDOptions,
     cache: Option<&mut Option<super::AutoStart>>,
+    allow_retry: bool,
 ) -> Result<TwoDSolution> {
     use std::mem::swap;
 
     let mut flipped = problem.clone();
     let [sheet] = flipped.sheets.as_mut_slice() else {
-        return solve_2d(flipped, options);
+        return super::solve_auto_pass(flipped, options, allow_retry);
     };
     swap(&mut sheet.width, &mut sheet.height);
     for d in &mut flipped.demands {
@@ -163,7 +165,7 @@ fn solve_transposed(
     let min_side = options.min_usable_side;
     let result = match cache {
         Some(slot) => guillotine_pass(&flipped, &options, slot, None)?,
-        None => solve_2d(flipped, options)?,
+        None => super::solve_auto_pass(flipped, options, allow_retry)?,
     };
     // A transpose preserves relative rotation and area. Rebuild offcut
     // metrics in the original frame because the partition is axis-sensitive.
@@ -304,10 +306,18 @@ fn select(
             ..options.solver.clone()
         };
         candidates_run += 1;
+        let allow_retry = pass < 2;
         let attempt = if restart && pass % 2 == 1 {
-            solve_transposed(&problem, solver_options, refine.then_some(&mut transposed))
+            solve_transposed(
+                &problem,
+                solver_options,
+                refine.then_some(&mut transposed),
+                allow_retry,
+            )
         } else if refine {
             guillotine_pass(&problem, &solver_options, &mut original, scales.as_ref())
+        } else if restart {
+            super::solve_auto_pass(problem.clone(), solver_options, allow_retry)
         } else {
             solve_2d(problem.clone(), solver_options)
         };
@@ -693,8 +703,10 @@ mod tests {
                 TwoDOptions { guillotine_required: true, seed: Some(seed), ..Default::default() };
             let direct = solve_2d(p.clone(), opts.clone()).expect("fresh");
             let cached = guillotine_pass(&p, &opts, &mut original, Some(&guide)).expect("cached");
-            let transposed = solve_transposed(&p, opts.clone(), None).expect("fresh transpose");
-            let other = solve_transposed(&p, opts, Some(&mut swapped)).expect("cached transpose");
+            let transposed =
+                solve_transposed(&p, opts.clone(), None, true).expect("fresh transpose");
+            let other =
+                solve_transposed(&p, opts, Some(&mut swapped), true).expect("cached transpose");
             for (fresh, mut reused) in [(direct, cached), (transposed, other)] {
                 assert!(reused.metrics.iterations <= fresh.metrics.iterations);
                 assert!(reused.metrics.explored_states <= fresh.metrics.explored_states);
@@ -724,7 +736,7 @@ mod tests {
         });
         let opts =
             TwoDOptions { guillotine_required: true, min_usable_side: 2, ..Default::default() };
-        let s = solve_transposed(&p, opts.clone(), None).expect("complete");
+        let s = solve_transposed(&p, opts.clone(), None, true).expect("complete");
         assert!(s.guillotine && s.unplaced.is_empty());
         super::super::bounded_search::validate_solution(&p, &s).expect("valid original axes");
         for layout in &s.layouts {
@@ -735,7 +747,7 @@ mod tests {
             );
         }
         p.sheets[0].quantity = Some(1);
-        let partial = solve_transposed(&p, opts.clone(), None).expect("partial");
+        let partial = solve_transposed(&p, opts.clone(), None, true).expect("partial");
         assert!(!partial.unplaced.is_empty());
         for d in partial.unplaced {
             assert!(p.demands.iter().any(|source| {
